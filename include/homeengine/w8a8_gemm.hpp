@@ -14,6 +14,10 @@ namespace homeengine::cuda {
 // All buffers, including workspace, are supplied through the existing pool.
 class W8A8Gemm {
 public:
+    // Workspace-only constructor for prepared-weight execution and out-of-place
+    // weight preparation without reserving transform scratch buffers.
+    explicit W8A8Gemm(BufferLease& workspace);
+
     // The workspace and transform leases are borrowed and must outlive this object.
     W8A8Gemm(BufferLease& workspace,
              BufferLease& tensor_a,
@@ -26,7 +30,27 @@ public:
     W8A8Gemm(W8A8Gemm&&) noexcept;
     W8A8Gemm& operator=(W8A8Gemm&&) noexcept;
 
+    // Exact byte size required to store prepared weights for B[K,N] -> [N,K]
+    // (column-major [K,N], zero padding overhead: K * N bytes).
+    [[nodiscard]] static std::size_t prepared_weight_bytes(int n, int k);
+
+    // Asynchronously converts row-major B[K,N] into prepared [N,K] weights in
+    // prepared_b on stream. Both leases are ordered via wait_for_uses_on/record_use.
+    void prepare_weights(BufferLease& b,
+                         BufferLease& prepared_b,
+                         int n,
+                         int k,
+                         cudaStream_t stream);
+
+    // Asynchronously prepares row-major B[K,N] in-place inside b using the
+    // borrowed tensor_b scratch lease on stream (requires the 4-lease constructor).
+    void prepare_weights_in_place(BufferLease& b,
+                                  int n,
+                                  int k,
+                                  cudaStream_t stream);
+
     // A is row-major [M,K], B is row-major [K,N], and C is row-major [M,N].
+    // Requires the 4-lease constructor to hold transient transposed B.
     // The chosen cuBLASLt algorithm is accepted only when its reported
     // numerical implementation is INT8 IMMA with an INT32 accumulator.
     void matmul(BufferLease& a,
@@ -36,6 +60,16 @@ public:
                 int n,
                 int k,
                 cudaStream_t stream);
+
+    // Same semantics and exact INT32 precision as matmul(), except prepared_b
+    // already holds weights prepared via prepare_weights* ([N,K] / col [K,N]).
+    void matmul_prepared(BufferLease& a,
+                         BufferLease& prepared_b,
+                         BufferLease& c,
+                         int m,
+                         int n,
+                         int k,
+                         cudaStream_t stream);
 
     [[nodiscard]] std::size_t workspace_bytes() const noexcept;
 

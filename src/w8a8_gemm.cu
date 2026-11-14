@@ -326,27 +326,96 @@ std::size_t round_up(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+cudaError_t launch_transpose_b(const void* src,
+                               void* dst,
+                               int k,
+                               int n,
+                               cudaStream_t stream) {
+    const dim3 transpose_block(32, 8);
+    const dim3 transpose_grid(static_cast<unsigned int>((n / 4 + 31) / 32),
+                              static_cast<unsigned int>((k / 4 + 31) / 32));
+    transpose_b_kn_to_nk_kernel<<<transpose_grid, transpose_block, 0, stream>>>(
+        static_cast<const std::int8_t*>(src),
+        static_cast<std::int8_t*>(dst),
+        k, n);
+    return cudaGetLastError();
+}
+
+std::size_t checked_product(std::size_t lhs, std::size_t rhs, const char* context) {
+    if (lhs != 0 && rhs > SIZE_MAX / lhs) {
+        throw std::overflow_error(std::string(context) + " byte size overflows size_t");
+    }
+    return lhs * rhs;
+}
+
+std::size_t validated_weight_bytes(int n, int k) {
+    if (n <= 0 || k <= 0) {
+        throw std::invalid_argument("GEMM weight dimensions must be positive");
+    }
+    if ((n % 4) != 0 || (k % 32) != 0) {
+        throw std::invalid_argument("SM86 INT8 IMMA layouts require N divisible by 4 and K divisible by 32");
+    }
+    if (n > INT32_MAX / 32 - 7) {
+        throw std::invalid_argument("GEMM N dimension exceeds the cuBLASLt IMMA leading-dimension range");
+    }
+    if (k > INT32_MAX / (128 * 128)) {
+        throw std::invalid_argument("K is too large to guarantee INT32 accumulation without overflow");
+    }
+    return checked_product(static_cast<std::size_t>(k), static_cast<std::size_t>(n), "W8A8 weight");
+}
+
+void validate_matmul_dims(int m, int n, int k) {
+    if (m <= 0) throw std::invalid_argument("GEMM M dimension must be positive");
+    if (m > INT32_MAX / 32) {
+        throw std::invalid_argument("GEMM M dimension exceeds the cuBLASLt IMMA leading-dimension range");
+    }
+    (void)validated_weight_bytes(n, k);
+}
+
+void check_operand_aliasing(const void* a_ptr,
+                            const void* b_ptr,
+                            const void* c_ptr,
+                            const void* workspace_ptr) {
+    if (a_ptr == c_ptr || b_ptr == c_ptr || a_ptr == workspace_ptr ||
+        b_ptr == workspace_ptr || c_ptr == workspace_ptr) {
+        throw std::invalid_argument("GEMM operands, output, and workspace must not alias");
+    }
+}
+
 }  // namespace
 
 struct W8A8Gemm::Impl {
+    explicit Impl(BufferLease& workspace_lease)
+        : workspace(workspace_lease),
+          device(workspace_lease.device()),
+          workspace_size(workspace_lease.capacity()) {
+        if (!workspace) {
+            throw std::invalid_argument("W8A8 GEMM requires a valid pooled workspace lease");
+        }
+        init_handle();
+    }
+
     Impl(BufferLease& workspace_lease, BufferLease& tensor_a_lease,
          BufferLease& tensor_b_lease, BufferLease& tensor_c_lease)
-        : workspace(workspace_lease), tensor_a(tensor_a_lease), tensor_b(tensor_b_lease),
-          tensor_c(tensor_c_lease), device(workspace_lease.device()),
+        : workspace(workspace_lease),
+          tensor_a(&tensor_a_lease),
+          tensor_b(&tensor_b_lease),
+          tensor_c(&tensor_c_lease),
+          device(workspace_lease.device()),
           workspace_size(workspace_lease.capacity()) {
-        if (!workspace || !tensor_a || !tensor_b || !tensor_c) {
+        if (!workspace || !tensor_a_lease || !tensor_b_lease || !tensor_c_lease) {
             throw std::invalid_argument("W8A8 GEMM requires valid pooled workspace and transform leases");
         }
-        if (tensor_a.device() != device || tensor_b.device() != device || tensor_c.device() != device) {
+        if (tensor_a_lease.device() != device || tensor_b_lease.device() != device ||
+            tensor_c_lease.device() != device) {
             throw std::invalid_argument("W8A8 GEMM leases must belong to the same CUDA device");
         }
-        if (workspace.data() == tensor_a.data() || workspace.data() == tensor_b.data() ||
-            workspace.data() == tensor_c.data() || tensor_a.data() == tensor_b.data() ||
-            tensor_a.data() == tensor_c.data() || tensor_b.data() == tensor_c.data()) {
+        if (workspace.data() == tensor_a_lease.data() || workspace.data() == tensor_b_lease.data() ||
+            workspace.data() == tensor_c_lease.data() || tensor_a_lease.data() == tensor_b_lease.data() ||
+            tensor_a_lease.data() == tensor_c_lease.data() || tensor_b_lease.data() == tensor_c_lease.data()) {
             throw std::invalid_argument("W8A8 GEMM workspace and transform leases must be distinct");
         }
-        DeviceGuard guard(device);
-        check_cublas(cublasLtCreate(&handle), "cublasLtCreate");
+        init_handle();
     }
 
     ~Impl() {
@@ -358,16 +427,77 @@ struct W8A8Gemm::Impl {
         if (have_previous && previous != device) cudaSetDevice(previous);
     }
 
+    void init_handle() {
+        DeviceGuard guard(device);
+        check_cublas(cublasLtCreate(&handle), "cublasLtCreate");
+    }
+
+    Plan& get_or_create_plan(int m, int n, int k) {
+        const Shape shape{m, n, k};
+        auto found = plans.find(shape);
+        if (found == plans.end()) {
+            auto plan = make_plan(handle, m, n, k, workspace_size);
+            found = plans.emplace(shape, std::move(plan)).first;
+        }
+        return found->second;
+    }
+
+    void execute_prepared_matmul(Plan& plan,
+                                 BufferLease& a,
+                                 BufferLease& prepared_b,
+                                 BufferLease& c,
+                                 cudaStream_t stream,
+                                 bool wait_prepared_b,
+                                 BufferLease* source_b_to_record) {
+        a.wait_for_uses_on(stream);
+        if (wait_prepared_b) prepared_b.wait_for_uses_on(stream);
+        c.wait_for_uses_on(stream);
+        workspace.wait_for_uses_on(stream);
+
+        const std::int32_t alpha = 1;
+        const std::int32_t beta = 0;
+        cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
+        bool used_workspace = false;
+        for (const auto& candidate : plan.algorithms) {
+            status = cublasLtMatmul(handle, plan.operation,
+                                    &alpha,
+                                    prepared_b.data(), plan.a,
+                                    a.data(), plan.b,
+                                    &beta,
+                                    c.data(), plan.c,
+                                    c.data(), plan.d,
+                                    &candidate.algo,
+                                    workspace.data(), workspace_size,
+                                    stream);
+            if (status == CUBLAS_STATUS_SUCCESS) {
+                used_workspace = candidate.workspaceSize > 0;
+                break;
+            }
+        }
+
+        // Record stream uses once per accessed buffer; on failure quarantine workspace too.
+        a.record_use(stream);
+        if (source_b_to_record) source_b_to_record->record_use(stream);
+        prepared_b.record_use(stream);
+        c.record_use(stream);
+        if (used_workspace || status != CUBLAS_STATUS_SUCCESS) {
+            workspace.record_use(stream);
+        }
+        check_cublas(status, "cublasLtMatmul(IMMA INT8->INT32)");
+    }
+
     BufferLease& workspace;
-    BufferLease& tensor_a;
-    BufferLease& tensor_b;
-    BufferLease& tensor_c;
+    BufferLease* tensor_a = nullptr;
+    BufferLease* tensor_b = nullptr;
+    BufferLease* tensor_c = nullptr;
     int device;
     std::size_t workspace_size;
     cublasLtHandle_t handle = nullptr;
     std::map<Shape, Plan> plans;
 };
 
+W8A8Gemm::W8A8Gemm(BufferLease& workspace)
+    : impl_(std::make_unique<Impl>(workspace)) {}
 W8A8Gemm::W8A8Gemm(BufferLease& workspace, BufferLease& tensor_a,
                    BufferLease& tensor_b, BufferLease& tensor_c)
     : impl_(std::make_unique<Impl>(workspace, tensor_a, tensor_b, tensor_c)) {}
@@ -375,101 +505,146 @@ W8A8Gemm::~W8A8Gemm() = default;
 W8A8Gemm::W8A8Gemm(W8A8Gemm&&) noexcept = default;
 W8A8Gemm& W8A8Gemm::operator=(W8A8Gemm&&) noexcept = default;
 
-void W8A8Gemm::matmul(BufferLease& a, BufferLease& b, BufferLease& c,
-                     int m, int n, int k, cudaStream_t stream) {
+std::size_t W8A8Gemm::prepared_weight_bytes(int n, int k) {
+    return validated_weight_bytes(n, k);
+}
+
+void W8A8Gemm::prepare_weights(BufferLease& b,
+                               BufferLease& prepared_b,
+                               int n,
+                               int k,
+                               cudaStream_t stream) {
     if (!impl_) throw std::logic_error("cannot use a moved-from W8A8 GEMM");
-    if (m <= 0 || n <= 0 || k <= 0) throw std::invalid_argument("GEMM dimensions must be positive");
-    if ((n % 4) != 0 || (k % 32) != 0) {
-        throw std::invalid_argument("SM86 INT8 IMMA layouts require N divisible by 4 and K divisible by 32");
+    const std::size_t bytes = validated_weight_bytes(n, k);
+    if (!b || !prepared_b) {
+        throw std::invalid_argument("W8A8 prepare_weights requires valid pooled leases");
     }
-    if (m > INT32_MAX / 32 || n > INT32_MAX / 32 - 7) {
-        throw std::invalid_argument("GEMM dimensions exceed the cuBLASLt IMMA leading-dimension range");
+    if (b.device() != impl_->device || prepared_b.device() != impl_->device) {
+        throw std::invalid_argument("W8A8 prepare_weights leases must belong to the GEMM CUDA device");
     }
-    if (k > INT32_MAX / (128 * 128)) {
-        throw std::invalid_argument("K is too large to guarantee INT32 accumulation without overflow");
+    if (b.data() == prepared_b.data()) {
+        throw std::invalid_argument("W8A8 prepare_weights requires distinct source and destination leases; use prepare_weights_in_place");
+    }
+    if (b.capacity() < bytes || prepared_b.capacity() < bytes) {
+        throw std::invalid_argument("W8A8 prepare_weights lease capacity is too small");
+    }
+
+    DeviceGuard guard(impl_->device);
+    b.wait_for_uses_on(stream);
+    prepared_b.wait_for_uses_on(stream);
+    const cudaError_t status = launch_transpose_b(b.data(), prepared_b.data(), k, n, stream);
+    b.record_use(stream);
+    prepared_b.record_use(stream);
+    check_cuda(status, "transpose_b_kn_to_nk_kernel");
+}
+
+void W8A8Gemm::prepare_weights_in_place(BufferLease& b,
+                                        int n,
+                                        int k,
+                                        cudaStream_t stream) {
+    if (!impl_) throw std::logic_error("cannot use a moved-from W8A8 GEMM");
+    if (!impl_->tensor_b) {
+        throw std::logic_error("W8A8 prepare_weights_in_place requires a tensor_b scratch lease");
+    }
+    const std::size_t bytes = validated_weight_bytes(n, k);
+    if (!b) {
+        throw std::invalid_argument("W8A8 prepare_weights_in_place requires a valid pooled lease");
+    }
+    if (b.device() != impl_->device) {
+        throw std::invalid_argument("W8A8 prepare_weights_in_place lease must belong to the GEMM CUDA device");
+    }
+    if (b.data() == impl_->tensor_b->data()) {
+        throw std::invalid_argument("W8A8 prepare_weights_in_place target must not alias tensor_b scratch");
+    }
+    if (b.capacity() < bytes || impl_->tensor_b->capacity() < bytes) {
+        throw std::invalid_argument("W8A8 prepare_weights_in_place lease capacity is too small");
+    }
+
+    DeviceGuard guard(impl_->device);
+    b.wait_for_uses_on(stream);
+    impl_->tensor_b->wait_for_uses_on(stream);
+    cudaError_t status = launch_transpose_b(b.data(), impl_->tensor_b->data(), k, n, stream);
+    if (status == cudaSuccess) {
+        status = cudaMemcpyAsync(b.data(), impl_->tensor_b->data(), bytes, cudaMemcpyDeviceToDevice, stream);
+    }
+    b.record_use(stream);
+    impl_->tensor_b->record_use(stream);
+    check_cuda(status, "prepare_weights_in_place");
+}
+
+void W8A8Gemm::matmul(BufferLease& a, BufferLease& b, BufferLease& c,
+                      int m, int n, int k, cudaStream_t stream) {
+    if (!impl_) throw std::logic_error("cannot use a moved-from W8A8 GEMM");
+    if (!impl_->tensor_a || !impl_->tensor_b || !impl_->tensor_c) {
+        throw std::logic_error("W8A8 matmul with unprepared weights requires transform scratch leases");
+    }
+    validate_matmul_dims(m, n, k);
+    if (!a || !b || !c) {
+        throw std::invalid_argument("GEMM operands must be valid pooled leases");
     }
     if (a.device() != impl_->device || b.device() != impl_->device || c.device() != impl_->device) {
         throw std::invalid_argument("GEMM operands and workspace must belong to the same CUDA device");
     }
-    const auto a_bytes = static_cast<std::size_t>(m) * k;
-    const auto b_bytes = static_cast<std::size_t>(k) * n;
-    const auto c_bytes = static_cast<std::size_t>(m) * n * sizeof(std::int32_t);
+    const auto a_bytes = checked_product(static_cast<std::size_t>(m), static_cast<std::size_t>(k), "W8A8 A");
+    const auto b_bytes = checked_product(static_cast<std::size_t>(k), static_cast<std::size_t>(n), "W8A8 B");
+    const auto c_bytes = checked_product(
+        checked_product(static_cast<std::size_t>(m), static_cast<std::size_t>(n), "W8A8 C"),
+        sizeof(std::int32_t), "W8A8 C bytes");
     const auto tensor_a_bytes = a_bytes;
-    const auto tensor_b_bytes = static_cast<std::size_t>(k) * round_up(n, 8);
-    const auto tensor_c_bytes = static_cast<std::size_t>(m) * round_up(n, 32) * sizeof(std::int32_t);
+    const auto tensor_b_bytes = checked_product(static_cast<std::size_t>(k), round_up(n, 8), "W8A8 scratch B");
+    const auto tensor_c_bytes = checked_product(
+        checked_product(static_cast<std::size_t>(m), round_up(n, 32), "W8A8 scratch C"),
+        sizeof(std::int32_t), "W8A8 scratch C bytes");
     if (a_bytes > a.capacity() || b_bytes > b.capacity() || c_bytes > c.capacity() ||
-        tensor_a_bytes > impl_->tensor_a.capacity() || tensor_b_bytes > impl_->tensor_b.capacity() ||
-        tensor_c_bytes > impl_->tensor_c.capacity()) {
+        tensor_a_bytes > impl_->tensor_a->capacity() || tensor_b_bytes > impl_->tensor_b->capacity() ||
+        tensor_c_bytes > impl_->tensor_c->capacity()) {
         throw std::invalid_argument("GEMM input, output, or transform lease capacity is too small");
     }
-    if (a.data() == c.data() || b.data() == c.data() || a.data() == impl_->workspace.data() ||
-        b.data() == impl_->workspace.data() || c.data() == impl_->workspace.data() ||
-        impl_->tensor_a.data() == impl_->tensor_b.data() ||
-        impl_->tensor_a.data() == impl_->tensor_c.data() || impl_->tensor_b.data() == impl_->tensor_c.data() ||
-        impl_->tensor_a.data() == a.data() || impl_->tensor_a.data() == b.data() || impl_->tensor_a.data() == c.data() ||
-        impl_->tensor_b.data() == a.data() || impl_->tensor_b.data() == b.data() || impl_->tensor_b.data() == c.data() ||
-        impl_->tensor_c.data() == a.data() || impl_->tensor_c.data() == b.data() || impl_->tensor_c.data() == c.data()) {
-        throw std::invalid_argument("GEMM transform buffers must not alias operands, output, or each other");
+    check_operand_aliasing(a.data(), b.data(), c.data(), impl_->workspace.data());
+    if (impl_->tensor_a->data() == a.data() || impl_->tensor_a->data() == b.data() || impl_->tensor_a->data() == c.data() ||
+        impl_->tensor_b->data() == a.data() || impl_->tensor_b->data() == b.data() || impl_->tensor_b->data() == c.data() ||
+        impl_->tensor_c->data() == a.data() || impl_->tensor_c->data() == b.data() || impl_->tensor_c->data() == c.data()) {
+        throw std::invalid_argument("GEMM transform buffers must not alias operands or output");
     }
 
     DeviceGuard guard(impl_->device);
-    const Shape shape{m, n, k};
-    auto found = impl_->plans.find(shape);
-    if (found == impl_->plans.end()) {
-        auto plan = make_plan(impl_->handle, m, n, k, impl_->workspace_size);
-        found = impl_->plans.emplace(shape, std::move(plan)).first;
-    }
-    Plan& plan = found->second;
+    Plan& plan = impl_->get_or_create_plan(m, n, k);
 
-    a.wait_for_uses_on(stream);
     b.wait_for_uses_on(stream);
-    c.wait_for_uses_on(stream);
-    impl_->tensor_b.wait_for_uses_on(stream);
-    impl_->workspace.wait_for_uses_on(stream);
-
-    const dim3 transpose_block(32, 8);
-    const dim3 transpose_grid(static_cast<unsigned int>((n / 4 + 31) / 32),
-                              static_cast<unsigned int>((k / 4 + 31) / 32));
-    transpose_b_kn_to_nk_kernel<<<transpose_grid, transpose_block, 0, stream>>>(
-        static_cast<const std::int8_t*>(b.data()),
-        static_cast<std::int8_t*>(impl_->tensor_b.data()),
-        k, n);
-    const cudaError_t transpose_status = cudaGetLastError();
+    impl_->tensor_b->wait_for_uses_on(stream);
+    const cudaError_t transpose_status = launch_transpose_b(b.data(), impl_->tensor_b->data(), k, n, stream);
     if (transpose_status != cudaSuccess) {
         b.record_use(stream);
-        impl_->tensor_b.record_use(stream);
+        impl_->tensor_b->record_use(stream);
         check_cuda(transpose_status, "transpose_b_kn_to_nk_kernel");
     }
 
-    const std::int32_t alpha = 1;
-    const std::int32_t beta = 0;
-    cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
-    bool used_workspace = false;
-    for (const auto& candidate : plan.algorithms) {
-        status = cublasLtMatmul(impl_->handle, plan.operation,
-                                &alpha,
-                                impl_->tensor_b.data(), plan.a,
-                                a.data(), plan.b,
-                                &beta,
-                                c.data(), plan.c,
-                                c.data(), plan.d,
-                                &candidate.algo,
-                                impl_->workspace.data(), impl_->workspace_size,
-                                stream);
-        if (status == CUBLAS_STATUS_SUCCESS) {
-            used_workspace = candidate.workspaceSize > 0;
-            break;
-        }
+    impl_->execute_prepared_matmul(plan, a, *impl_->tensor_b, c, stream, false, &b);
+}
+
+void W8A8Gemm::matmul_prepared(BufferLease& a, BufferLease& prepared_b, BufferLease& c,
+                               int m, int n, int k, cudaStream_t stream) {
+    if (!impl_) throw std::logic_error("cannot use a moved-from W8A8 GEMM");
+    validate_matmul_dims(m, n, k);
+    if (!a || !prepared_b || !c) {
+        throw std::invalid_argument("GEMM operands must be valid pooled leases");
     }
-    // Record stream uses once per accessed buffer; on failure quarantine workspace too.
-    a.record_use(stream);
-    b.record_use(stream);
-    c.record_use(stream);
-    impl_->tensor_b.record_use(stream);
-    if (used_workspace || status != CUBLAS_STATUS_SUCCESS) {
-        impl_->workspace.record_use(stream);
+    if (a.device() != impl_->device || prepared_b.device() != impl_->device || c.device() != impl_->device) {
+        throw std::invalid_argument("GEMM operands and workspace must belong to the same CUDA device");
     }
-    check_cublas(status, "cublasLtMatmul(IMMA INT8->INT32)");
+    const auto a_bytes = checked_product(static_cast<std::size_t>(m), static_cast<std::size_t>(k), "W8A8 A");
+    const auto b_bytes = checked_product(static_cast<std::size_t>(k), static_cast<std::size_t>(n), "W8A8 prepared B");
+    const auto c_bytes = checked_product(
+        checked_product(static_cast<std::size_t>(m), static_cast<std::size_t>(n), "W8A8 C"),
+        sizeof(std::int32_t), "W8A8 C bytes");
+    if (a_bytes > a.capacity() || b_bytes > prepared_b.capacity() || c_bytes > c.capacity()) {
+        throw std::invalid_argument("GEMM input, prepared weight, or output lease capacity is too small");
+    }
+    check_operand_aliasing(a.data(), prepared_b.data(), c.data(), impl_->workspace.data());
+
+    DeviceGuard guard(impl_->device);
+    Plan& plan = impl_->get_or_create_plan(m, n, k);
+    impl_->execute_prepared_matmul(plan, a, prepared_b, c, stream, true, nullptr);
 }
 
 std::size_t W8A8Gemm::workspace_bytes() const noexcept {
