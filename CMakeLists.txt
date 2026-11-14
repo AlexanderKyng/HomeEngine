@@ -22,10 +22,19 @@ add_executable(homeengine
     src/p2p_bench.cu
     src/cuda_buffer_pool.cu
     src/memory_bench.cu
+    src/w8a8_gemm.cu
 )
 
 target_include_directories(homeengine PRIVATE include)
-target_link_libraries(homeengine PRIVATE CUDA::cudart)
+target_link_libraries(homeengine PRIVATE CUDA::cudart CUDA::cublasLt)
+
+add_executable(w8a8_gemm_bench
+    benchmarks/w8a8_gemm_bench.cu
+    src/cuda_buffer_pool.cu
+    src/w8a8_gemm.cu
+)
+target_include_directories(w8a8_gemm_bench PRIVATE include)
+target_link_libraries(w8a8_gemm_bench PRIVATE CUDA::cudart CUDA::cublasLt)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -55,5 +64,18 @@ if(BUILD_TESTING)
     set_tests_properties(cuda_buffer_pool_gpu_isolation PROPERTIES
         PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
         TIMEOUT 60
+    )
+
+    add_executable(w8a8_gemm_test
+        tests/w8a8_gemm_test.cu
+        src/cuda_buffer_pool.cu
+        src/w8a8_gemm.cu
+    )
+    target_include_directories(w8a8_gemm_test PRIVATE include)
+    target_link_libraries(w8a8_gemm_test PRIVATE CUDA::cudart CUDA::cublasLt)
+    add_test(NAME w8a8_gemm_cpu_int32_reference COMMAND w8a8_gemm_test)
+    set_tests_properties(w8a8_gemm_cpu_int32_reference PROPERTIES
+        PASS_REGULAR_EXPRESSION "W8A8_GEMM_TEST_STATUS: PASS"
+        TIMEOUT 300
     )
 endif()
