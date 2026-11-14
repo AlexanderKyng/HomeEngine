@@ -32,3 +32,5 @@ See [P2P_TRANSFER_BENCHMARK.md](P2P_TRANSFER_BENCHMARK.md) for the recorded hard
 Build and run the cuBLASLt IMMA backend benchmark with `./build/w8a8_gemm_bench --all-gpus`. See [W8A8_CUBLASLT.md](W8A8_CUBLASLT.md) for the operator contract, CPU INT32 correctness coverage, reproduction steps, and dual RTX 3090 measurements.
 
 The backend also provides a pooled, stream-ordered INT32-to-BF16 dequantization epilogue with per-token activation and per-output-channel weight scales. Run `./build/w8a8_epilogue_bench` to measure it apart from GEMM; details and measurements are in [W8A8_INT32_BF16_EPILOGUE.md](W8A8_INT32_BF16_EPILOGUE.md).
+
+For pooled, asynchronous SM86 activation conversion, run `./build/activation_quantization_bench`; `ctest --test-dir build -R activation_bf16_to_int8_cpu_reference --output-on-failure` checks the BF16-to-INT8 operator against a CPU reference on both RTX 3090s. See [BF16_INT8_ACTIVATION_QUANTIZATION.md](BF16_INT8_ACTIVATION_QUANTIZATION.md) for the numeric contract and measured latencies.

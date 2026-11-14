@@ -44,6 +44,14 @@ add_executable(w8a8_epilogue_bench
 target_include_directories(w8a8_epilogue_bench PRIVATE include)
 target_link_libraries(w8a8_epilogue_bench PRIVATE CUDA::cudart CUDA::cublasLt)
 
+add_executable(activation_quantization_bench
+    benchmarks/activation_quantization_bench.cu
+    src/cuda_buffer_pool.cu
+    src/activation_quantization.cu
+)
+target_include_directories(activation_quantization_bench PRIVATE include)
+target_link_libraries(activation_quantization_bench PRIVATE CUDA::cudart)
+
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME homeengine_probe COMMAND homeengine probe)
@@ -97,6 +105,19 @@ if(BUILD_TESTING)
     add_test(NAME w8a8_int32_bf16_epilogue COMMAND w8a8_epilogue_test)
     set_tests_properties(w8a8_int32_bf16_epilogue PROPERTIES
         PASS_REGULAR_EXPRESSION "W8A8_EPILOGUE_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(activation_quantization_test
+        tests/activation_quantization_test.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+    )
+    target_include_directories(activation_quantization_test PRIVATE include)
+    target_link_libraries(activation_quantization_test PRIVATE CUDA::cudart)
+    add_test(NAME activation_bf16_to_int8_cpu_reference COMMAND activation_quantization_test)
+    set_tests_properties(activation_bf16_to_int8_cpu_reference PROPERTIES
+        PASS_REGULAR_EXPRESSION "ACTIVATION_QUANTIZATION_TEST_STATUS: PASS"
         TIMEOUT 300
     )
 endif()
