@@ -19,6 +19,7 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 add_executable(homeengine
     src/main.cpp
     src/probe.cu
+    src/p2p_bench.cu
 )
 
 target_link_libraries(homeengine PRIVATE CUDA::cudart)

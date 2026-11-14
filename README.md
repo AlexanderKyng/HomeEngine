@@ -14,3 +14,15 @@ ctest --test-dir build --output-on-failure
 ```
 
 The probe exits successfully when it finds exactly two RTX 3090 GPUs, reads each negotiated PCIe link, detects an NVLink path, and verifies a peer copy in both directions. The CTest smoke test runs the same hardware probe.
+
+## P2P transfer benchmark
+
+Run the repeatable GPU-to-GPU benchmark with:
+
+```sh
+./build/homeengine bench-p2p
+```
+
+It measures `cudaMemcpyPeerAsync` with CUDA Events for 4 KiB, 1 MiB, and 64 MiB transfers in both directions. Each case uses 20 warmup copies and 50 measured copies; the output reports median latency in microseconds and decimal gigabytes per second (Go/s). Allocation, host-to-device setup, and integrity readback are outside the timed interval. The final destination buffer is compared byte-for-byte with the deterministic source payload. The benchmark requires exactly two CUDA devices with bidirectional peer access.
+
+See [P2P_TRANSFER_BENCHMARK.md](P2P_TRANSFER_BENCHMARK.md) for the recorded hardware run and results.
