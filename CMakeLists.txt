@@ -145,4 +145,19 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "W8A8_LINEAR_TEST_STATUS: PASS"
         TIMEOUT 600
     )
+
+    add_executable(w8a8_fidelity_test
+        tests/w8a8_fidelity_test.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+        src/w8a8_gemm.cu
+        src/w8a8_linear.cu
+    )
+    target_include_directories(w8a8_fidelity_test PRIVATE include)
+    target_link_libraries(w8a8_fidelity_test PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    add_test(NAME w8a8_dense_numerical_fidelity COMMAND w8a8_fidelity_test)
+    set_tests_properties(w8a8_dense_numerical_fidelity PROPERTIES
+        PASS_REGULAR_EXPRESSION "W8A8_FIDELITY_TEST_STATUS: PASS"
+        TIMEOUT 3600
+    )
 endif()
