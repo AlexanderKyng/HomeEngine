@@ -46,4 +46,14 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
         TIMEOUT 60
     )
+    add_test(NAME cuda_buffer_pool_async COMMAND cuda_buffer_pool_test async)
+    set_tests_properties(cuda_buffer_pool_async PROPERTIES
+        PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+    add_test(NAME cuda_buffer_pool_gpu_isolation COMMAND cuda_buffer_pool_test isolation)
+    set_tests_properties(cuda_buffer_pool_gpu_isolation PROPERTIES
+        PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
 endif()

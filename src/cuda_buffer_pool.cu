@@ -3,17 +3,27 @@
 #include <cuda_runtime.h>
 
 #include <limits>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace homeengine::cuda::detail {
 
 struct BufferBlock {
+    struct StreamUse {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t completion = nullptr;
+        bool recorded = false;
+    };
+
     void* pointer = nullptr;
     std::size_t capacity = 0;
     bool leased = false;
+    bool poisoned = false;
+    std::vector<StreamUse> stream_uses;
 };
 
 struct BufferPoolState {
@@ -23,6 +33,14 @@ struct BufferPoolState {
         const bool have_previous = cudaGetDevice(&previous_device) == cudaSuccess;
         if (cudaSetDevice(device) == cudaSuccess) {
             for (auto& block : blocks) {
+                for (auto& use : block.stream_uses) {
+                    if (use.completion != nullptr) {
+                        if (use.recorded) {
+                            (void)cudaEventSynchronize(use.completion);
+                        }
+                        (void)cudaEventDestroy(use.completion);
+                    }
+                }
                 if (block.pointer != nullptr) {
                     (void)cudaFree(block.pointer);
                 }
@@ -50,6 +68,24 @@ void check_cuda(cudaError_t status, const char* operation) {
         message << operation << " failed: " << cudaGetErrorString(status);
         throw std::runtime_error(message.str());
     }
+}
+
+bool block_ready(detail::BufferBlock& block) {
+    if (block.poisoned) {
+        return false;
+    }
+    for (auto& use : block.stream_uses) {
+        if (!use.recorded) {
+            continue;
+        }
+        const cudaError_t status = cudaEventQuery(use.completion);
+        if (status == cudaErrorNotReady) {
+            return false;
+        }
+        check_cuda(status, "cudaEventQuery(buffer use)");
+        use.recorded = false;
+    }
+    return true;
 }
 
 class DeviceGuard {
@@ -118,6 +154,54 @@ std::size_t BufferLease::capacity() const noexcept {
 
 BufferLease::operator bool() const noexcept { return state_ != nullptr; }
 
+void BufferLease::record_use(cudaStream_t stream) {
+    if (!state_) {
+        throw std::logic_error("cannot record CUDA work on an empty buffer lease");
+    }
+    DeviceGuard guard(state_->device);
+    std::lock_guard lock(state_->mutex);
+    auto& block = state_->blocks[index_];
+    try {
+        auto found = block.stream_uses.end();
+        for (auto it = block.stream_uses.begin(); it != block.stream_uses.end(); ++it) {
+            if (it->stream == stream) {
+                found = it;
+                break;
+            }
+        }
+        if (found == block.stream_uses.end()) {
+            block.stream_uses.push_back({stream, nullptr, false});
+            found = std::prev(block.stream_uses.end());
+        }
+        if (found->completion == nullptr) {
+            check_cuda(cudaEventCreateWithFlags(&found->completion, cudaEventDisableTiming),
+                       "cudaEventCreateWithFlags(buffer use)");
+        }
+        check_cuda(cudaEventRecord(found->completion, stream), "cudaEventRecord(buffer use)");
+        found->recorded = true;
+    } catch (...) {
+        // If tracking fails, fail closed: this allocation must never be handed
+        // to another lease while its in-flight use is unknown.
+        block.poisoned = true;
+        throw;
+    }
+}
+
+void BufferLease::wait_for_uses_on(cudaStream_t stream) {
+    if (!state_) {
+        throw std::logic_error("cannot wait on an empty buffer lease");
+    }
+    DeviceGuard guard(state_->device);
+    std::lock_guard lock(state_->mutex);
+    auto& block = state_->blocks[index_];
+    for (const auto& use : block.stream_uses) {
+        if (use.recorded) {
+            check_cuda(cudaStreamWaitEvent(stream, use.completion, 0),
+                       "cudaStreamWaitEvent(buffer use)");
+        }
+    }
+}
+
 DeviceBufferPool::DeviceBufferPool(int device, const std::vector<std::size_t>& capacities)
     : state_(std::make_shared<detail::BufferPoolState>(device)) {
     int device_count = 0;
@@ -140,7 +224,7 @@ DeviceBufferPool::DeviceBufferPool(int device, const std::vector<std::size_t>& c
         }
         void* pointer = nullptr;
         check_cuda(cudaMalloc(&pointer, capacity), "cudaMalloc(pool buffer)");
-        state_->blocks.push_back({pointer, capacity, false});
+        state_->blocks.push_back({pointer, capacity, false, false, {}});
         state_->total_bytes += capacity;
     }
 }
@@ -153,15 +237,36 @@ BufferLease DeviceBufferPool::acquire(std::size_t minimum_capacity) {
         throw std::invalid_argument("requested CUDA buffer capacity must be greater than zero");
     }
     std::lock_guard lock(state_->mutex);
-    std::size_t best = state_->blocks.size();
-    for (std::size_t index = 0; index < state_->blocks.size(); ++index) {
-        const auto& block = state_->blocks[index];
-        if (!block.leased && block.capacity >= minimum_capacity &&
-            (best == state_->blocks.size() ||
-             block.capacity < state_->blocks[best].capacity)) {
-            best = index;
+    const auto select_ready_block = [&]() {
+        std::size_t best = state_->blocks.size();
+        for (std::size_t index = 0; index < state_->blocks.size(); ++index) {
+            auto& block = state_->blocks[index];
+            if (!block.leased && block.capacity >= minimum_capacity && block_ready(block) &&
+                (best == state_->blocks.size() ||
+                 block.capacity < state_->blocks[best].capacity)) {
+                best = index;
+            }
         }
-    }
+        return best;
+    };
+
+    const bool needs_device_context = [&]() {
+        for (const auto& block : state_->blocks) {
+            if (!block.leased && !block.poisoned && block.capacity >= minimum_capacity &&
+                !block.stream_uses.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    const std::size_t best = [&]() {
+        if (needs_device_context) {
+            DeviceGuard guard(state_->device);
+            return select_ready_block();
+        }
+        return select_ready_block();
+    }();
+
     if (best == state_->blocks.size()) {
         throw std::runtime_error("no free preallocated CUDA buffer satisfies the request");
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cuda_runtime_api.h>
 #include <memory>
 #include <vector>
 
@@ -10,8 +11,10 @@ namespace detail {
 struct BufferPoolState;
 }
 
-// A move-only lease on one preallocated device buffer. Keep the lease alive until
-// all CUDA work using data() has completed.
+// A move-only lease on one preallocated device buffer. Call record_use() after
+// enqueueing work on every stream that accesses data(). Releasing the lease
+// defers reuse until all recorded events complete. No new work may use data()
+// after the lease is released.
 class BufferLease {
 public:
     BufferLease() noexcept = default;
@@ -26,6 +29,14 @@ public:
     [[nodiscard]] int device() const noexcept;
     [[nodiscard]] std::size_t capacity() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
+
+    // Call after enqueueing work that reads or writes this buffer. The pool
+    // records a CUDA event on stream and defers reuse until it completes.
+    void record_use(cudaStream_t stream);
+
+    // Order work on another stream after every use recorded so far. Record
+    // that stream again after enqueueing its work to extend the lease safely.
+    void wait_for_uses_on(cudaStream_t stream);
 
 private:
     friend class DeviceBufferPool;
