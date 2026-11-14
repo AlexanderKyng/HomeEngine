@@ -28,6 +28,26 @@ add_executable(homeengine
 target_include_directories(homeengine PRIVATE include)
 target_link_libraries(homeengine PRIVATE CUDA::cudart CUDA::cublasLt)
 
+add_library(homeengine_safetensors STATIC
+    src/safetensors.cpp
+    src/safetensors_cuda.cu
+    src/cuda_buffer_pool.cu
+)
+target_include_directories(homeengine_safetensors PUBLIC include)
+target_link_libraries(homeengine_safetensors PUBLIC CUDA::cudart)
+
+add_executable(safetensors_info
+    src/safetensors_info.cpp
+)
+target_include_directories(safetensors_info PRIVATE include)
+target_link_libraries(safetensors_info PRIVATE homeengine_safetensors)
+
+add_executable(safetensors_bench
+    benchmarks/safetensors_bench.cpp
+)
+target_include_directories(safetensors_bench PRIVATE include)
+target_link_libraries(safetensors_bench PRIVATE homeengine_safetensors)
+
 add_executable(w8a8_gemm_bench
     benchmarks/w8a8_gemm_bench.cu
     src/cuda_buffer_pool.cu
@@ -64,6 +84,28 @@ target_link_libraries(w8a8_linear_bench PRIVATE CUDA::cudart CUDA::cublasLt)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(safetensors_test
+        tests/safetensors_test.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(safetensors_test PRIVATE include)
+    add_test(NAME safetensors_cpu COMMAND safetensors_test)
+    set_tests_properties(safetensors_cpu PROPERTIES
+        PASS_REGULAR_EXPRESSION "SAFETENSORS_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(safetensors_cuda_test
+        tests/safetensors_cuda_test.cu
+    )
+    target_include_directories(safetensors_cuda_test PRIVATE include)
+    target_link_libraries(safetensors_cuda_test PRIVATE homeengine_safetensors CUDA::cudart)
+    add_test(NAME safetensors_cuda_pool COMMAND safetensors_cuda_test)
+    set_tests_properties(safetensors_cuda_pool PROPERTIES
+        PASS_REGULAR_EXPRESSION "SAFETENSORS_CUDA_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_test(NAME homeengine_probe COMMAND homeengine probe)
     set_tests_properties(homeengine_probe PROPERTIES
         PASS_REGULAR_EXPRESSION "PROBE_STATUS: PASS"

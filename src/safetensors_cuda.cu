@@ -1,0 +1,41 @@
+#include "homeengine/safetensors.hpp"
+
+#include "homeengine/cuda_buffer_pool.hpp"
+
+#include <cuda_runtime.h>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace homeengine::safetensors {
+
+cuda::BufferLease File::load_cuda(std::string_view name, cuda::DeviceBufferPool& pool) const {
+    const auto& info = tensor(name);
+    if (info.byte_size > std::numeric_limits<std::size_t>::max())
+        throw std::runtime_error("tensor exceeds CUDA address space");
+    auto lease = pool.acquire(static_cast<std::size_t>(info.byte_size));
+    if (lease.device() != pool.device()) throw std::runtime_error("CUDA pool returned a lease for the wrong device");
+    if (lease.capacity() < info.byte_size) throw std::runtime_error("CUDA pool lease is smaller than requested tensor");
+    if (info.byte_size != 0) {
+        const auto* source = reinterpret_cast<const char*>(payload_data(info.data_offset));
+        int previous_device = 0;
+        auto status = cudaGetDevice(&previous_device);
+        if (status != cudaSuccess)
+            throw std::runtime_error("cannot query CUDA device before Safetensors copy: " + std::string(cudaGetErrorString(status)));
+        const bool changed_device = previous_device != lease.device();
+        if (changed_device) {
+            status = cudaSetDevice(lease.device());
+            if (status != cudaSuccess)
+                throw std::runtime_error("cannot select tensor pool CUDA device: " + std::string(cudaGetErrorString(status)));
+        }
+        const auto copy_status = cudaMemcpy(lease.data(), source, static_cast<std::size_t>(info.byte_size), cudaMemcpyHostToDevice);
+        const auto restore_status = changed_device ? cudaSetDevice(previous_device) : cudaSuccess;
+        if (copy_status != cudaSuccess)
+            throw std::runtime_error("Safetensors host-to-device copy failed: " + std::string(cudaGetErrorString(copy_status)));
+        if (restore_status != cudaSuccess)
+            throw std::runtime_error("cannot restore CUDA device after Safetensors copy: " + std::string(cudaGetErrorString(restore_status)));
+    }
+    return lease;
+}
+
+}  // namespace homeengine::safetensors
