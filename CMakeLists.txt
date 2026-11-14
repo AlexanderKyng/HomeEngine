@@ -52,6 +52,16 @@ add_executable(activation_quantization_bench
 target_include_directories(activation_quantization_bench PRIVATE include)
 target_link_libraries(activation_quantization_bench PRIVATE CUDA::cudart)
 
+add_executable(w8a8_linear_bench
+    benchmarks/w8a8_linear_bench.cu
+    src/cuda_buffer_pool.cu
+    src/activation_quantization.cu
+    src/w8a8_gemm.cu
+    src/w8a8_linear.cu
+)
+target_include_directories(w8a8_linear_bench PRIVATE include)
+target_link_libraries(w8a8_linear_bench PRIVATE CUDA::cudart CUDA::cublasLt)
+
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME homeengine_probe COMMAND homeengine probe)
@@ -119,5 +129,20 @@ if(BUILD_TESTING)
     set_tests_properties(activation_bf16_to_int8_cpu_reference PROPERTIES
         PASS_REGULAR_EXPRESSION "ACTIVATION_QUANTIZATION_TEST_STATUS: PASS"
         TIMEOUT 300
+    )
+
+    add_executable(w8a8_linear_test
+        tests/w8a8_linear_test.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+        src/w8a8_gemm.cu
+        src/w8a8_linear.cu
+    )
+    target_include_directories(w8a8_linear_test PRIVATE include)
+    target_link_libraries(w8a8_linear_test PRIVATE CUDA::cudart CUDA::cublasLt)
+    add_test(NAME w8a8_bf16_int8_int32_bf16_pipeline COMMAND w8a8_linear_test)
+    set_tests_properties(w8a8_bf16_int8_int32_bf16_pipeline PROPERTIES
+        PASS_REGULAR_EXPRESSION "W8A8_LINEAR_TEST_STATUS: PASS"
+        TIMEOUT 600
     )
 endif()
