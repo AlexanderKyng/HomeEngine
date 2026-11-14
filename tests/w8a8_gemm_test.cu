@@ -16,7 +16,7 @@ void check(cudaError_t status, const char* what) {
     if (status != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
 }
 
-void run_case(int device, int m, int n, int k) {
+void run_case(int device, int m, int n, int k, bool dense_high_magnitude = false) {
     check(cudaSetDevice(device), "cudaSetDevice");
     const auto a_bytes = static_cast<std::size_t>(m) * k;
     const auto b_bytes = static_cast<std::size_t>(k) * n;
@@ -38,16 +38,33 @@ void run_case(int device, int m, int n, int k) {
 
     std::vector<std::int8_t> host_a(a_bytes, 0);
     std::vector<std::int8_t> host_b(b_bytes);
-    for (int row = 0; row < m; ++row) {
-        for (int j = 0; j < 4; ++j) {
-            const int col = (row * 97 + j * 1021) % k;
-            host_a[static_cast<std::size_t>(row) * k + col] = static_cast<std::int8_t>(j + row % 5 + 1);
+    if (dense_high_magnitude) {
+        for (int row = 0; row < m; ++row) {
+            for (int col = 0; col < k; ++col) {
+                const int offset = (row * 17 + col * 13) % 31;
+                host_a[static_cast<std::size_t>(row) * k + col] =
+                    static_cast<std::int8_t>((row % 2 == 0) ? (96 + offset) : (-128 + offset));
+            }
         }
-    }
-    for (int row = 0; row < k; ++row) {
-        for (int col = 0; col < n; ++col) {
-            host_b[static_cast<std::size_t>(row) * n + col] =
-                static_cast<std::int8_t>((row * 13 + col * 7) % 17 - 8);
+        for (int row = 0; row < k; ++row) {
+            for (int col = 0; col < n; ++col) {
+                const int offset = (row * 19 + col * 7) % 29;
+                host_b[static_cast<std::size_t>(row) * n + col] =
+                    static_cast<std::int8_t>((col % 2 == 0) ? (96 + offset) : (-128 + offset));
+            }
+        }
+    } else {
+        for (int row = 0; row < m; ++row) {
+            for (int j = 0; j < 4; ++j) {
+                const int col = (row * 97 + j * 1021) % k;
+                host_a[static_cast<std::size_t>(row) * k + col] = static_cast<std::int8_t>(j + row % 5 + 1);
+            }
+        }
+        for (int row = 0; row < k; ++row) {
+            for (int col = 0; col < n; ++col) {
+                host_b[static_cast<std::size_t>(row) * n + col] =
+                    static_cast<std::int8_t>((row * 13 + col * 7) % 17 - 8);
+            }
         }
     }
 
@@ -82,6 +99,14 @@ void run_case(int device, int m, int n, int k) {
                 }
             }
         }
+        if (dense_high_magnitude) {
+            const bool has_large_odd = std::any_of(expected.begin(), expected.end(), [](std::int32_t v) {
+                return (v > (1 << 24) || v < -(1 << 24)) && ((v & 1) != 0);
+            });
+            if (!has_large_odd) {
+                throw std::runtime_error("dense high-magnitude test failed to produce odd |INT32| > 2^24");
+            }
+        }
         if (actual != expected) {
             const auto mismatch = std::mismatch(actual.begin(), actual.end(), expected.begin());
             throw std::runtime_error("CPU INT32 reference mismatch at output index " +
@@ -109,6 +134,7 @@ int main() {
             run_case(gpu, 1, 5120, 5120);
             run_case(gpu, 128, 17408, 5120);
             run_case(gpu, 2048, 5120, 5120);
+            run_case(gpu, 4, 5124, 5120, true);
         }
         std::cout << "W8A8_GEMM_TEST_STATUS: PASS\n";
         return 0;

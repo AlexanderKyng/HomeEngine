@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <sstream>
@@ -54,93 +55,180 @@ constexpr std::uint64_t kRequiredImplFlags =
     CUBLASLT_NUMERICAL_IMPL_FLAGS_ACCUMULATOR_32I |
     CUBLASLT_NUMERICAL_IMPL_FLAGS_INPUT_8I;
 
+// Transposes row-major B [K, N] into row-major B^T [N, K] (equivalent to
+// column-major [K, N]) using 128x128-byte shared tiles without bank conflicts.
+// Requires K and N divisible by 4 and 4-byte aligned pointers.
+__global__ __launch_bounds__(256)
+void transpose_b_kn_to_nk_kernel(const std::int8_t* __restrict__ src,
+                                 std::int8_t* __restrict__ dst,
+                                 int k,
+                                 int n) {
+    __shared__ std::uint32_t smem[4][32][33];
+    const int n4 = n >> 2;
+    const int k4 = k >> 2;
+    const int bx4 = static_cast<int>(blockIdx.x) * 32;
+    const int by4 = static_cast<int>(blockIdx.y) * 32;
+    const int tx = static_cast<int>(threadIdx.x);
+    const int ty = static_cast<int>(threadIdx.y);
+
+    const auto* __restrict__ src4 = reinterpret_cast<const std::uint32_t*>(src);
+    auto* __restrict__ dst4 = reinterpret_cast<std::uint32_t*>(dst);
+
+    const int nx4 = bx4 + tx;
+    if (nx4 < n4) {
+        #pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            const int ky4 = by4 + ty + j;
+            if (ky4 < k4) {
+                const std::size_t k_base = static_cast<std::size_t>(ky4) << 2;
+                const std::uint32_t r0 = __ldg(&src4[(k_base + 0) * static_cast<std::size_t>(n4) + nx4]);
+                const std::uint32_t r1 = __ldg(&src4[(k_base + 1) * static_cast<std::size_t>(n4) + nx4]);
+                const std::uint32_t r2 = __ldg(&src4[(k_base + 2) * static_cast<std::size_t>(n4) + nx4]);
+                const std::uint32_t r3 = __ldg(&src4[(k_base + 3) * static_cast<std::size_t>(n4) + nx4]);
+
+                const std::uint32_t t0 = __byte_perm(r0, r1, 0x5140);
+                const std::uint32_t t1 = __byte_perm(r0, r1, 0x7362);
+                const std::uint32_t t2 = __byte_perm(r2, r3, 0x5140);
+                const std::uint32_t t3 = __byte_perm(r2, r3, 0x7362);
+
+                smem[0][tx][ty + j] = __byte_perm(t0, t2, 0x5410);
+                smem[1][tx][ty + j] = __byte_perm(t0, t2, 0x7632);
+                smem[2][tx][ty + j] = __byte_perm(t1, t3, 0x5410);
+                smem[3][tx][ty + j] = __byte_perm(t1, t3, 0x7632);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int ky4_out = by4 + tx;
+    if (ky4_out < k4) {
+        #pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            const int nx4_out = bx4 + ty + j;
+            if (nx4_out < n4) {
+                const std::size_t n_base = static_cast<std::size_t>(nx4_out) << 2;
+                dst4[(n_base + 0) * static_cast<std::size_t>(k4) + ky4_out] = smem[0][ty + j][tx];
+                dst4[(n_base + 1) * static_cast<std::size_t>(k4) + ky4_out] = smem[1][ty + j][tx];
+                dst4[(n_base + 2) * static_cast<std::size_t>(k4) + ky4_out] = smem[2][ty + j][tx];
+                dst4[(n_base + 3) * static_cast<std::size_t>(k4) + ky4_out] = smem[3][ty + j][tx];
+            }
+        }
+    }
+}
+
 struct Plan {
     Plan() = default;
     Plan(const Plan&) = delete;
     Plan& operator=(const Plan&) = delete;
     Plan(Plan&& other) noexcept
         : operation(std::exchange(other.operation, nullptr)),
-          transform(std::exchange(other.transform, nullptr)),
-          source_a(std::exchange(other.source_a, nullptr)),
-          source_b(std::exchange(other.source_b, nullptr)),
-          a(std::exchange(other.a, nullptr)), b(std::exchange(other.b, nullptr)),
-          c(std::exchange(other.c, nullptr)), d(std::exchange(other.d, nullptr)),
-          output(std::exchange(other.output, nullptr)),
+          a(std::exchange(other.a, nullptr)),
+          b(std::exchange(other.b, nullptr)),
+          c(std::exchange(other.c, nullptr)),
+          d(std::exchange(other.d, nullptr)),
           algorithms(std::move(other.algorithms)) {}
     Plan& operator=(Plan&&) = delete;
 
     cublasLtMatmulDesc_t operation = nullptr;
-    cublasLtMatrixTransformDesc_t transform = nullptr;
-    cublasLtMatrixLayout_t source_a = nullptr;
-    cublasLtMatrixLayout_t source_b = nullptr;
     cublasLtMatrixLayout_t a = nullptr;
     cublasLtMatrixLayout_t b = nullptr;
     cublasLtMatrixLayout_t c = nullptr;
     cublasLtMatrixLayout_t d = nullptr;
-    cublasLtMatrixLayout_t output = nullptr;
     std::vector<cublasLtMatmulHeuristicResult_t> algorithms;
 
     ~Plan() {
         if (operation) cublasLtMatmulDescDestroy(operation);
-        if (transform) cublasLtMatrixTransformDescDestroy(transform);
-        if (source_a) cublasLtMatrixLayoutDestroy(source_a);
-        if (source_b) cublasLtMatrixLayoutDestroy(source_b);
         if (a) cublasLtMatrixLayoutDestroy(a);
         if (b) cublasLtMatrixLayoutDestroy(b);
         if (c) cublasLtMatrixLayoutDestroy(c);
         if (d) cublasLtMatrixLayoutDestroy(d);
-        if (output) cublasLtMatrixLayoutDestroy(output);
     }
 };
 
 using Shape = std::tuple<int, int, int>;
 
-template <typename T>
-void set_layout_order(cublasLtMatrixLayout_t layout, T order, const char* operation) {
-    check_cublas(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_ORDER,
-                                                 &order, sizeof(order)), operation);
+bool has_required_imma_flags(const cublasLtMatmulAlgo_t& algo) {
+    std::uint64_t flags = 0;
+    std::size_t written = 0;
+    return cublasLtMatmulAlgoCapGetAttribute(&algo,
+                                           CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+                                           &flags, sizeof(flags), &written) == CUBLAS_STATUS_SUCCESS &&
+           written == sizeof(flags) &&
+           (flags & kRequiredImplFlags) == kRequiredImplFlags;
+}
+
+void try_add_algo(cublasLtHandle_t handle,
+                  const Plan& plan,
+                  const cublasLtMatmulAlgo_t& algo,
+                  std::size_t workspace_bytes,
+                  std::vector<cublasLtMatmulHeuristicResult_t>& out) {
+    if (!has_required_imma_flags(algo)) return;
+    cublasLtMatmulHeuristicResult_t checked{};
+    if (cublasLtMatmulAlgoCheck(handle, plan.operation,
+                               plan.a, plan.b, plan.c, plan.d,
+                               &algo, &checked) == CUBLAS_STATUS_SUCCESS &&
+        checked.state == CUBLAS_STATUS_SUCCESS &&
+        checked.workspaceSize <= workspace_bytes) {
+        checked.algo = algo;
+        out.push_back(checked);
+    }
 }
 
 Plan make_plan(cublasLtHandle_t handle, int m, int n, int k, std::size_t workspace_bytes) {
     Plan plan;
     check_cublas(cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32I, CUDA_R_32I),
                  "cublasLtMatmulDescCreate(INT32)");
-    check_cublas(cublasLtMatrixTransformDescCreate(&plan.transform, CUDA_R_32F),
-                 "cublasLtMatrixTransformDescCreate");
 
-    // The public buffers are row-major. Reorder A to COL32 and transpose B
-    // into the Ampere COL32_2R_4R4 layout; cuBLASLt's IMMA path then runs NT.
-    // These transforms move INT8/INT32 values only and never dequantize them.
-    const cublasOperation_t op_n = CUBLAS_OP_N;
+    // Map row-major C[M, N] = A[M, K] * B[K, N] onto column-major TN:
+    // C_col[N, M] = (B_T_col[K, N])^T * A_col[K, M].
+    // This consumes A and writes C directly in row-major order without transforms.
     const cublasOperation_t op_t = CUBLAS_OP_T;
+    const cublasOperation_t op_n = CUBLAS_OP_N;
     check_cublas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_TRANSA,
-                                                &op_n, sizeof(op_n)),
+                                                &op_t, sizeof(op_t)),
                  "cublasLtMatmulDescSetAttribute(transa)");
     check_cublas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_TRANSB,
-                                                &op_t, sizeof(op_t)),
+                                                &op_n, sizeof(op_n)),
                  "cublasLtMatmulDescSetAttribute(transb)");
 
-    const cublasLtOrder_t row = CUBLASLT_ORDER_ROW;
-    const cublasLtOrder_t col32 = CUBLASLT_ORDER_COL32;
-    const cublasLtOrder_t col32_ampere = CUBLASLT_ORDER_COL32_2R_4R4;
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.source_a, CUDA_R_8I, m, k, k), "source A layout");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.source_b, CUDA_R_8I, k, n, n), "source B layout");
-    set_layout_order(plan.source_a, row, "source A order");
-    set_layout_order(plan.source_b, row, "source B order");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_8I, k, n, k), "IMMA A layout");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_8I, k, m, k), "IMMA B layout");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_32I, n, m, n), "IMMA C layout");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.d, CUDA_R_32I, n, m, n), "IMMA D layout");
 
-    const int a_ld = 32 * m;
-    const int b_ld = 32 * ((n + 7) / 8 * 8);
-    const int c_ld = 32 * m;
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_8I, m, k, a_ld), "IMMA A layout");
-    set_layout_order(plan.a, col32, "IMMA A order");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_8I, n, k, b_ld), "IMMA B layout");
-    set_layout_order(plan.b, col32_ampere, "IMMA B order");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_32I, m, n, c_ld), "IMMA C layout");
-    set_layout_order(plan.c, col32, "IMMA C order");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.d, CUDA_R_32I, m, n, c_ld), "IMMA D layout");
-    set_layout_order(plan.d, col32, "IMMA D order");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.output, CUDA_R_32I, m, n, n), "output layout");
-    set_layout_order(plan.output, row, "output order");
+    // Prefer SM86-tuned regular TN IMMA configurations when 16-byte aligned.
+    if ((n % 16) == 0) {
+        cublasLtMatmulAlgo_t tuned{};
+        if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32I, CUDA_R_32I,
+                                   CUDA_R_8I, CUDA_R_8I, CUDA_R_32I, CUDA_R_32I,
+                                   21, &tuned) == CUBLAS_STATUS_SUCCESS) {
+            std::uint32_t tile = CUBLASLT_MATMUL_TILE_128x128;
+            std::uint32_t stages = CUBLASLT_MATMUL_STAGES_64x5;
+            std::int32_t split_k = 1;
+            if (m <= 16) {
+                tile = CUBLASLT_MATMUL_TILE_64x64;
+                stages = n >= 16384 ? CUBLASLT_MATMUL_STAGES_64x5 : CUBLASLT_MATMUL_STAGES_128x5;
+                split_k = n >= 16384 ? 8 : 1;
+            } else if (m <= 256) {
+                tile = n >= 16384 ? CUBLASLT_MATMUL_TILE_256x128 : CUBLASLT_MATMUL_TILE_128x64;
+                stages = n >= 16384 ? CUBLASLT_MATMUL_STAGES_64x3 : CUBLASLT_MATMUL_STAGES_64x6;
+                split_k = n >= 16384 ? 4 : 2;
+            }
+            bool configured =
+                cublasLtMatmulAlgoConfigSetAttribute(&tuned, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                                     &tile, sizeof(tile)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulAlgoConfigSetAttribute(&tuned, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                                                     &stages, sizeof(stages)) == CUBLAS_STATUS_SUCCESS;
+            if (configured && split_k > 1) {
+                configured = cublasLtMatmulAlgoConfigSetAttribute(
+                                 &tuned, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                 &split_k, sizeof(split_k)) == CUBLAS_STATUS_SUCCESS;
+            }
+            if (configured) {
+                try_add_algo(handle, plan, tuned, workspace_bytes, plan.algorithms);
+            }
+        }
+    }
 
     cublasLtMatmulPreference_t preference = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&preference), "cublasLtMatmulPreferenceCreate");
@@ -149,6 +237,15 @@ Plan make_plan(cublasLtHandle_t handle, int m, int n, int k, std::size_t workspa
                          preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                          &workspace_bytes, sizeof(workspace_bytes)),
                      "cublasLtMatmulPreferenceSetAttribute(workspace)");
+        const std::uint32_t min_align = 4;
+        for (const auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+            check_cublas(cublasLtMatmulPreferenceSetAttribute(
+                             preference, attr, &min_align, sizeof(min_align)),
+                         "cublasLtMatmulPreferenceSetAttribute(min_alignment)");
+        }
         std::array<cublasLtMatmulHeuristicResult_t, 16> candidates{};
         int returned = 0;
         check_cublas(cublasLtMatmulAlgoGetHeuristic(handle, plan.operation,
@@ -160,12 +257,7 @@ Plan make_plan(cublasLtHandle_t handle, int m, int n, int k, std::size_t workspa
         for (int i = 0; i < returned; ++i) {
             const auto& candidate = candidates[i];
             if (candidate.state != CUBLAS_STATUS_SUCCESS || candidate.workspaceSize > workspace_bytes) continue;
-            std::uint64_t flags = 0;
-            std::size_t written = 0;
-            if (cublasLtMatmulAlgoCapGetAttribute(&candidate.algo,
-                                                  CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
-                                                  &flags, sizeof(flags), &written) == CUBLAS_STATUS_SUCCESS &&
-                written == sizeof(flags) && (flags & kRequiredImplFlags) == kRequiredImplFlags) {
+            if (has_required_imma_flags(candidate.algo)) {
                 plan.algorithms.push_back(candidate);
             }
         }
@@ -175,6 +267,51 @@ Plan make_plan(cublasLtHandle_t handle, int m, int n, int k, std::size_t workspa
         if (preference) cublasLtMatmulPreferenceDestroy(preference);
         throw;
     }
+
+    // Fallback search over IMMA algorithms when heuristics only surface dp4a on small shapes.
+    if (plan.algorithms.empty()) {
+        for (const int id : {21, 23}) {
+            cublasLtMatmulAlgo_t base_algo{};
+            if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32I, CUDA_R_32I,
+                                       CUDA_R_8I, CUDA_R_8I, CUDA_R_32I, CUDA_R_32I,
+                                       id, &base_algo) != CUBLAS_STATUS_SUCCESS ||
+                !has_required_imma_flags(base_algo)) {
+                continue;
+            }
+            std::size_t tiles_bytes = 0;
+            std::size_t stages_bytes = 0;
+            if (cublasLtMatmulAlgoCapGetAttribute(&base_algo, CUBLASLT_ALGO_CAP_TILE_IDS,
+                                                  nullptr, 0, &tiles_bytes) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatmulAlgoCapGetAttribute(&base_algo, CUBLASLT_ALGO_CAP_STAGES_IDS,
+                                                  nullptr, 0, &stages_bytes) != CUBLAS_STATUS_SUCCESS ||
+                tiles_bytes == 0 || stages_bytes == 0) {
+                continue;
+            }
+            std::vector<std::uint32_t> tiles(tiles_bytes / sizeof(std::uint32_t));
+            std::vector<std::uint32_t> stages(stages_bytes / sizeof(std::uint32_t));
+            if (cublasLtMatmulAlgoCapGetAttribute(&base_algo, CUBLASLT_ALGO_CAP_TILE_IDS,
+                                                  tiles.data(), tiles_bytes, &tiles_bytes) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatmulAlgoCapGetAttribute(&base_algo, CUBLASLT_ALGO_CAP_STAGES_IDS,
+                                                  stages.data(), stages_bytes, &stages_bytes) != CUBLAS_STATUS_SUCCESS) {
+                continue;
+            }
+            for (const std::uint32_t tile : tiles) {
+                for (const std::uint32_t stage : stages) {
+                    cublasLtMatmulAlgo_t algo = base_algo;
+                    if (cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                                             &tile, sizeof(tile)) == CUBLAS_STATUS_SUCCESS &&
+                        cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                                                             &stage, sizeof(stage)) == CUBLAS_STATUS_SUCCESS) {
+                        try_add_algo(handle, plan, algo, workspace_bytes, plan.algorithms);
+                    }
+                    if (plan.algorithms.size() >= 4) break;
+                }
+                if (plan.algorithms.size() >= 4) break;
+            }
+            if (!plan.algorithms.empty()) break;
+        }
+    }
+
     if (plan.algorithms.empty()) {
         std::ostringstream message;
         message << "cuBLASLt found no IMMA INT8->INT32 algorithm for M=" << m
@@ -287,69 +424,52 @@ void W8A8Gemm::matmul(BufferLease& a, BufferLease& b, BufferLease& c,
     a.wait_for_uses_on(stream);
     b.wait_for_uses_on(stream);
     c.wait_for_uses_on(stream);
-    impl_->tensor_a.wait_for_uses_on(stream);
     impl_->tensor_b.wait_for_uses_on(stream);
-    impl_->tensor_c.wait_for_uses_on(stream);
     impl_->workspace.wait_for_uses_on(stream);
 
-    const float transform_alpha = 1.0f;
-    const float transform_beta = 0.0f;
-    const auto transform_a_status = cublasLtMatrixTransform(impl_->handle, plan.transform,
-                                                            &transform_alpha, a.data(), plan.source_a,
-                                                            &transform_beta, nullptr, nullptr,
-                                                            impl_->tensor_a.data(), plan.a,
-                                                            stream);
-    a.record_use(stream);
-    impl_->tensor_a.record_use(stream);
-    check_cublas(transform_a_status, "cublasLtMatrixTransform(A to COL32)");
-    const cublasOperation_t transpose = CUBLAS_OP_T;
-    check_cublas(cublasLtMatrixTransformDescSetAttribute(plan.transform,
-                                                          CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA,
-                                                          &transpose, sizeof(transpose)),
-                 "cublasLtMatrixTransformDescSetAttribute(B transpose)");
-    const auto transform_b_status = cublasLtMatrixTransform(impl_->handle, plan.transform,
-                                                            &transform_alpha, b.data(), plan.source_b,
-                                                            &transform_beta, nullptr, nullptr,
-                                                            impl_->tensor_b.data(), plan.b,
-                                                            stream);
-    b.record_use(stream);
-    impl_->tensor_b.record_use(stream);
-    const cublasOperation_t no_transpose = CUBLAS_OP_N;
-    check_cublas(cublasLtMatrixTransformDescSetAttribute(plan.transform,
-                                                          CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA,
-                                                          &no_transpose, sizeof(no_transpose)),
-                 "cublasLtMatrixTransformDescSetAttribute(reset transpose)");
-    check_cublas(transform_b_status, "cublasLtMatrixTransform(B to COL32_2R_4R4)");
+    const dim3 transpose_block(32, 8);
+    const dim3 transpose_grid(static_cast<unsigned int>((n / 4 + 31) / 32),
+                              static_cast<unsigned int>((k / 4 + 31) / 32));
+    transpose_b_kn_to_nk_kernel<<<transpose_grid, transpose_block, 0, stream>>>(
+        static_cast<const std::int8_t*>(b.data()),
+        static_cast<std::int8_t*>(impl_->tensor_b.data()),
+        k, n);
+    const cudaError_t transpose_status = cudaGetLastError();
+    if (transpose_status != cudaSuccess) {
+        b.record_use(stream);
+        impl_->tensor_b.record_use(stream);
+        check_cuda(transpose_status, "transpose_b_kn_to_nk_kernel");
+    }
 
     const std::int32_t alpha = 1;
     const std::int32_t beta = 0;
     cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
+    bool used_workspace = false;
     for (const auto& candidate : plan.algorithms) {
         status = cublasLtMatmul(impl_->handle, plan.operation,
-                                &alpha, impl_->tensor_a.data(), plan.a,
-                                impl_->tensor_b.data(), plan.b,
-                                &beta, impl_->tensor_c.data(), plan.c,
-                                impl_->tensor_c.data(), plan.d,
+                                &alpha,
+                                impl_->tensor_b.data(), plan.a,
+                                a.data(), plan.b,
+                                &beta,
+                                c.data(), plan.c,
+                                c.data(), plan.d,
                                 &candidate.algo,
                                 impl_->workspace.data(), impl_->workspace_size,
                                 stream);
-        // Record even a failed attempt: this keeps all buffers quarantined if
-        // the library reports an error after placing work on the stream.
-        impl_->tensor_a.record_use(stream);
-        impl_->tensor_b.record_use(stream);
-        impl_->tensor_c.record_use(stream);
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            used_workspace = candidate.workspaceSize > 0;
+            break;
+        }
+    }
+    // Record stream uses once per accessed buffer; on failure quarantine workspace too.
+    a.record_use(stream);
+    b.record_use(stream);
+    c.record_use(stream);
+    impl_->tensor_b.record_use(stream);
+    if (used_workspace || status != CUBLAS_STATUS_SUCCESS) {
         impl_->workspace.record_use(stream);
-        if (status == CUBLAS_STATUS_SUCCESS) break;
     }
     check_cublas(status, "cublasLtMatmul(IMMA INT8->INT32)");
-    const auto transform_output_status = cublasLtMatrixTransform(impl_->handle, plan.transform,
-                                                                 &transform_alpha, impl_->tensor_c.data(), plan.d,
-                                                                 &transform_beta, nullptr, nullptr,
-                                                                 c.data(), plan.output,
-                                                                 stream);
-    c.record_use(stream);
-    impl_->tensor_c.record_use(stream);
-    check_cublas(transform_output_status, "cublasLtMatrixTransform(D to row-major)");
 }
 
 std::size_t W8A8Gemm::workspace_bytes() const noexcept {
