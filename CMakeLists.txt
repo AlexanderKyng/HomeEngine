@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(homeengine LANGUAGES CXX CUDA)
+
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0 OR
+   NOT CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 14.0)
+    message(FATAL_ERROR "HomeEngine requires CUDA Toolkit 13.x (found ${CMAKE_CUDA_COMPILER_VERSION})")
+endif()
+
+find_package(CUDAToolkit 13 REQUIRED)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_EXTENSIONS OFF)
+
+add_executable(homeengine
+    src/main.cpp
+    src/probe.cu
+)
+
+target_link_libraries(homeengine PRIVATE CUDA::cudart)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME homeengine_probe COMMAND homeengine probe)
+    set_tests_properties(homeengine_probe PROPERTIES
+        PASS_REGULAR_EXPRESSION "PROBE_STATUS: PASS"
+        TIMEOUT 60
+    )
+endif()
