@@ -1,6 +1,7 @@
 #include "homeengine/w8a8_gemm.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 
 #include <array>
 #include <cstddef>
@@ -15,6 +16,22 @@
 
 namespace homeengine::cuda {
 namespace {
+
+__global__ __launch_bounds__(256)
+void dequantize_int32_to_bf16_kernel(const std::int32_t* __restrict__ accumulators,
+                                    const float* __restrict__ activation_scales,
+                                    const float* __restrict__ weight_scales,
+                                    __nv_bfloat16* __restrict__ output,
+                                    int n) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+    const std::size_t index = static_cast<std::size_t>(row) * n + col;
+    const float accumulator = __int2float_rn(accumulators[index]);
+    const float activation_scaled = accumulator * activation_scales[row];
+    const float dequantized = activation_scaled * weight_scales[col];
+    output[index] = __float2bfloat16_rn(dequantized);
+}
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -647,8 +664,93 @@ void W8A8Gemm::matmul_prepared(BufferLease& a, BufferLease& prepared_b, BufferLe
     impl_->execute_prepared_matmul(plan, a, prepared_b, c, stream, true, nullptr);
 }
 
+void W8A8Gemm::matmul_prepared_dequantized(BufferLease& a,
+                                           BufferLease& prepared_b,
+                                           BufferLease& c_int32,
+                                           BufferLease& activation_scales,
+                                           BufferLease& weight_scales,
+                                           BufferLease& output_bf16,
+                                           int m,
+                                           int n,
+                                           int k,
+                                           cudaStream_t stream) {
+    matmul_prepared(a, prepared_b, c_int32, m, n, k, stream);
+    dequantize_int32_to_bf16(c_int32, activation_scales, weight_scales, output_bf16, m, n, stream);
+}
+
+void W8A8Gemm::matmul_dequantized(BufferLease& a,
+                                  BufferLease& b,
+                                  BufferLease& c_int32,
+                                  BufferLease& activation_scales,
+                                  BufferLease& weight_scales,
+                                  BufferLease& output_bf16,
+                                  int m,
+                                  int n,
+                                  int k,
+                                  cudaStream_t stream) {
+    matmul(a, b, c_int32, m, n, k, stream);
+    dequantize_int32_to_bf16(c_int32, activation_scales, weight_scales, output_bf16, m, n, stream);
+}
+
 std::size_t W8A8Gemm::workspace_bytes() const noexcept {
     return impl_ ? impl_->workspace_size : 0;
+}
+
+void dequantize_int32_to_bf16(BufferLease& accumulators,
+                              BufferLease& activation_scales,
+                              BufferLease& weight_scales,
+                              BufferLease& output,
+                              int m,
+                              int n,
+                              cudaStream_t stream) {
+    if (m <= 0 || n <= 0) {
+        throw std::invalid_argument("W8A8 dequantization dimensions must be positive");
+    }
+    if (!accumulators || !activation_scales || !weight_scales || !output) {
+        throw std::invalid_argument("W8A8 dequantization requires valid pooled leases");
+    }
+    const int device = accumulators.device();
+    if (activation_scales.device() != device || weight_scales.device() != device || output.device() != device) {
+        throw std::invalid_argument("W8A8 dequantization leases must belong to the same CUDA device");
+    }
+    const auto elements = checked_product(static_cast<std::size_t>(m), static_cast<std::size_t>(n),
+                                          "W8A8 dequantization output");
+    const auto accumulator_bytes = checked_product(elements, sizeof(std::int32_t), "W8A8 accumulator");
+    const auto output_bytes = checked_product(elements, sizeof(__nv_bfloat16), "W8A8 BF16 output");
+    const auto activation_scale_bytes = checked_product(static_cast<std::size_t>(m), sizeof(float),
+                                                        "W8A8 activation scales");
+    const auto weight_scale_bytes = checked_product(static_cast<std::size_t>(n), sizeof(float),
+                                                    "W8A8 weight scales");
+    if (accumulators.capacity() < accumulator_bytes || output.capacity() < output_bytes ||
+        activation_scales.capacity() < activation_scale_bytes || weight_scales.capacity() < weight_scale_bytes) {
+        throw std::invalid_argument("W8A8 dequantization lease capacity is too small");
+    }
+    if (accumulators.data() == output.data() || accumulators.data() == activation_scales.data() ||
+        accumulators.data() == weight_scales.data() || output.data() == activation_scales.data() ||
+        output.data() == weight_scales.data() || activation_scales.data() == weight_scales.data()) {
+        throw std::invalid_argument("W8A8 dequantization leases must not alias");
+    }
+
+    DeviceGuard guard(device);
+    accumulators.wait_for_uses_on(stream);
+    activation_scales.wait_for_uses_on(stream);
+    weight_scales.wait_for_uses_on(stream);
+    output.wait_for_uses_on(stream);
+    constexpr int threads = 256;
+    const dim3 block(threads);
+    const dim3 grid(static_cast<unsigned int>((n + threads - 1) / threads),
+                    static_cast<unsigned int>(m));
+    dequantize_int32_to_bf16_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const std::int32_t*>(accumulators.data()),
+        static_cast<const float*>(activation_scales.data()),
+        static_cast<const float*>(weight_scales.data()),
+        static_cast<__nv_bfloat16*>(output.data()), n);
+    const cudaError_t status = cudaGetLastError();
+    accumulators.record_use(stream);
+    activation_scales.record_use(stream);
+    weight_scales.record_use(stream);
+    output.record_use(stream);
+    check_cuda(status, "dequantize_int32_to_bf16_kernel");
 }
 
 }  // namespace homeengine::cuda

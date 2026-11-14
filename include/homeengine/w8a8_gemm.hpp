@@ -71,11 +71,51 @@ public:
                          int k,
                          cudaStream_t stream);
 
+    // Enqueues the prepared INT8 GEMM followed by the FP32-scaled BF16
+    // dequantization epilogue on the same stream. c_int32 and output_bf16 are
+    // separate pooled leases.
+    void matmul_prepared_dequantized(BufferLease& a,
+                                     BufferLease& prepared_b,
+                                     BufferLease& c_int32,
+                                     BufferLease& activation_scales,
+                                     BufferLease& weight_scales,
+                                     BufferLease& output_bf16,
+                                     int m,
+                                     int n,
+                                     int k,
+                                     cudaStream_t stream);
+
+    // Unprepared-weight form; otherwise has the same ordered GEMM + epilogue
+    // semantics as matmul_prepared_dequantized().
+    void matmul_dequantized(BufferLease& a,
+                            BufferLease& b,
+                            BufferLease& c_int32,
+                            BufferLease& activation_scales,
+                            BufferLease& weight_scales,
+                            BufferLease& output_bf16,
+                            int m,
+                            int n,
+                            int k,
+                            cudaStream_t stream);
+
     [[nodiscard]] std::size_t workspace_bytes() const noexcept;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Asynchronously converts row-major INT32 accumulators [M,N] to row-major
+// BF16 activations. Each output is round_to_bf16_rn(
+//   (float(accumulator) * activation_scales[row]) * weight_scales[column]).
+// Scales are FP32 vectors [M] and [N]. All buffers must be pooled leases on
+// the same device; every access is ordered and recorded on stream.
+void dequantize_int32_to_bf16(BufferLease& accumulators,
+                              BufferLease& activation_scales,
+                              BufferLease& weight_scales,
+                              BufferLease& output,
+                              int m,
+                              int n,
+                              cudaStream_t stream);
 
 }  // namespace homeengine::cuda

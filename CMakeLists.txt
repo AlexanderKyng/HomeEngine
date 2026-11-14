@@ -36,6 +36,14 @@ add_executable(w8a8_gemm_bench
 target_include_directories(w8a8_gemm_bench PRIVATE include)
 target_link_libraries(w8a8_gemm_bench PRIVATE CUDA::cudart CUDA::cublasLt)
 
+add_executable(w8a8_epilogue_bench
+    benchmarks/w8a8_epilogue_bench.cu
+    src/cuda_buffer_pool.cu
+    src/w8a8_gemm.cu
+)
+target_include_directories(w8a8_epilogue_bench PRIVATE include)
+target_link_libraries(w8a8_epilogue_bench PRIVATE CUDA::cudart CUDA::cublasLt)
+
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME homeengine_probe COMMAND homeengine probe)
@@ -76,6 +84,19 @@ if(BUILD_TESTING)
     add_test(NAME w8a8_gemm_cpu_int32_reference COMMAND w8a8_gemm_test)
     set_tests_properties(w8a8_gemm_cpu_int32_reference PROPERTIES
         PASS_REGULAR_EXPRESSION "W8A8_GEMM_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(w8a8_epilogue_test
+        tests/w8a8_epilogue_test.cu
+        src/cuda_buffer_pool.cu
+        src/w8a8_gemm.cu
+    )
+    target_include_directories(w8a8_epilogue_test PRIVATE include)
+    target_link_libraries(w8a8_epilogue_test PRIVATE CUDA::cudart CUDA::cublasLt)
+    add_test(NAME w8a8_int32_bf16_epilogue COMMAND w8a8_epilogue_test)
+    set_tests_properties(w8a8_int32_bf16_epilogue PROPERTIES
+        PASS_REGULAR_EXPRESSION "W8A8_EPILOGUE_TEST_STATUS: PASS"
         TIMEOUT 300
     )
 endif()

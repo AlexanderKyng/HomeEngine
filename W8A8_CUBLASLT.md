@@ -15,6 +15,8 @@ Weights can be prepared once in `[N, K]` row-major (`column-major [K, N]`, exact
 
 All paths validate leases, capacities, aliasing, and device ownership, order accesses via `wait_for_uses_on(stream)` / `record_use(stream)`, cache plans by `(M,N,K)`, and require `N % 4 == 0`, `K % 32 == 0`, and non-overflowing signed INT32 accumulation.
 
+The separate `dequantize_int32_to_bf16()` epilogue converts the row-major INT32 result using FP32 activation scales `[M]` and weight scales `[N]`, then rounds once to BF16 with round-to-nearest-even. `matmul_dequantized()` and `matmul_prepared_dequantized()` enqueue GEMM and epilogue in order on the same stream. This does not change GEMM accumulation or algorithm selection. See [W8A8_INT32_BF16_EPILOGUE.md](W8A8_INT32_BF16_EPILOGUE.md) for its test and isolated cost.
+
 ## Build, correctness, and benchmark
 
 Use CUDA Toolkit 13.4.x and build for the target SM86 GPUs:
