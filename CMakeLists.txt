@@ -20,8 +20,11 @@ add_executable(homeengine
     src/main.cpp
     src/probe.cu
     src/p2p_bench.cu
+    src/cuda_buffer_pool.cu
+    src/memory_bench.cu
 )
 
+target_include_directories(homeengine PRIVATE include)
 target_link_libraries(homeengine PRIVATE CUDA::cudart)
 
 include(CTest)
@@ -29,6 +32,18 @@ if(BUILD_TESTING)
     add_test(NAME homeengine_probe COMMAND homeengine probe)
     set_tests_properties(homeengine_probe PROPERTIES
         PASS_REGULAR_EXPRESSION "PROBE_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(cuda_buffer_pool_test
+        tests/cuda_buffer_pool_test.cu
+        src/cuda_buffer_pool.cu
+    )
+    target_include_directories(cuda_buffer_pool_test PRIVATE include)
+    target_link_libraries(cuda_buffer_pool_test PRIVATE CUDA::cudart)
+    add_test(NAME cuda_buffer_pool COMMAND cuda_buffer_pool_test)
+    set_tests_properties(cuda_buffer_pool PROPERTIES
+        PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 endif()
