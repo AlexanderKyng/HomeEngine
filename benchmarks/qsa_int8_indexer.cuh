@@ -187,6 +187,7 @@ __global__ void score_indexer(const int8_t* queries,
     for (int item = threadIdx.x; item < 16 * 16; item += blockDim.x) {
         const int query_offset = item / 16;
         const int block_offset = item - query_offset * 16;
+        if (query_offset >= chunk) continue;
         const int row = row_base + query_offset;
         const int block = block_base + block_offset;
         if (row >= rows || block >= blocks) continue;
@@ -221,27 +222,29 @@ __global__ void reconstruct_scores(const int32_t* raw_scores,
                                    int blocks,
                                    int chunk,
                                    int storage_chunk) {
-    const std::size_t item = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t count = static_cast<std::size_t>(rows) * blocks;
-    if (item >= count) return;
-    const int row = static_cast<int>(item / blocks);
-    const int block = static_cast<int>(item - static_cast<std::size_t>(row) * blocks);
-    const int batch = row / chunk;
-    const int query_storage_row = batch * storage_chunk + row % chunk;
-    if (block * kCompression + (kCompression - 1) > positions[row]) {
-        scores[item] = -CUDART_INF_F;
-        return;
-    }
-    float sum = 0.0f;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t item = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         item < count; item += stride) {
+        const int row = static_cast<int>(item / blocks);
+        const int block = static_cast<int>(item - static_cast<std::size_t>(row) * blocks);
+        const int batch = row / chunk;
+        const int query_storage_row = batch * storage_chunk + row % chunk;
+        if (block * kCompression + (kCompression - 1) > positions[row]) {
+            scores[item] = -CUDART_INF_F;
+            continue;
+        }
+        float sum = 0.0f;
 #pragma unroll
-    for (int head = 0; head < kHeads; ++head) {
-        const int32_t accumulator = raw_scores[item * kHeads + head];
-        const float reconstructed = static_cast<float>(accumulator) *
-            query_scales[static_cast<std::size_t>(query_storage_row) * kHeads + head] *
-            key_scales[static_cast<std::size_t>(batch) * blocks + block] * kScoreScale;
-        sum += reconstructed > 0.0f ? reconstructed : 0.0f;
+        for (int head = 0; head < kHeads; ++head) {
+            const int32_t accumulator = raw_scores[item * kHeads + head];
+            const float reconstructed = static_cast<float>(accumulator) *
+                query_scales[static_cast<std::size_t>(query_storage_row) * kHeads + head] *
+                key_scales[static_cast<std::size_t>(batch) * blocks + block] * kScoreScale;
+            sum += reconstructed > 0.0f ? reconstructed : 0.0f;
+        }
+        scores[item] = sum;
     }
-    scores[item] = sum;
 }
 
 }  // namespace qsa_int8

@@ -299,6 +299,7 @@ __global__ void score_indexer_wmma(const __nv_bfloat16* queries,
     for (int item = threadIdx.x; item < 16 * 16; item += blockDim.x) {
         const int query_offset = item / 16;
         const int block_offset = item - query_offset * 16;
+        if (query_offset >= chunk) continue;
         const int row = row_base + query_offset;
         const int block = block_base + block_offset;
         if (row >= rows || block >= blocks) continue;
@@ -1934,7 +1935,9 @@ bool run_int8_indexer_tests(int device) {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create QSA INT8-test stream");
     bool passed = false;
     try {
-        Case test(device, 1, 8192, false, 1, 3);
+        // B>1 decode uses one live query row per 16-row WMMA tile. Keep this
+        // case in the self-test so padded rows cannot cross batch boundaries.
+        Case test(device, 4, 8192, false, 1, 3);
         test.initialize(stream);
         test.allocate_split_workspace();
         test.prepare_paged_cache(stream);
@@ -1992,8 +1995,9 @@ bool run_int8_indexer_tests(int device) {
             if (block < 0 || block >= test.blocks) selection_valid = false;
         }
         passed = reconstruction_max_abs <= 1.0e-7 && selection_valid &&
-                 std::isfinite(quality.score_max_abs) && quality.score_max_abs < 0.05 &&
-                 std::isfinite(quality.attention_error.max_abs) && std::isfinite(quality.gated_error.max_abs);
+                 std::isfinite(quality.score_max_abs) && quality.score_p95_abs < 0.03 &&
+                 quality.score_p95_rel < 0.05 && quality.mean_recall >= 0.98 &&
+                 quality.attention_error.max_abs < 0.01 && quality.gated_error.max_abs < 0.01;
         std::cout << std::scientific << std::setprecision(8)
                   << "INT8_INDEXER_SELF_TEST,reconstruction_max_abs=" << reconstruction_max_abs
                   << ",score_max_abs=" << quality.score_max_abs << ",score_p95_abs=" << quality.score_p95_abs
