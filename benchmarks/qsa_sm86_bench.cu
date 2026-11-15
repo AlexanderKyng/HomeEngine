@@ -4,6 +4,8 @@
 #include <math_constants.h>
 #include <mma.h>
 
+#include "qsa_int8_indexer.cuh"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,6 +13,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -850,6 +853,11 @@ struct Case {
     DeviceArray<__nv_bfloat16> attention_output{0};
     DeviceArray<__nv_bfloat16> gated_output{0};
     DeviceArray<float> scores{0};
+    DeviceArray<std::int8_t> compressed_index_keys_int8{0};
+    DeviceArray<float> index_key_scales_int8{0};
+    DeviceArray<std::int8_t> index_queries_int8{0};
+    DeviceArray<float> index_query_scales_int8{0};
+    DeviceArray<std::int32_t> index_scores_int32{0};
     DeviceArray<float> sorted_scores{0};
     DeviceArray<int> sort_values{0};
     DeviceArray<int> sorted_values{0};
@@ -862,6 +870,8 @@ struct Case {
     DeviceArray<int> segment_offsets{0};
     DeviceArray<std::uint8_t> sort_workspace{0};
     std::size_t sort_workspace_bytes = 0;
+    bool int8_storage_allocated = false;
+    std::size_t int8_score_scratch_bytes = 0;
     std::vector<int> host_page_table;
     std::vector<int> host_inverse_page_table;
 
@@ -950,6 +960,32 @@ struct Case {
         sort_workspace = DeviceArray<std::uint8_t>(0);
         sort_workspace_bytes = 0;
         allocated_bytes -= bytes;
+    }
+
+    void ensure_int8_storage() {
+        if (int8_storage_allocated) return;
+        const std::size_t query_elements =
+            static_cast<std::size_t>(query_storage_rows) * kIndexHeads * kIndexDim;
+        const std::size_t key_elements = static_cast<std::size_t>(batch) * blocks * kIndexDim;
+        compressed_index_keys_int8 = allocate<std::int8_t>(key_elements);
+        index_key_scales_int8 = allocate<float>(static_cast<std::size_t>(batch) * blocks);
+        index_queries_int8 = allocate<std::int8_t>(query_elements);
+        index_query_scales_int8 = allocate<float>(static_cast<std::size_t>(query_storage_rows) * kIndexHeads);
+        int8_storage_allocated = true;
+    }
+
+    void ensure_int8_score_scratch() {
+        if (index_scores_int32.count() != 0) return;
+        index_scores_int32 = allocate<std::int32_t>(
+            static_cast<std::size_t>(rows) * blocks * kIndexHeads);
+        int8_score_scratch_bytes = index_scores_int32.bytes();
+    }
+
+    void release_int8_score_scratch() {
+        if (index_scores_int32.count() == 0) return;
+        index_scores_int32 = DeviceArray<std::int32_t>(0);
+        allocated_bytes -= int8_score_scratch_bytes;
+        int8_score_scratch_bytes = 0;
     }
 
     void initialize(cudaStream_t stream) {
@@ -1046,12 +1082,52 @@ struct Case {
             raw_index_queries.get(), index_queries.get(), index_query_positions.get(), query_storage_rows);
     }
 
+    void prepare_query_int8(cudaStream_t stream) {
+        qsa_int8::prepare_index_queries<<<query_storage_rows * kIndexHeads, kIndexDim, 0, stream>>>(
+            raw_index_queries.get(), index_queries_int8.get(), index_query_scales_int8.get(),
+            index_query_positions.get(), query_storage_rows);
+    }
+
+    void prepare_keys_int8(cudaStream_t stream, int start_block, int range_blocks) {
+        if (range_blocks <= 0) return;
+        qsa_int8::prepare_compressed_keys<<<batch * range_blocks, kIndexDim, 0, stream>>>(
+            raw_index_keys.get(), compressed_index_keys_int8.get(), index_key_scales_int8.get(),
+            context, blocks, start_block, range_blocks, batch);
+    }
+
     void score(cudaStream_t stream) {
         const int tiles_per_sequence = (chunk + 15) / 16;
         const dim3 grid((blocks + 15) / 16, batch * tiles_per_sequence);
         score_indexer_wmma<<<grid, kIndexHeads * 32, 0, stream>>>(
             index_queries.get(), compressed_index_keys.get(), query_positions.get(), scores.get(),
             rows, context, blocks, chunk, query_storage_chunk, batch);
+    }
+
+    void score_int8_raw(cudaStream_t stream) {
+        const int tiles_per_sequence = (chunk + 15) / 16;
+        const dim3 grid((blocks + 15) / 16, batch * tiles_per_sequence);
+        qsa_int8::score_indexer<true><<<grid, kIndexHeads * 32, 0, stream>>>(
+            index_queries_int8.get(), index_query_scales_int8.get(),
+            compressed_index_keys_int8.get(), index_key_scales_int8.get(),
+            query_positions.get(), index_scores_int32.get(), scores.get(), rows,
+            blocks, chunk, query_storage_chunk, batch);
+    }
+
+    void reconstruct_int8(cudaStream_t stream) {
+        const std::size_t count = static_cast<std::size_t>(rows) * blocks;
+        qsa_int8::reconstruct_scores<<<bounded_grid(count), 256, 0, stream>>>(
+            index_scores_int32.get(), index_query_scales_int8.get(), index_key_scales_int8.get(),
+            query_positions.get(), scores.get(), rows, blocks, chunk, query_storage_chunk);
+    }
+
+    void score_int8_fused(cudaStream_t stream) {
+        const int tiles_per_sequence = (chunk + 15) / 16;
+        const dim3 grid((blocks + 15) / 16, batch * tiles_per_sequence);
+        qsa_int8::score_indexer<false><<<grid, kIndexHeads * 32, 0, stream>>>(
+            index_queries_int8.get(), index_query_scales_int8.get(),
+            compressed_index_keys_int8.get(), index_key_scales_int8.get(),
+            query_positions.get(), index_scores_int32.get(), scores.get(), rows,
+            blocks, chunk, query_storage_chunk, batch);
     }
 
     void prepare_kv(cudaStream_t stream) {
@@ -1087,6 +1163,17 @@ struct Case {
             prepare_compressed_keys<<<batch * range_blocks, kIndexDim, 0, stream>>>(
                 raw_index_keys.get(), compressed_index_keys.get(), context, blocks,
                 blocks - range_blocks, range_blocks, batch);
+        }
+    }
+
+    void prepare_kv_paged_int8(cudaStream_t stream) {
+        const std::size_t count = static_cast<std::size_t>(batch) * chunk * kKvHeads * kHeadDim;
+        append_paged_kv_cache<<<bounded_grid(count), 256, 0, stream>>>(
+            key_cache.get(), value_cache.get(), new_keys.get(), new_values.get(), page_table.get(),
+            batch, context, pages_per_batch, chunk);
+        if (chunk >= kCompress) {
+            const int range_blocks = chunk / kCompress;
+            prepare_keys_int8(stream, blocks - range_blocks, range_blocks);
         }
     }
 
@@ -1136,6 +1223,16 @@ struct Case {
         score(stream);
         if (native_topk) sort_topk_native(stream);
         else sort_topk_cub(stream);
+        expand(stream);
+        attend_paged(stream);
+        gate(stream);
+    }
+
+    void run_paged_pipeline_int8(cudaStream_t stream) {
+        prepare_query_int8(stream);
+        prepare_kv_paged_int8(stream);
+        score_int8_fused(stream);
+        sort_topk_native(stream);
         expand(stream);
         attend_paged(stream);
         gate(stream);
@@ -1670,6 +1767,250 @@ bool same_selected_sets(const std::vector<int>& a, const std::vector<int>& b, in
     return true;
 }
 
+template <typename T>
+std::vector<T> copy_device_array(const DeviceArray<T>& device, const char* what) {
+    std::vector<T> host(device.count());
+    if (!host.empty()) {
+        check(cudaMemcpy(host.data(), device.get(), host.size() * sizeof(T), cudaMemcpyDeviceToHost), what);
+    }
+    return host;
+}
+
+float percentile(std::vector<float>& values, double fraction) {
+    if (values.empty()) return std::numeric_limits<float>::quiet_NaN();
+    const std::size_t index = static_cast<std::size_t>(std::ceil(fraction * values.size())) - 1;
+    std::nth_element(values.begin(), values.begin() + std::min(index, values.size() - 1), values.end());
+    return values[std::min(index, values.size() - 1)];
+}
+
+struct Int8Quality {
+    std::size_t score_count = 0;
+    double score_mae = 0.0;
+    double score_rmse = 0.0;
+    double score_max_abs = 0.0;
+    double score_max_rel = 0.0;
+    float score_p50_abs = 0.0f;
+    float score_p95_abs = 0.0f;
+    float score_p50_rel = 0.0f;
+    float score_p95_rel = 0.0f;
+    std::size_t near_threshold_count = 0;
+    float near_p95_abs = 0.0f;
+    float near_p95_rel = 0.0f;
+    double exact_set_fraction = 0.0;
+    double mean_recall = 0.0;
+    double mean_jaccard = 0.0;
+    double mean_index_differences = 0.0;
+    int first_diff_row = -1;
+    std::vector<int> bf16_only;
+    std::vector<int> int8_only;
+    ErrorStats attention_error;
+    ErrorStats gated_error;
+};
+
+Int8Quality analyze_int8_quality(const std::vector<float>& bf16_scores_unscaled,
+                                 const std::vector<float>& int8_scores_scaled,
+                                 const std::vector<int>& bf16_blocks,
+                                 const std::vector<int>& int8_blocks,
+                                 const std::vector<int>& positions,
+                                 int rows,
+                                 int blocks,
+                                 const std::vector<__nv_bfloat16>& bf16_attention,
+                                 const std::vector<__nv_bfloat16>& int8_attention,
+                                 const std::vector<__nv_bfloat16>& bf16_gated,
+                                 const std::vector<__nv_bfloat16>& int8_gated) {
+    const std::size_t expected_scores = static_cast<std::size_t>(rows) * blocks;
+    if (bf16_scores_unscaled.size() != expected_scores || int8_scores_scaled.size() != expected_scores ||
+        bf16_blocks.size() != static_cast<std::size_t>(rows) * kBlockBudget ||
+        int8_blocks.size() != bf16_blocks.size() || positions.size() != static_cast<std::size_t>(rows)) {
+        throw std::runtime_error("QSA INT8 comparison shape mismatch");
+    }
+
+    Int8Quality result;
+    std::vector<float> absolute_errors;
+    std::vector<float> relative_errors;
+    std::vector<float> near_absolute_errors;
+    std::vector<float> near_relative_errors;
+    absolute_errors.reserve(expected_scores);
+    relative_errors.reserve(expected_scores);
+    double sum_abs = 0.0;
+    double sum_sq = 0.0;
+    double max_relative = 0.0;
+    std::size_t set_rows = 0;
+    double recall_sum = 0.0;
+    double jaccard_sum = 0.0;
+    double differences_sum = 0.0;
+
+    for (int row = 0; row < rows; ++row) {
+        const int complete = std::min(blocks, (positions[row] + 1) / kCompress);
+        const int selected_count = std::min(kBlockBudget, complete);
+        const std::size_t score_base = static_cast<std::size_t>(row) * blocks;
+        const std::size_t selected_base = static_cast<std::size_t>(row) * kBlockBudget;
+        float threshold = std::numeric_limits<float>::infinity();
+        std::vector<int> reference_set;
+        std::vector<int> candidate_set;
+        reference_set.reserve(selected_count);
+        candidate_set.reserve(selected_count);
+        for (int i = 0; i < selected_count; ++i) {
+            const int reference_block = bf16_blocks[selected_base + i];
+            const int candidate_block = int8_blocks[selected_base + i];
+            if (reference_block >= 0 && reference_block < complete) {
+                reference_set.push_back(reference_block);
+                const float score = bf16_scores_unscaled[score_base + reference_block] * qsa_int8::kScoreScale;
+                threshold = std::min(threshold, score);
+            }
+            if (candidate_block >= 0 && candidate_block < complete) candidate_set.push_back(candidate_block);
+        }
+        std::sort(reference_set.begin(), reference_set.end());
+        std::sort(candidate_set.begin(), candidate_set.end());
+        std::vector<int> intersection;
+        intersection.reserve(std::min(reference_set.size(), candidate_set.size()));
+        std::set_intersection(reference_set.begin(), reference_set.end(), candidate_set.begin(), candidate_set.end(),
+                              std::back_inserter(intersection));
+        const std::size_t union_count = reference_set.size() + candidate_set.size() - intersection.size();
+        const double recall = reference_set.empty() ? 1.0
+            : static_cast<double>(intersection.size()) / reference_set.size();
+        const double jaccard = union_count == 0 ? 1.0
+            : static_cast<double>(intersection.size()) / union_count;
+        recall_sum += recall;
+        jaccard_sum += jaccard;
+        differences_sum += static_cast<double>(reference_set.size() + candidate_set.size() - 2 * intersection.size());
+        if (reference_set == candidate_set) ++set_rows;
+        else if (result.first_diff_row < 0) {
+            result.first_diff_row = row;
+            std::set_difference(reference_set.begin(), reference_set.end(), candidate_set.begin(), candidate_set.end(),
+                                std::back_inserter(result.bf16_only));
+            std::set_difference(candidate_set.begin(), candidate_set.end(), reference_set.begin(), reference_set.end(),
+                                std::back_inserter(result.int8_only));
+        }
+
+        const float threshold_band = std::max(std::abs(threshold) * 0.01f, 1.0e-8f);
+        for (int block = 0; block < complete; ++block) {
+            const float reference = bf16_scores_unscaled[score_base + block] * qsa_int8::kScoreScale;
+            const float candidate = int8_scores_scaled[score_base + block];
+            const float absolute = std::abs(candidate - reference);
+            const float relative = absolute / std::max(std::abs(reference), 1.0e-8f);
+            absolute_errors.push_back(absolute);
+            relative_errors.push_back(relative);
+            sum_abs += absolute;
+            sum_sq += static_cast<double>(absolute) * absolute;
+            max_relative = std::max(max_relative, static_cast<double>(relative));
+            result.score_max_abs = std::max(result.score_max_abs, static_cast<double>(absolute));
+            ++result.score_count;
+            if (std::abs(reference - threshold) <= threshold_band) {
+                near_absolute_errors.push_back(absolute);
+                near_relative_errors.push_back(relative);
+            }
+        }
+    }
+
+    result.score_mae = result.score_count == 0 ? 0.0 : sum_abs / result.score_count;
+    result.score_rmse = result.score_count == 0 ? 0.0 : std::sqrt(sum_sq / result.score_count);
+    result.score_max_rel = max_relative;
+    result.score_p50_abs = percentile(absolute_errors, 0.50);
+    result.score_p95_abs = percentile(absolute_errors, 0.95);
+    result.score_p50_rel = percentile(relative_errors, 0.50);
+    result.score_p95_rel = percentile(relative_errors, 0.95);
+    result.near_threshold_count = near_absolute_errors.size();
+    result.near_p95_abs = percentile(near_absolute_errors, 0.95);
+    result.near_p95_rel = percentile(near_relative_errors, 0.95);
+    result.exact_set_fraction = rows == 0 ? 1.0 : static_cast<double>(set_rows) / rows;
+    result.mean_recall = rows == 0 ? 1.0 : recall_sum / rows;
+    result.mean_jaccard = rows == 0 ? 1.0 : jaccard_sum / rows;
+    result.mean_index_differences = rows == 0 ? 0.0 : differences_sum / rows;
+    result.attention_error = compare(int8_attention, bf16_attention);
+    result.gated_error = compare(int8_gated, bf16_gated);
+    return result;
+}
+
+bool run_int8_indexer_tests(int device) {
+    check(cudaSetDevice(device), "select QSA INT8-test GPU");
+    check(cudaFree(nullptr), "initialize QSA INT8-test CUDA context");
+    cudaDeviceProp properties{};
+    check(cudaGetDeviceProperties(&properties, device), "query QSA INT8-test GPU");
+    if (properties.major != 8 || properties.minor != 6) {
+        throw std::runtime_error("QSA INT8 indexer tests require an SM86 GPU");
+    }
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create QSA INT8-test stream");
+    bool passed = false;
+    try {
+        Case test(device, 1, 8192, false, 1, 3);
+        test.initialize(stream);
+        test.allocate_split_workspace();
+        test.prepare_paged_cache(stream);
+        test.run_paged_pipeline(stream);
+        check(cudaGetLastError(), "launch BF16 QSA INT8-test reference");
+        check(cudaStreamSynchronize(stream), "synchronize BF16 QSA INT8-test reference");
+        if (!verify_reference(test, stream, true)) {
+            throw std::runtime_error("BF16 QSA reference failed before INT8 candidate test");
+        }
+        const auto bf16_scores = copy_device_array(test.scores, "copy BF16 INT8-test scores");
+        const auto bf16_blocks = copy_top_blocks(test);
+        const auto bf16_attention = copy_device_array(test.attention_output, "copy BF16 INT8-test attention");
+        const auto bf16_gated = copy_device_array(test.gated_output, "copy BF16 INT8-test gated output");
+
+        test.ensure_int8_storage();
+        test.prepare_keys_int8(stream, 0, test.blocks);
+        test.prepare_query_int8(stream);
+        test.ensure_int8_score_scratch();
+        test.score_int8_raw(stream);
+        test.reconstruct_int8(stream);
+        check(cudaGetLastError(), "launch raw INT8 score and reconstruction test");
+        check(cudaStreamSynchronize(stream), "synchronize raw INT8 score and reconstruction test");
+        const auto reconstructed = copy_device_array(test.scores, "copy separately reconstructed INT8-test scores");
+        test.release_int8_score_scratch();
+
+        test.score_int8_fused(stream);
+        test.sort_topk_native(stream);
+        test.expand(stream);
+        test.attend_paged(stream);
+        test.gate(stream);
+        check(cudaGetLastError(), "launch fused INT8 QSA-test pipeline");
+        check(cudaStreamSynchronize(stream), "synchronize fused INT8 QSA-test pipeline");
+        const auto int8_scores = copy_device_array(test.scores, "copy fused INT8-test scores");
+        const auto int8_blocks = copy_top_blocks(test);
+        const auto int8_attention = copy_device_array(test.attention_output, "copy INT8-test attention");
+        const auto int8_gated = copy_device_array(test.gated_output, "copy INT8-test gated output");
+
+        double reconstruction_max_abs = 0.0;
+        for (std::size_t i = 0; i < int8_scores.size(); ++i) {
+            const float a = reconstructed[i];
+            const float b = int8_scores[i];
+            if (std::isfinite(a) && std::isfinite(b)) {
+                reconstruction_max_abs = std::max(reconstruction_max_abs,
+                    std::abs(static_cast<double>(a) - b));
+            } else if (std::isfinite(a) != std::isfinite(b)) {
+                reconstruction_max_abs = std::numeric_limits<double>::infinity();
+            }
+        }
+        std::vector<int> positions(test.rows, test.context - 1);
+        const Int8Quality quality = analyze_int8_quality(
+            bf16_scores, int8_scores, bf16_blocks, int8_blocks, positions,
+            test.rows, test.blocks, bf16_attention, int8_attention, bf16_gated, int8_gated);
+        bool selection_valid = true;
+        for (int block : int8_blocks) {
+            if (block < 0 || block >= test.blocks) selection_valid = false;
+        }
+        passed = reconstruction_max_abs <= 1.0e-7 && selection_valid &&
+                 std::isfinite(quality.score_max_abs) && quality.score_max_abs < 0.05 &&
+                 std::isfinite(quality.attention_error.max_abs) && std::isfinite(quality.gated_error.max_abs);
+        std::cout << std::scientific << std::setprecision(8)
+                  << "INT8_INDEXER_SELF_TEST,reconstruction_max_abs=" << reconstruction_max_abs
+                  << ",score_max_abs=" << quality.score_max_abs << ",score_p95_abs=" << quality.score_p95_abs
+                  << ",score_p95_rel=" << quality.score_p95_rel << ",topk_recall=" << quality.mean_recall
+                  << ",topk_jaccard=" << quality.mean_jaccard
+                  << ",attention_max_abs=" << quality.attention_error.max_abs
+                  << ",gated_max_abs=" << quality.gated_error.max_abs
+                  << ",status=" << (passed ? "PASS" : "FAIL") << '\n' << std::defaultfloat;
+        check(cudaStreamSynchronize(stream), "finish QSA INT8-test stream");
+        cudaStreamDestroy(stream);
+    } catch (...) {
+        if (stream != nullptr) cudaStreamDestroy(stream);
+        throw;
+    }
+    return passed;
+}
+
 void run_case(int device, int batch, int context, bool prefill, int warmups, int iterations, bool do_verify) {
     check(cudaSetDevice(device), "select benchmark GPU");
     check(cudaFree(nullptr), "initialize CUDA context");
@@ -1828,6 +2169,14 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
                   << ",status=" << (topk_equal ? "PASS" : "FAIL") << '\n';
         if (!topk_equal) throw std::runtime_error("native Top-K selected a different set than CUB");
 
+        const Stats bf16_indexer = benchmark(stream, warmups, iterations, [&]() {
+            test.prepare_query(stream);
+            test.score(stream);
+            test.sort_topk_native(stream);
+            test.expand(stream);
+        });
+        report(test, "bf16_reference", "indexer_complete_topk_expand", bf16_indexer);
+
         const Stats native_paged_pipeline = benchmark(stream, warmups, iterations,
                                                       [&]() { test.run_paged_pipeline(stream); });
         const double native_tokens = static_cast<double>(test.rows) * 1.0e6 / native_paged_pipeline.median_us;
@@ -1852,6 +2201,174 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
                 throw std::runtime_error("native Top-K changed paged BF16 attention beyond tolerance");
             }
         }
+
+        // Capture the reference outputs before allocating the optional INT8
+        // cache. The BF16 path remains the default and is not rewritten.
+        test.run_paged_pipeline(stream);
+        check(cudaGetLastError(), "launch BF16 reference capture pipeline");
+        check(cudaStreamSynchronize(stream), "synchronize BF16 reference capture pipeline");
+        std::vector<float> bf16_scores(static_cast<std::size_t>(test.rows) * test.blocks);
+        check(cudaMemcpy(bf16_scores.data(), test.scores.get(), bf16_scores.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost), "copy BF16 reference scores");
+        const std::vector<int> bf16_blocks = copy_top_blocks(test);
+        std::vector<__nv_bfloat16> bf16_attention(static_cast<std::size_t>(test.rows) * kQHeads * kHeadDim);
+        std::vector<__nv_bfloat16> bf16_gated(bf16_attention.size());
+        check(cudaMemcpy(bf16_attention.data(), test.attention_output.get(),
+                         bf16_attention.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy BF16 reference paged-attention outputs");
+        check(cudaMemcpy(bf16_gated.data(), test.gated_output.get(),
+                         bf16_gated.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy BF16 reference gated outputs");
+
+        test.ensure_int8_storage();
+        test.prepare_keys_int8(stream, 0, test.blocks);
+        test.prepare_query_int8(stream);
+        check(cudaGetLastError(), "launch initial QSA INT8 cache preparation");
+        check(cudaStreamSynchronize(stream), "synchronize initial QSA INT8 cache preparation");
+        const std::size_t int8_key_data_bytes = test.compressed_index_keys_int8.bytes();
+        const std::size_t int8_key_scale_bytes = test.index_key_scales_int8.bytes();
+        const std::size_t int8_query_bytes = test.index_queries_int8.bytes();
+        const std::size_t int8_query_scale_bytes = test.index_query_scales_int8.bytes();
+        const std::size_t bf16_key_bytes = test.compressed_index_keys.bytes();
+        const int key_range_blocks = prefill ? test.chunk / kCompress : test.blocks;
+        const int key_start_block = prefill ? test.blocks - key_range_blocks : 0;
+        const Stats key_quant = benchmark(stream, warmups, iterations, [&]() {
+            test.prepare_keys_int8(stream, key_start_block, key_range_blocks);
+        });
+        report(test, "int8_s8s8", prefill ? "quantize_compressed_key_chunk" : "quantize_compressed_key_cache",
+               key_quant);
+        const Stats query_quant = benchmark(stream, warmups, iterations, [&]() { test.prepare_query_int8(stream); });
+        report(test, "int8_s8s8", "prepare_and_quantize_index_queries", query_quant);
+
+        test.ensure_int8_score_scratch();
+        const Stats int8_score_raw = benchmark(stream, warmups, iterations, [&]() { test.score_int8_raw(stream); });
+        report(test, "int8_tensor_core", "score_int32_accumulators", int8_score_raw);
+        const Stats int8_reconstruction = benchmark(stream, warmups, iterations, [&]() { test.reconstruct_int8(stream); });
+        report(test, "int8_tensor_core", "reconstruct_scale_relu_aggregate", int8_reconstruction);
+
+        test.score_int8_raw(stream);
+        test.reconstruct_int8(stream);
+        check(cudaGetLastError(), "launch separate INT8 score and reconstruction");
+        check(cudaStreamSynchronize(stream), "synchronize separate INT8 score and reconstruction");
+        const std::vector<float> separately_reconstructed = [&]() {
+            std::vector<float> output(static_cast<std::size_t>(test.rows) * test.blocks);
+            check(cudaMemcpy(output.data(), test.scores.get(), output.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                  "copy separately reconstructed INT8 scores");
+            return output;
+        }();
+        test.release_int8_score_scratch();
+
+        const Stats int8_score_fused = benchmark(stream, warmups, iterations, [&]() { test.score_int8_fused(stream); });
+        report(test, "int8_tensor_core", "score_reconstruct_relu_aggregate_fused", int8_score_fused);
+        test.score_int8_fused(stream);
+        check(cudaGetLastError(), "launch fused INT8 Tensor Core score");
+        check(cudaStreamSynchronize(stream), "synchronize fused INT8 Tensor Core score");
+        std::vector<float> fused_scores(static_cast<std::size_t>(test.rows) * test.blocks);
+        check(cudaMemcpy(fused_scores.data(), test.scores.get(), fused_scores.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost), "copy fused INT8 scores");
+        double fusion_max_abs = 0.0;
+        for (std::size_t i = 0; i < fused_scores.size(); ++i) {
+            if (std::isfinite(fused_scores[i]) && std::isfinite(separately_reconstructed[i])) {
+                fusion_max_abs = std::max(fusion_max_abs,
+                    std::abs(static_cast<double>(fused_scores[i]) - separately_reconstructed[i]));
+            } else if (std::isfinite(fused_scores[i]) != std::isfinite(separately_reconstructed[i])) {
+                fusion_max_abs = std::numeric_limits<double>::infinity();
+            }
+        }
+        const bool fusion_passed = fusion_max_abs <= 1.0e-7;
+        std::cout << "VERIFY_INT8_RECON_FUSION,mode=" << (prefill ? "prefill" : "decode")
+                  << ",B=" << batch << ",context=" << context << ",max_abs=" << fusion_max_abs
+                  << ",status=" << (fusion_passed ? "PASS" : "FAIL") << '\n';
+        if (!fusion_passed) throw std::runtime_error("fused and separately reconstructed INT8 scores differ");
+
+        const Stats int8_indexer = benchmark(stream, warmups, iterations, [&]() {
+            test.prepare_query_int8(stream);
+            test.score_int8_fused(stream);
+            test.sort_topk_native(stream);
+            test.expand(stream);
+        });
+        report(test, "int8_tensor_core", "indexer_complete_topk_expand", int8_indexer);
+        const Stats int8_pipeline = benchmark(stream, warmups, iterations,
+                                              [&]() { test.run_paged_pipeline_int8(stream); });
+        const double int8_tokens = static_cast<double>(test.rows) * 1.0e6 / int8_pipeline.median_us;
+        report(test, "int8_tensor_core_paged", "pipeline_including_incremental_kv", int8_pipeline, int8_tokens);
+
+        test.run_paged_pipeline_int8(stream);
+        check(cudaGetLastError(), "launch INT8 QSA validation pipeline");
+        check(cudaStreamSynchronize(stream), "synchronize INT8 QSA validation pipeline");
+        std::vector<float> int8_scores(static_cast<std::size_t>(test.rows) * test.blocks);
+        check(cudaMemcpy(int8_scores.data(), test.scores.get(), int8_scores.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost), "copy INT8 QSA scores");
+        const std::vector<int> int8_blocks = copy_top_blocks(test);
+        std::vector<__nv_bfloat16> int8_attention(bf16_attention.size());
+        std::vector<__nv_bfloat16> int8_gated(bf16_gated.size());
+        check(cudaMemcpy(int8_attention.data(), test.attention_output.get(),
+                         int8_attention.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy INT8-selected paged-attention outputs");
+        check(cudaMemcpy(int8_gated.data(), test.gated_output.get(),
+                         int8_gated.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy INT8-selected gated outputs");
+        std::vector<int> host_positions(test.rows);
+        for (int row = 0; row < test.rows; ++row) {
+            host_positions[row] = context - test.chunk + (row % test.chunk);
+        }
+        const Int8Quality quality = analyze_int8_quality(
+            bf16_scores, int8_scores, bf16_blocks, int8_blocks, host_positions,
+            test.rows, test.blocks, bf16_attention, int8_attention, bf16_gated, int8_gated);
+        std::cout << std::scientific << std::setprecision(9)
+                  << "QSA_INT8_QUALITY," << (prefill ? "prefill" : "decode") << ',' << batch << ',' << context
+                  << ',' << quality.score_count << ',' << quality.score_mae << ',' << quality.score_rmse
+                  << ',' << quality.score_max_abs << ',' << quality.score_p50_abs << ',' << quality.score_p95_abs
+                  << ',' << quality.score_max_rel << ',' << quality.score_p50_rel << ',' << quality.score_p95_rel
+                  << ',' << quality.near_threshold_count << ',' << quality.near_p95_abs << ',' << quality.near_p95_rel
+                  << ',' << quality.exact_set_fraction << ',' << quality.mean_recall << ',' << quality.mean_jaccard
+                  << ',' << quality.mean_index_differences << ',' << quality.attention_error.max_abs
+                  << ',' << quality.attention_error.rms << ',' << quality.gated_error.max_abs
+                  << ',' << quality.gated_error.rms << '\n' << std::defaultfloat;
+        if (quality.first_diff_row >= 0) {
+            std::cout << "QSA_INT8_DIFFS," << (prefill ? "prefill" : "decode") << ',' << batch << ',' << context
+                      << ',' << quality.first_diff_row << ",bf16_only=";
+            for (std::size_t i = 0; i < quality.bf16_only.size() && i < 16; ++i) {
+                if (i != 0) std::cout << '|';
+                std::cout << quality.bf16_only[i];
+            }
+            std::cout << ",int8_only=";
+            for (std::size_t i = 0; i < quality.int8_only.size() && i < 16; ++i) {
+                if (i != 0) std::cout << '|';
+                std::cout << quality.int8_only[i];
+            }
+            std::cout << '\n';
+        } else {
+            std::cout << "QSA_INT8_DIFFS," << (prefill ? "prefill" : "decode") << ',' << batch << ',' << context
+                      << ",-1,bf16_only=,int8_only=\n";
+        }
+        std::size_t free_after_int8 = 0;
+        check(cudaMemGetInfo(&free_after_int8, &total), "query VRAM after INT8 QSA case");
+        const std::size_t int8_key_bytes = int8_key_data_bytes + int8_key_scale_bytes;
+        const double indexer_speedup = bf16_indexer.median_us / int8_indexer.median_us;
+        const double pipeline_speedup = native_paged_pipeline.median_us / int8_pipeline.median_us;
+        std::cout << "QSA_INT8_STORAGE," << (prefill ? "prefill" : "decode") << ',' << batch << ',' << context
+                  << ',' << bf16_key_bytes << ',' << int8_key_data_bytes << ',' << int8_key_scale_bytes
+                  << ',' << (int8_query_bytes + int8_query_scale_bytes) << ','
+                  << (int8_key_bytes + int8_query_bytes + int8_query_scale_bytes) << ','
+                  << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0) << ','
+                  << static_cast<double>(free_before - free_after_int8) / (1024.0 * 1024.0) << '\n';
+        std::cout << std::fixed << std::setprecision(3)
+                  << "QSA_INT8_SUMMARY," << (prefill ? "prefill" : "decode") << ',' << batch << ',' << context
+                  << ',' << bf16_indexer.median_us << ',' << bf16_indexer.p95_us
+                  << ',' << int8_indexer.median_us << ',' << int8_indexer.p95_us << ',' << indexer_speedup
+                  << ',' << index_score.median_us << ',' << index_score.p95_us
+                  << ',' << int8_score_raw.median_us << ',' << int8_score_raw.p95_us
+                  << ',' << int8_reconstruction.median_us << ',' << int8_reconstruction.p95_us
+                  << ',' << int8_score_fused.median_us << ',' << int8_score_fused.p95_us
+                  << ',' << query_quant.median_us << ',' << query_quant.p95_us
+                  << ',' << key_quant.median_us << ',' << key_quant.p95_us
+                  << ',' << native_paged_pipeline.median_us << ',' << native_paged_pipeline.p95_us
+                  << ',' << int8_pipeline.median_us << ',' << int8_pipeline.p95_us << ',' << pipeline_speedup
+                  << ',' << int8_key_bytes << ',' << (int8_query_bytes + int8_query_scale_bytes)
+                  << ',' << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0)
+                  << ',' << static_cast<double>(free_before - free_after_int8) / (1024.0 * 1024.0)
+                  << '\n' << std::defaultfloat;
         check(cudaStreamSynchronize(stream), "synchronize completed QSA benchmark case");
         cudaStreamDestroy(stream);
     } catch (...) {
@@ -1928,11 +2445,31 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("QSA exact Top-K test suite failed");
             }
             std::cout << "VERIFY_TOPK_STATUS,PASS\n";
+            if (!run_int8_indexer_tests(options.device)) {
+                throw std::runtime_error("QSA INT8 indexer test suite failed");
+            }
+            std::cout << "VERIFY_INT8_INDEXER_STATUS,PASS\n";
         }
         if (options.self_test) return 0;
         std::cout << "# synthetic BF16 projected QSA tensors; query chunk=" << kPrefillChunk
                   << "; score/attention/topk kernels are benchmark-only, not runtime-integrated\n";
         std::cout << "RESULT,mode,B,context,query_rows,implementation,operation,median_us,p95_us,tokens_per_s,working_set_mib\n";
+        std::cout << "QSA_INT8_SUMMARY,mode,B,context,bf16_indexer_p50_us,bf16_indexer_p95_us"
+                     ",int8_indexer_p50_us,int8_indexer_p95_us,indexer_speedup,bf16_score_p50_us,bf16_score_p95_us"
+                     ",int8_raw_score_p50_us,int8_raw_score_p95_us,int8_reconstruction_p50_us,int8_reconstruction_p95_us"
+                     ",int8_fused_score_p50_us,int8_fused_score_p95_us,query_quant_p50_us,query_quant_p95_us"
+                     ",key_quant_p50_us,key_quant_p95_us,bf16_pipeline_p50_us,bf16_pipeline_p95_us"
+                     ",int8_pipeline_p50_us,int8_pipeline_p95_us,pipeline_speedup,int8_key_storage_bytes"
+                     ",int8_query_storage_bytes,int8_working_set_mib,int8_free_delta_mib\n";
+        std::cout << "QSA_INT8_QUALITY,mode,B,context,score_count,score_mae,score_rmse,score_max_abs"
+                     ",score_p50_abs,score_p95_abs,score_max_rel,score_p50_rel,score_p95_rel"
+                     ",near_threshold_count,near_threshold_p95_abs,near_threshold_p95_rel,exact_set_row_fraction"
+                     ",mean_topk_recall,mean_topk_jaccard,mean_index_differences,attention_max_abs,attention_rms"
+                     ",gated_max_abs,gated_rms\n";
+        std::cout << "QSA_INT8_STORAGE,mode,B,context,bf16_key_storage_bytes,int8_key_data_bytes"
+                     ",int8_key_scale_bytes,int8_query_and_scale_bytes,int8_extra_storage_with_bf16_fallback_bytes"
+                     ",int8_working_set_mib,int8_free_delta_mib\n";
+        std::cout << "QSA_INT8_DIFFS,mode,B,context,row,bf16_only,int8_only\n";
         for (const int context : options.contexts) {
             if (context < kCompress || context % kCompress != 0) {
                 std::cerr << "SKIP_CONTEXT," << context << ",must be a positive multiple of compression ratio " << kCompress << '\n';
