@@ -90,6 +90,11 @@ target_link_libraries(qsa_sm86_bench PRIVATE CUDA::cudart)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME qsa_paged_attention_sm86 COMMAND qsa_sm86_bench --self-test)
+    set_tests_properties(qsa_paged_attention_sm86 PROPERTIES
+        PASS_REGULAR_EXPRESSION "VERIFY_PAGED_ATTENTION_STATUS,PASS"
+    )
+
     add_executable(safetensors_test
         tests/safetensors_test.cpp
         src/safetensors.cpp

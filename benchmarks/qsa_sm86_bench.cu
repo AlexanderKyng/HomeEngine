@@ -13,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +32,10 @@ constexpr int kBlockBudget = kTokenBudget / kCompress;
 constexpr int kTailMax = kCompress - 1;
 constexpr int kMaxSelected = kTokenBudget + kTailMax;
 constexpr int kPrefillChunk = 128;
+constexpr int kKvPageSize = 128;
+constexpr int kAttentionSplits = 16;
+constexpr int kAttentionSplitTokens = (kMaxSelected + kAttentionSplits - 1) / kAttentionSplits;
+constexpr int kAttentionTileTokens = 16;
 constexpr float kRopeTheta = 1000000.0f;
 
 void check(cudaError_t status, const char* what) {
@@ -116,18 +121,50 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
+__host__ __device__ __forceinline__ __nv_bfloat16 deterministic_bf16(std::size_t index, std::uint32_t seed) {
+    std::uint32_t x = static_cast<std::uint32_t>(index) + seed + 0x9e3779b9u;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    const float unit = static_cast<float>(x & 0xffffu) * (1.0f / 32768.0f) - 1.0f;
+    return __float2bfloat16_rn(unit * 0.5f);
+}
+
 __global__ void fill_bf16(__nv_bfloat16* output, std::size_t count, std::uint32_t seed) {
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < count; i += stride) {
-        std::uint32_t x = static_cast<std::uint32_t>(i) + seed + 0x9e3779b9u;
-        x ^= x >> 16;
-        x *= 0x7feb352du;
-        x ^= x >> 15;
-        x *= 0x846ca68bu;
-        x ^= x >> 16;
-        const float unit = static_cast<float>(x & 0xffffu) * (1.0f / 32768.0f) - 1.0f;
-        output[i] = __float2bfloat16_rn(unit * 0.5f);
+        output[i] = deterministic_bf16(i, seed);
+    }
+}
+
+__global__ void fill_paged_bf16(__nv_bfloat16* output,
+                                const int* inverse_page_table,
+                                int batches,
+                                int context,
+                                int pages_per_batch,
+                                std::uint32_t seed) {
+    constexpr std::size_t kElementsPerToken = kKvHeads * kHeadDim;
+    const std::size_t tokens_per_batch = static_cast<std::size_t>(pages_per_batch) * kKvPageSize;
+    const std::size_t total = static_cast<std::size_t>(batches) * tokens_per_batch * kElementsPerToken;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const std::size_t physical_token = i / kElementsPerToken;
+        const int batch = static_cast<int>(physical_token / tokens_per_batch);
+        const int physical_page = static_cast<int>((physical_token / kKvPageSize) % pages_per_batch);
+        const int page_offset = static_cast<int>(physical_token % kKvPageSize);
+        const int logical_page = inverse_page_table[batch * pages_per_batch + physical_page];
+        const int logical_token = logical_page * kKvPageSize + page_offset;
+        if (logical_token >= context) {
+            output[i] = __float2bfloat16_rn(0.0f);
+            continue;
+        }
+        const std::size_t logical_index =
+            (static_cast<std::size_t>(batch) * context + logical_token) * kElementsPerToken + i % kElementsPerToken;
+        output[i] = deterministic_bf16(logical_index, seed);
     }
 }
 
@@ -421,6 +458,215 @@ __global__ void sparse_attention(const __nv_bfloat16* queries,
         __float2bfloat16_rn(accumulator);
 }
 
+__global__ void append_paged_kv_cache(__nv_bfloat16* key_cache,
+                                      __nv_bfloat16* value_cache,
+                                      const __nv_bfloat16* new_keys,
+                                      const __nv_bfloat16* new_values,
+                                      const int* page_table,
+                                      int batches,
+                                      int context,
+                                      int pages_per_batch,
+                                      int chunk) {
+    constexpr int kElementsPerToken = kKvHeads * kHeadDim;
+    const std::size_t row_items = static_cast<std::size_t>(chunk) * kElementsPerToken;
+    const std::size_t total = static_cast<std::size_t>(batches) * row_items;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const int batch = static_cast<int>(i / row_items);
+        const std::size_t in_row = i - static_cast<std::size_t>(batch) * row_items;
+        const int token = context - chunk + static_cast<int>(in_row / kElementsPerToken);
+        const int logical_page = token / kKvPageSize;
+        const int page_offset = token % kKvPageSize;
+        const int physical_page = page_table[batch * pages_per_batch + logical_page];
+        const std::size_t destination =
+            ((static_cast<std::size_t>(batch) * pages_per_batch + physical_page) * kKvPageSize + page_offset) *
+                kElementsPerToken + in_row % kElementsPerToken;
+        key_cache[destination] = new_keys[i];
+        value_cache[destination] = new_values[i];
+    }
+}
+
+__global__ void paged_split_attention(const __nv_bfloat16* queries,
+                                      const __nv_bfloat16* key_cache,
+                                      const __nv_bfloat16* value_cache,
+                                      const int* query_batches,
+                                      const int* token_indices,
+                                      const int* selected_counts,
+                                      const int* page_table,
+                                      float* partial_values,
+                                      float* partial_stats,
+                                      int rows,
+                                      int context,
+                                      int pages_per_batch) {
+    const int row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int split = blockIdx.z;
+    if (row >= rows || head >= kQHeads || split >= kAttentionSplits) return;
+
+    const int batch = query_batches[row];
+    const int kv_head = head / (kQHeads / kKvHeads);
+    const int count = selected_counts[row];
+    const int split_begin = split * kAttentionSplitTokens;
+    const int split_end = min(count, split_begin + kAttentionSplitTokens);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int dim = threadIdx.x;
+    const __nv_bfloat16* q = queries + (static_cast<std::size_t>(row) * kQHeads + head) * kHeadDim;
+
+    __shared__ float tile_logits[kAttentionTileTokens];
+    __shared__ float tile_weights[kAttentionTileTokens];
+    __shared__ int tile_physical_pages[kAttentionTileTokens];
+    __shared__ int tile_offsets[kAttentionTileTokens];
+    __shared__ float warp_values[8];
+    __shared__ float tile_maximum;
+    __shared__ float tile_sum;
+
+    float running_max = -CUDART_INF_F;
+    float running_sum = 0.0f;
+    float accumulator = 0.0f;
+
+    for (int tile_begin = split_begin; tile_begin < split_end; tile_begin += kAttentionTileTokens) {
+        #pragma unroll
+        for (int j = warp; j < kAttentionTileTokens; j += 8) {
+            const int selected = tile_begin + j;
+            int token = -1;
+            int physical_page = -1;
+            int page_offset = 0;
+            if (selected < split_end) {
+                token = token_indices[static_cast<std::size_t>(row) * kMaxSelected + selected];
+                if (token >= 0 && token < context) {
+                    const int logical_page = token / kKvPageSize;
+                    page_offset = token % kKvPageSize;
+                    physical_page = page_table[batch * pages_per_batch + logical_page];
+                } else {
+                    token = -1;
+                }
+            }
+            if (lane == 0) {
+                tile_physical_pages[j] = physical_page;
+                tile_offsets[j] = page_offset;
+            }
+
+            float dot = 0.0f;
+            if (token >= 0) {
+                const std::size_t kv_base =
+                    ((static_cast<std::size_t>(batch) * pages_per_batch + physical_page) * kKvPageSize + page_offset) *
+                        kKvHeads * kHeadDim + kv_head * kHeadDim;
+                #pragma unroll
+                for (int pair = 0; pair < kHeadDim / 64; ++pair) {
+                    const int d = lane * 2 + pair * 64;
+                    const float2 q_pair = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(q + d));
+                    const float2 k_pair = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(key_cache + kv_base + d));
+                    dot = fmaf(q_pair.x, k_pair.x, dot);
+                    dot = fmaf(q_pair.y, k_pair.y, dot);
+                }
+                dot = warp_sum(dot) * (1.0f / 16.0f);
+            }
+            if (lane == 0) tile_logits[j] = token >= 0 ? dot : -CUDART_INF_F;
+        }
+        __syncthreads();
+
+        float local_maximum = -CUDART_INF_F;
+        for (int j = threadIdx.x; j < kAttentionTileTokens; j += blockDim.x) {
+            local_maximum = fmaxf(local_maximum, tile_logits[j]);
+        }
+        for (int delta = 16; delta != 0; delta >>= 1) {
+            local_maximum = fmaxf(local_maximum, __shfl_down_sync(0xffffffffu, local_maximum, delta));
+        }
+        if (lane == 0) warp_values[warp] = local_maximum;
+        __syncthreads();
+        if (warp == 0) {
+            float value = lane < 8 ? warp_values[lane] : -CUDART_INF_F;
+            for (int delta = 16; delta != 0; delta >>= 1) {
+                value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, delta));
+            }
+            if (lane == 0) tile_maximum = value;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const float value = lane < kAttentionTileTokens && isfinite(tile_maximum)
+                ? expf(tile_logits[lane] - tile_maximum) : 0.0f;
+            if (lane < kAttentionTileTokens) tile_weights[lane] = value;
+            const float sum = warp_sum(value);
+            if (lane == 0) tile_sum = sum;
+        }
+        __syncthreads();
+
+        if (isfinite(tile_maximum)) {
+            const float next_maximum = fmaxf(running_max, tile_maximum);
+            const float old_scale = isfinite(running_max) ? expf(running_max - next_maximum) : 0.0f;
+            const float tile_scale = expf(tile_maximum - next_maximum);
+            float tile_accumulator = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < kAttentionTileTokens; ++j) {
+                const float weight = tile_weights[j] * tile_scale;
+                const int physical_page = tile_physical_pages[j];
+                if (weight == 0.0f || physical_page < 0) continue;
+                const std::size_t v_index =
+                    ((static_cast<std::size_t>(batch) * pages_per_batch + physical_page) * kKvPageSize + tile_offsets[j]) *
+                        kKvHeads * kHeadDim + kv_head * kHeadDim + dim;
+                tile_accumulator = fmaf(weight, __bfloat162float(value_cache[v_index]), tile_accumulator);
+            }
+            accumulator = fmaf(old_scale, accumulator, tile_accumulator);
+            running_sum = fmaf(old_scale, running_sum, tile_sum * tile_scale);
+            running_max = next_maximum;
+        }
+        __syncthreads();
+    }
+
+    const std::size_t partial_index =
+        ((static_cast<std::size_t>(row) * kQHeads + head) * kAttentionSplits + split);
+    if (threadIdx.x == 0) {
+        partial_stats[partial_index * 2] = running_max;
+        partial_stats[partial_index * 2 + 1] = running_sum;
+    }
+    partial_values[partial_index * kHeadDim + dim] = accumulator;
+}
+
+__global__ void merge_split_attention(const float* partial_values,
+                                      const float* partial_stats,
+                                      __nv_bfloat16* output,
+                                      int rows) {
+    const int row = blockIdx.x;
+    const int head = blockIdx.y;
+    if (row >= rows || head >= kQHeads) return;
+    const std::size_t group = static_cast<std::size_t>(row) * kQHeads + head;
+    __shared__ float merge_weights[kAttentionSplits];
+    __shared__ float denominator;
+    if (threadIdx.x == 0) {
+        float maximum = -CUDART_INF_F;
+        for (int split = 0; split < kAttentionSplits; ++split) {
+            const float local_maximum = partial_stats[(group * kAttentionSplits + split) * 2];
+            maximum = fmaxf(maximum, local_maximum);
+        }
+        float sum = 0.0f;
+        for (int split = 0; split < kAttentionSplits; ++split) {
+            const std::size_t index = (group * kAttentionSplits + split) * 2;
+            const float local_maximum = partial_stats[index];
+            const float local_sum = partial_stats[index + 1];
+            const float weight = isfinite(local_maximum) ? expf(local_maximum - maximum) : 0.0f;
+            merge_weights[split] = weight;
+            sum = fmaf(weight, local_sum, sum);
+        }
+        denominator = sum;
+    }
+    __syncthreads();
+
+    const int dim = threadIdx.x;
+    float value = 0.0f;
+    for (int split = 0; split < kAttentionSplits; ++split) {
+        const std::size_t index =
+            ((group * kAttentionSplits + split) * kHeadDim + dim);
+        value = fmaf(merge_weights[split], partial_values[index], value);
+    }
+    const float result = denominator > 0.0f ? value / denominator : 0.0f;
+    output[group * kHeadDim + dim] = __float2bfloat16_rn(result);
+}
+
 __global__ void apply_output_gate(const __nv_bfloat16* attention_output,
                                   const __nv_bfloat16* gate,
                                   __nv_bfloat16* output,
@@ -445,6 +691,8 @@ struct Case {
     int device = 0;
     int batch = 1;
     int context = 8192;
+    int pages_per_batch = 0;
+    int page_storage_tokens = 0;
     int chunk = 1;
     int query_storage_chunk = 16;
     int query_storage_rows = 16;
@@ -462,6 +710,10 @@ struct Case {
     DeviceArray<__nv_bfloat16> main_queries{0};
     DeviceArray<__nv_bfloat16> key_cache{0};
     DeviceArray<__nv_bfloat16> value_cache{0};
+    DeviceArray<int> page_table{0};
+    DeviceArray<int> inverse_page_table{0};
+    DeviceArray<float> partial_values{0};
+    DeviceArray<float> partial_stats{0};
     DeviceArray<__nv_bfloat16> new_keys{0};
     DeviceArray<__nv_bfloat16> new_values{0};
     DeviceArray<__nv_bfloat16> gates{0};
@@ -480,9 +732,13 @@ struct Case {
     DeviceArray<int> segment_offsets{0};
     DeviceArray<std::uint8_t> sort_workspace{0};
     std::size_t sort_workspace_bytes = 0;
+    std::vector<int> host_page_table;
+    std::vector<int> host_inverse_page_table;
 
     Case(int device_id, int batch_size, int context_length, bool is_prefill, int warmup_count, int iteration_count)
         : device(device_id), batch(batch_size), context(context_length),
+          pages_per_batch((context_length + kKvPageSize - 1) / kKvPageSize),
+          page_storage_tokens(pages_per_batch * kKvPageSize),
           chunk(is_prefill ? std::min(kPrefillChunk, context_length) : 1),
           prefill(is_prefill), rows(batch_size * chunk), blocks(context_length / kCompress),
           warmups(warmup_count), iterations(iteration_count) {
@@ -503,10 +759,11 @@ struct Case {
     void allocate_all() {
         const std::size_t rows = static_cast<std::size_t>(this->rows);
         const std::size_t cache_tokens = static_cast<std::size_t>(batch) * context;
+        const std::size_t kv_cache_tokens = static_cast<std::size_t>(batch) * page_storage_tokens;
         const std::size_t q_elements = rows * kQHeads * kHeadDim;
         const std::size_t index_q_elements = static_cast<std::size_t>(query_storage_rows) * kIndexHeads * kIndexDim;
         const std::size_t index_k_elements = cache_tokens * kIndexDim;
-        const std::size_t kv_elements = cache_tokens * kKvHeads * kHeadDim;
+        const std::size_t kv_elements = kv_cache_tokens * kKvHeads * kHeadDim;
         const std::size_t sort_elements = rows * blocks;
         const std::size_t output_elements = q_elements;
 
@@ -517,6 +774,8 @@ struct Case {
         main_queries = allocate<__nv_bfloat16>(q_elements);
         key_cache = allocate<__nv_bfloat16>(kv_elements);
         value_cache = allocate<__nv_bfloat16>(kv_elements);
+        page_table = allocate<int>(static_cast<std::size_t>(batch) * pages_per_batch);
+        inverse_page_table = allocate<int>(static_cast<std::size_t>(batch) * pages_per_batch);
         new_keys = allocate<__nv_bfloat16>(static_cast<std::size_t>(batch) * chunk * kKvHeads * kHeadDim);
         new_values = allocate<__nv_bfloat16>(static_cast<std::size_t>(batch) * chunk * kKvHeads * kHeadDim);
         gates = allocate<__nv_bfloat16>(output_elements);
@@ -557,6 +816,28 @@ struct Case {
         init(new_keys, 6007u + static_cast<std::uint32_t>(device));
         init(new_values, 7001u + static_cast<std::uint32_t>(device));
         init(gates, 8009u + static_cast<std::uint32_t>(device));
+
+        host_page_table.resize(static_cast<std::size_t>(batch) * pages_per_batch);
+        host_inverse_page_table.resize(host_page_table.size());
+        for (int b = 0; b < batch; ++b) {
+            std::vector<int> permutation(pages_per_batch);
+            std::iota(permutation.begin(), permutation.end(), 0);
+            std::mt19937 generator(static_cast<std::uint32_t>(0x51a7u + device * 101 + context * 17 + b));
+            std::shuffle(permutation.begin(), permutation.end(), generator);
+            if (pages_per_batch > 1 && std::is_sorted(permutation.begin(), permutation.end())) {
+                std::swap(permutation.front(), permutation.back());
+            }
+            for (int logical_page = 0; logical_page < pages_per_batch; ++logical_page) {
+                const int physical_page = permutation[logical_page];
+                host_page_table[b * pages_per_batch + logical_page] = physical_page;
+                host_inverse_page_table[b * pages_per_batch + physical_page] = logical_page;
+            }
+        }
+        check(cudaMemcpyAsync(page_table.get(), host_page_table.data(), host_page_table.size() * sizeof(int),
+                              cudaMemcpyHostToDevice, stream), "upload QSA page table");
+        check(cudaMemcpyAsync(inverse_page_table.get(), host_inverse_page_table.data(),
+                              host_inverse_page_table.size() * sizeof(int), cudaMemcpyHostToDevice, stream),
+              "upload inverse QSA page table");
 
         std::vector<int> host_batches(rows);
         std::vector<int> host_positions(rows);
@@ -634,10 +915,51 @@ struct Case {
         }
     }
 
+    void prepare_paged_cache(cudaStream_t stream) {
+        const std::size_t count = static_cast<std::size_t>(batch) * page_storage_tokens * kKvHeads * kHeadDim;
+        fill_paged_bf16<<<bounded_grid(count), 256, 0, stream>>>(
+            key_cache.get(), inverse_page_table.get(), batch, context, pages_per_batch,
+            4001u + static_cast<std::uint32_t>(device));
+        fill_paged_bf16<<<bounded_grid(count), 256, 0, stream>>>(
+            value_cache.get(), inverse_page_table.get(), batch, context, pages_per_batch,
+            5003u + static_cast<std::uint32_t>(device));
+        prepare_kv_paged(stream);
+    }
+
+    void prepare_kv_paged(cudaStream_t stream) {
+        const std::size_t count = static_cast<std::size_t>(batch) * chunk * kKvHeads * kHeadDim;
+        append_paged_kv_cache<<<bounded_grid(count), 256, 0, stream>>>(
+            key_cache.get(), value_cache.get(), new_keys.get(), new_values.get(), page_table.get(),
+            batch, context, pages_per_batch, chunk);
+        if (chunk >= kCompress) {
+            const int range_blocks = chunk / kCompress;
+            prepare_compressed_keys<<<batch * range_blocks, kIndexDim, 0, stream>>>(
+                raw_index_keys.get(), compressed_index_keys.get(), context, blocks,
+                blocks - range_blocks, range_blocks, batch);
+        }
+    }
+
     void attend(cudaStream_t stream) {
         sparse_attention<<<dim3(rows, kQHeads), kHeadDim, 0, stream>>>(
             main_queries.get(), key_cache.get(), value_cache.get(), query_batches.get(),
             token_indices.get(), selected_counts.get(), attention_output.get(), rows, context);
+    }
+
+    void allocate_split_workspace() {
+        if (partial_values.count() != 0) return;
+        const std::size_t groups = static_cast<std::size_t>(rows) * kQHeads * kAttentionSplits;
+        partial_values = allocate<float>(groups * kHeadDim);
+        partial_stats = allocate<float>(groups * 2);
+    }
+
+    void attend_paged(cudaStream_t stream) {
+        const dim3 grid(rows, kQHeads, kAttentionSplits);
+        paged_split_attention<<<grid, kHeadDim, 0, stream>>>(
+            main_queries.get(), key_cache.get(), value_cache.get(), query_batches.get(),
+            token_indices.get(), selected_counts.get(), page_table.get(), partial_values.get(),
+            partial_stats.get(), rows, context, pages_per_batch);
+        merge_split_attention<<<dim3(rows, kQHeads), kHeadDim, 0, stream>>>(
+            partial_values.get(), partial_stats.get(), attention_output.get(), rows);
     }
 
     void gate(cudaStream_t stream) {
@@ -653,6 +975,16 @@ struct Case {
         sort_topk(stream);
         expand(stream);
         attend(stream);
+        gate(stream);
+    }
+
+    void run_paged_pipeline(cudaStream_t stream) {
+        prepare_query(stream);
+        prepare_kv_paged(stream);
+        score(stream);
+        sort_topk(stream);
+        expand(stream);
+        attend_paged(stream);
         gate(stream);
     }
 };
@@ -691,11 +1023,12 @@ ErrorStats compare(const std::vector<__nv_bfloat16>& actual, const std::vector<_
     return {max_abs, actual.empty() ? 0.0 : std::sqrt(sum_sq / actual.size())};
 }
 
-bool verify_reference(Case& test, cudaStream_t stream) {
+bool verify_reference(Case& test, cudaStream_t stream, bool paged) {
     check(cudaStreamSynchronize(stream), "synchronize before BF16 reference");
     const int row = test.rows - 1;
+    const int batch = row / test.chunk;
     const int query_position = test.context - 1;
-    const int kv_count = test.context * kKvHeads * kHeadDim;
+    const std::size_t kv_count = static_cast<std::size_t>(test.context) * kKvHeads * kHeadDim;
 
     std::vector<__nv_bfloat16> h_index_queries(kIndexHeads * kIndexDim);
     std::vector<__nv_bfloat16> h_compressed_keys(static_cast<std::size_t>(test.blocks) * kIndexDim);
@@ -715,10 +1048,37 @@ bool verify_reference(Case& test, cudaStream_t stream) {
                      h_compressed_keys.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "copy reference compressed keys");
     check(cudaMemcpy(h_main_query.data(), test.main_queries.get() + static_cast<std::size_t>(row) * kQHeads * kHeadDim,
                      h_main_query.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "copy reference main query");
-    check(cudaMemcpy(h_key_cache.data(), test.key_cache.get(), h_key_cache.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
-          "copy reference key cache");
-    check(cudaMemcpy(h_value_cache.data(), test.value_cache.get(), h_value_cache.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
-          "copy reference value cache");
+    if (paged) {
+        const std::size_t storage_count = static_cast<std::size_t>(test.page_storage_tokens) * kKvHeads * kHeadDim;
+        const std::size_t storage_offset = static_cast<std::size_t>(batch) * storage_count;
+        std::vector<__nv_bfloat16> physical_keys(storage_count);
+        std::vector<__nv_bfloat16> physical_values(storage_count);
+        std::vector<int> mapping(test.pages_per_batch);
+        check(cudaMemcpy(physical_keys.data(), test.key_cache.get() + storage_offset,
+                         storage_count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "copy paged reference key cache");
+        check(cudaMemcpy(physical_values.data(), test.value_cache.get() + storage_offset,
+                         storage_count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "copy paged reference value cache");
+        check(cudaMemcpy(mapping.data(), test.page_table.get() + static_cast<std::size_t>(batch) * test.pages_per_batch,
+                         mapping.size() * sizeof(int), cudaMemcpyDeviceToHost), "copy reference page table");
+        for (int token = 0; token < test.context; ++token) {
+            const int logical_page = token / kKvPageSize;
+            const int physical_page = mapping[logical_page];
+            const int offset = token % kKvPageSize;
+            const std::size_t source =
+                (static_cast<std::size_t>(physical_page) * kKvPageSize + offset) * kKvHeads * kHeadDim;
+            const std::size_t destination = static_cast<std::size_t>(token) * kKvHeads * kHeadDim;
+            std::copy_n(physical_keys.data() + source, kKvHeads * kHeadDim, h_key_cache.data() + destination);
+            std::copy_n(physical_values.data() + source, kKvHeads * kHeadDim, h_value_cache.data() + destination);
+        }
+    } else {
+        const std::size_t offset = static_cast<std::size_t>(batch) * test.context * kKvHeads * kHeadDim;
+        check(cudaMemcpy(h_key_cache.data(), test.key_cache.get() + offset,
+                         h_key_cache.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy reference key cache");
+        check(cudaMemcpy(h_value_cache.data(), test.value_cache.get() + offset,
+                         h_value_cache.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy reference value cache");
+    }
     check(cudaMemcpy(h_gates.data(), test.gates.get() + static_cast<std::size_t>(row) * kQHeads * kHeadDim,
                      h_gates.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "copy reference output gates");
     check(cudaMemcpy(h_top_blocks.data(), test.top_blocks.get() + static_cast<std::size_t>(row) * kBlockBudget,
@@ -798,7 +1158,8 @@ bool verify_reference(Case& test, cudaStream_t stream) {
     }
     const ErrorStats attention_error = compare(h_attention, expected_attention);
     const ErrorStats gate_error = compare(h_gated, expected_gated);
-    std::cout << "VERIFY_BF16,mode=" << (test.prefill ? "prefill" : "decode")
+    std::cout << "VERIFY_BF16,implementation=" << (paged ? "paged_splitkv" : "legacy")
+              << ",mode=" << (test.prefill ? "prefill" : "decode")
               << ",B=" << test.batch << ",context=" << test.context
               << ",topk=" << matching_blocks << '/' << selected_blocks
               << ",attention_max_abs=" << attention_error.max_abs
@@ -808,9 +1169,194 @@ bool verify_reference(Case& test, cudaStream_t stream) {
     return attention_error.max_abs <= 0.01 && gate_error.max_abs <= 0.01;
 }
 
-void report(const Case& test, const char* name, const Stats& stats, double tokens_per_second = 0.0) {
+std::vector<__nv_bfloat16> cpu_attention_reference(const std::vector<__nv_bfloat16>& queries,
+                                                   const std::vector<__nv_bfloat16>& keys,
+                                                   const std::vector<__nv_bfloat16>& values,
+                                                   const std::vector<int>& indices,
+                                                   int count,
+                                                   int context) {
+    std::vector<__nv_bfloat16> output(kQHeads * kHeadDim);
+    for (int head = 0; head < kQHeads; ++head) {
+        const int kv_head = head / (kQHeads / kKvHeads);
+        std::vector<double> logits(count, -std::numeric_limits<double>::infinity());
+        double maximum = -std::numeric_limits<double>::infinity();
+        for (int i = 0; i < count; ++i) {
+            const int token = indices[i];
+            if (token < 0 || token >= context) continue;
+            const std::size_t base = (static_cast<std::size_t>(token) * kKvHeads + kv_head) * kHeadDim;
+            double dot = 0.0;
+            for (int d = 0; d < kHeadDim; ++d) {
+                dot = std::fma(static_cast<double>(bf16_value(queries[head * kHeadDim + d])),
+                               static_cast<double>(bf16_value(keys[base + d])), dot);
+            }
+            logits[i] = dot / 16.0;
+            maximum = std::max(maximum, logits[i]);
+        }
+        if (!std::isfinite(maximum)) continue;
+        double denominator = 0.0;
+        for (const double logit : logits) {
+            if (std::isfinite(logit)) denominator += std::exp(logit - maximum);
+        }
+        for (int d = 0; d < kHeadDim; ++d) {
+            double weighted = 0.0;
+            for (int i = 0; i < count; ++i) {
+                if (!std::isfinite(logits[i])) continue;
+                const int token = indices[i];
+                const std::size_t base = (static_cast<std::size_t>(token) * kKvHeads + kv_head) * kHeadDim;
+                weighted += std::exp(logits[i] - maximum) / denominator * bf16_value(values[base + d]);
+            }
+            output[static_cast<std::size_t>(head) * kHeadDim + d] =
+                __float2bfloat16_rn(static_cast<float>(weighted));
+        }
+    }
+    return output;
+}
+
+bool run_paged_attention_tests(int device) {
+    check(cudaSetDevice(device), "select QSA attention-test GPU");
+    check(cudaFree(nullptr), "initialize QSA attention-test CUDA context");
+    cudaDeviceProp properties{};
+    check(cudaGetDeviceProperties(&properties, device), "query QSA attention-test GPU");
+    if (properties.major != 8 || properties.minor != 6) {
+        throw std::runtime_error("QSA paged attention tests require an SM86 GPU");
+    }
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create QSA attention-test stream");
+    bool passed = true;
+    try {
+        for (const int context : {257, 1024, 8192}) {
+            const int pages = (context + kKvPageSize - 1) / kKvPageSize;
+            const int storage_tokens = pages * kKvPageSize;
+            std::vector<int> mapping(pages);
+            std::iota(mapping.begin(), mapping.end(), 0);
+            std::mt19937 generator(static_cast<std::uint32_t>(0x74d1 + context));
+            std::shuffle(mapping.begin(), mapping.end(), generator);
+            if (pages > 1 && std::is_sorted(mapping.begin(), mapping.end())) {
+                std::swap(mapping.front(), mapping.back());
+            }
+            const bool shuffled = !std::is_sorted(mapping.begin(), mapping.end());
+            if (!shuffled) throw std::runtime_error("attention test page table unexpectedly remained identity");
+
+            std::vector<__nv_bfloat16> host_queries(kQHeads * kHeadDim);
+            std::vector<__nv_bfloat16> host_keys(static_cast<std::size_t>(context) * kKvHeads * kHeadDim);
+            std::vector<__nv_bfloat16> host_values(host_keys.size());
+            std::vector<__nv_bfloat16> physical_keys(static_cast<std::size_t>(storage_tokens) * kKvHeads * kHeadDim);
+            std::vector<__nv_bfloat16> physical_values(physical_keys.size());
+            for (std::size_t i = 0; i < host_queries.size(); ++i) host_queries[i] = deterministic_bf16(i, 1907u);
+            for (std::size_t i = 0; i < host_keys.size(); ++i) {
+                host_keys[i] = deterministic_bf16(i, 2909u);
+                host_values[i] = deterministic_bf16(i, 3911u);
+            }
+            for (int token = 0; token < context; ++token) {
+                const int physical_page = mapping[token / kKvPageSize];
+                const int page_offset = token % kKvPageSize;
+                const std::size_t logical_base = static_cast<std::size_t>(token) * kKvHeads * kHeadDim;
+                const std::size_t physical_base =
+                    (static_cast<std::size_t>(physical_page) * kKvPageSize + page_offset) * kKvHeads * kHeadDim;
+                std::copy_n(host_keys.data() + logical_base, kKvHeads * kHeadDim, physical_keys.data() + physical_base);
+                std::copy_n(host_values.data() + logical_base, kKvHeads * kHeadDim, physical_values.data() + physical_base);
+            }
+
+            DeviceArray<__nv_bfloat16> device_queries(host_queries.size());
+            DeviceArray<__nv_bfloat16> device_keys(host_keys.size());
+            DeviceArray<__nv_bfloat16> device_values(host_values.size());
+            DeviceArray<__nv_bfloat16> device_paged_keys(physical_keys.size());
+            DeviceArray<__nv_bfloat16> device_paged_values(physical_values.size());
+            DeviceArray<__nv_bfloat16> legacy_output(kQHeads * kHeadDim);
+            DeviceArray<__nv_bfloat16> paged_output(kQHeads * kHeadDim);
+            DeviceArray<int> device_indices(kMaxSelected);
+            DeviceArray<int> device_count(1);
+            DeviceArray<int> device_batches(1);
+            DeviceArray<int> device_page_table(pages);
+            const std::size_t partial_groups = static_cast<std::size_t>(kQHeads) * kAttentionSplits;
+            DeviceArray<float> device_partial_values(partial_groups * kHeadDim);
+            DeviceArray<float> device_partial_stats(partial_groups * 2);
+            check(cudaMemcpyAsync(device_queries.get(), host_queries.data(), host_queries.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream), "upload attention-test queries");
+            check(cudaMemcpyAsync(device_keys.get(), host_keys.data(), host_keys.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream), "upload attention-test keys");
+            check(cudaMemcpyAsync(device_values.get(), host_values.data(), host_values.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream), "upload attention-test values");
+            check(cudaMemcpyAsync(device_paged_keys.get(), physical_keys.data(), physical_keys.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream), "upload paged attention-test keys");
+            check(cudaMemcpyAsync(device_paged_values.get(), physical_values.data(), physical_values.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream), "upload paged attention-test values");
+            check(cudaMemcpyAsync(device_page_table.get(), mapping.data(), mapping.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream), "upload attention-test page table");
+            const int host_batch = 0;
+            check(cudaMemcpyAsync(device_batches.get(), &host_batch, sizeof(int), cudaMemcpyHostToDevice, stream),
+                  "upload attention-test batch id");
+
+            std::vector<int> host_indices(kMaxSelected, -1);
+            const std::vector<int> requested_counts{0, 1, 17, 127, 128, 129, 511, 2048};
+            for (const int count : requested_counts) {
+                if (count > context) continue;
+                std::fill(host_indices.begin(), host_indices.end(), -1);
+                for (int i = 0; i < count; ++i) host_indices[i] = (i * 73 + 11) % context;
+                if (count > 7) host_indices[count / 2] = -1;
+                bool noncontiguous = true;
+                for (int i = 1; i < count; ++i) {
+                    if (host_indices[i] >= 0 && host_indices[i - 1] >= 0 &&
+                        std::abs(host_indices[i] - host_indices[i - 1]) <= 1) {
+                        noncontiguous = false;
+                        break;
+                    }
+                }
+                if (count > 2 && !noncontiguous) throw std::runtime_error("attention test indices are not sparse");
+                check(cudaMemcpyAsync(device_indices.get(), host_indices.data(), host_indices.size() * sizeof(int),
+                                      cudaMemcpyHostToDevice, stream), "upload sparse attention-test indices");
+                check(cudaMemcpyAsync(device_count.get(), &count, sizeof(int), cudaMemcpyHostToDevice, stream),
+                      "upload attention-test selected count");
+
+                sparse_attention<<<dim3(1, kQHeads), kHeadDim, 0, stream>>>(
+                    device_queries.get(), device_keys.get(), device_values.get(), device_batches.get(),
+                    device_indices.get(), device_count.get(), legacy_output.get(), 1, context);
+                paged_split_attention<<<dim3(1, kQHeads, kAttentionSplits), kHeadDim, 0, stream>>>(
+                    device_queries.get(), device_paged_keys.get(), device_paged_values.get(), device_batches.get(),
+                    device_indices.get(), device_count.get(), device_page_table.get(), device_partial_values.get(),
+                    device_partial_stats.get(), 1, context, pages);
+                merge_split_attention<<<dim3(1, kQHeads), kHeadDim, 0, stream>>>(
+                    device_partial_values.get(), device_partial_stats.get(), paged_output.get(), 1);
+                check(cudaGetLastError(), "launch QSA attention-test kernels");
+                check(cudaStreamSynchronize(stream), "synchronize QSA attention-test kernels");
+                std::vector<__nv_bfloat16> host_legacy(kQHeads * kHeadDim);
+                std::vector<__nv_bfloat16> host_paged(kQHeads * kHeadDim);
+                check(cudaMemcpy(host_legacy.data(), legacy_output.get(), host_legacy.size() * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToHost), "copy legacy attention-test output");
+                check(cudaMemcpy(host_paged.data(), paged_output.get(), host_paged.size() * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToHost), "copy paged attention-test output");
+                const auto expected = cpu_attention_reference(host_queries, host_keys, host_values, host_indices, count, context);
+                const ErrorStats legacy_error = compare(host_legacy, expected);
+                const ErrorStats paged_error = compare(host_paged, expected);
+                const ErrorStats pair_error = compare(host_paged, host_legacy);
+                const bool case_passed = legacy_error.max_abs <= 0.01 && paged_error.max_abs <= 0.01 &&
+                                         pair_error.max_abs <= 0.01;
+                passed = passed && case_passed;
+                std::cout << "VERIFY_PAGED_ATTENTION,context=" << context << ",selected=" << count
+                          << ",page_size=" << kKvPageSize << ",physical_pages=" << pages
+                          << ",shuffled_pages=" << (shuffled ? "true" : "false")
+                          << ",legacy_max_abs=" << legacy_error.max_abs << ",legacy_rms=" << legacy_error.rms
+                          << ",splitkv_max_abs=" << paged_error.max_abs << ",splitkv_rms=" << paged_error.rms
+                          << ",pair_max_abs=" << pair_error.max_abs << ",status=" << (case_passed ? "PASS" : "FAIL")
+                          << '\n';
+            }
+        }
+        check(cudaStreamSynchronize(stream), "finish QSA attention-test stream");
+        cudaStreamDestroy(stream);
+    } catch (...) {
+        if (stream != nullptr) cudaStreamDestroy(stream);
+        throw;
+    }
+    return passed;
+}
+
+void report(const Case& test,
+            const char* implementation,
+            const char* name,
+            const Stats& stats,
+            double tokens_per_second = 0.0) {
     std::cout << "RESULT," << (test.prefill ? "prefill" : "decode") << ',' << test.batch << ',' << test.context << ','
-              << test.rows << ',' << name << ',' << std::fixed << std::setprecision(3)
+              << test.rows << ',' << implementation << ',' << name << ',' << std::fixed << std::setprecision(3)
               << stats.median_us << ',' << stats.p95_us << ',' << std::setprecision(2) << tokens_per_second << ','
               << std::setprecision(1) << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0) << '\n';
 }
@@ -848,8 +1394,9 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
                   << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0) << ','
                   << static_cast<double>(free_before - free_after) / (1024.0 * 1024.0) << '\n';
 
-        if (do_verify && batch == 1 && context == 8192) {
-            if (!verify_reference(test, stream)) throw std::runtime_error("independent BF16 reference check failed");
+        const bool verify_case = do_verify && batch == 1 && context == 8192;
+        if (verify_case && !verify_reference(test, stream, false)) {
+            throw std::runtime_error("legacy attention failed independent BF16 reference");
         }
 
         const Stats key_prep = benchmark(stream, warmups, iterations, [&]() {
@@ -859,32 +1406,81 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
                 test.raw_index_keys.get(), test.compressed_index_keys.get(), context,
                 test.blocks, start, range, batch);
         });
-        report(test, prefill ? "compress_index_keys_chunk" : "compress_index_keys_cache", key_prep);
+        report(test, "shared", prefill ? "compress_index_keys_chunk" : "compress_index_keys_cache", key_prep);
 
         const Stats query_prep = benchmark(stream, warmups, iterations, [&]() { test.prepare_query(stream); });
-        report(test, "prepare_index_queries", query_prep);
+        report(test, "shared", "prepare_index_queries", query_prep);
 
         const Stats kv_prep = benchmark(stream, warmups, iterations, [&]() { test.prepare_kv(stream); });
-        report(test, "prepare_kv", kv_prep);
+        report(test, "legacy", "prepare_kv", kv_prep);
 
         const Stats index_score = benchmark(stream, warmups, iterations, [&]() { test.score(stream); });
-        report(test, "indexer_score", index_score);
+        report(test, "shared", "indexer_score", index_score);
 
         const Stats topk = benchmark(stream, warmups, iterations, [&]() { test.sort_topk(stream); });
-        report(test, "topk_cub_segmented_radix_sort", topk);
+        report(test, "shared", "topk_cub_segmented_radix_sort", topk);
 
         const Stats expansion = benchmark(stream, warmups, iterations, [&]() { test.expand(stream); });
-        report(test, "expand_sparse_indices", expansion);
+        report(test, "shared", "expand_sparse_indices", expansion);
 
         const Stats attention = benchmark(stream, warmups, iterations, [&]() { test.attend(stream); });
-        report(test, "sparse_gqa_attention_bf16", attention);
+        report(test, "legacy", "sparse_gqa_attention_bf16", attention);
 
         const Stats gate = benchmark(stream, warmups, iterations, [&]() { test.gate(stream); });
-        report(test, "output_gate_sigmoid_mul", gate);
+        report(test, "shared", "output_gate_sigmoid_mul", gate);
 
         const Stats end_to_end = benchmark(stream, warmups, iterations, [&]() { test.run_pipeline(stream); });
         const double tokens = static_cast<double>(test.rows) * 1.0e6 / end_to_end.median_us;
-        report(test, "pipeline_including_incremental_kv", end_to_end, tokens);
+        report(test, "legacy", "pipeline_including_incremental_kv", end_to_end, tokens);
+
+        std::vector<__nv_bfloat16> legacy_output;
+        if (verify_case) {
+            legacy_output.resize(static_cast<std::size_t>(test.rows) * kQHeads * kHeadDim);
+            check(cudaMemcpy(legacy_output.data(), test.attention_output.get(),
+                             legacy_output.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+                  "save legacy QSA attention output");
+        }
+
+        test.allocate_split_workspace();
+        std::size_t free_with_candidate = 0;
+        check(cudaMemGetInfo(&free_with_candidate, &total), "query free VRAM after Split-KV workspace");
+        std::cout << "MEMORY,paged_splitkv,allocated_mib=" << std::fixed << std::setprecision(1)
+                  << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0)
+                  << ",free_delta_mib=" << static_cast<double>(free_before - free_with_candidate) / (1024.0 * 1024.0)
+                  << '\n';
+        test.prepare_paged_cache(stream);
+        if (verify_case) {
+            test.prepare_query(stream);
+            test.score(stream);
+            test.sort_topk(stream);
+            test.expand(stream);
+            test.attend_paged(stream);
+            test.gate(stream);
+            check(cudaGetLastError(), "launch QSA paged verification pipeline");
+            check(cudaStreamSynchronize(stream), "synchronize QSA paged verification pipeline");
+            if (!verify_reference(test, stream, true)) {
+                throw std::runtime_error("paged Split-KV attention failed independent BF16 reference");
+            }
+            std::vector<__nv_bfloat16> paged_output(legacy_output.size());
+            check(cudaMemcpy(paged_output.data(), test.attention_output.get(),
+                             paged_output.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+                  "copy paged QSA attention output");
+            const ErrorStats pair_error = compare(paged_output, legacy_output);
+            std::cout << "VERIFY_KERNEL_PAIR,mode=" << (prefill ? "prefill" : "decode")
+                      << ",B=" << batch << ",context=" << context
+                      << ",max_abs=" << pair_error.max_abs << ",rms=" << pair_error.rms << '\n';
+            if (pair_error.max_abs > 0.01) throw std::runtime_error("legacy and paged BF16 attention outputs diverged");
+        }
+
+        const Stats paged_kv_prep = benchmark(stream, warmups, iterations, [&]() { test.prepare_kv_paged(stream); });
+        report(test, "paged_splitkv", "prepare_kv_paged", paged_kv_prep);
+
+        const Stats paged_attention = benchmark(stream, warmups, iterations, [&]() { test.attend_paged(stream); });
+        report(test, "paged_splitkv", "sparse_gqa_attention_bf16", paged_attention);
+
+        const Stats paged_pipeline = benchmark(stream, warmups, iterations, [&]() { test.run_paged_pipeline(stream); });
+        const double paged_tokens = static_cast<double>(test.rows) * 1.0e6 / paged_pipeline.median_us;
+        report(test, "paged_splitkv", "pipeline_including_incremental_kv", paged_pipeline, paged_tokens);
         check(cudaStreamSynchronize(stream), "synchronize completed QSA benchmark case");
         cudaStreamDestroy(stream);
     } catch (...) {
@@ -908,11 +1504,12 @@ std::vector<int> parse_list(const std::string& value) {
 
 struct Options {
     int device = 0;
-    int warmups = 5;
+    int warmups = 20;
     int iterations = 30;
     bool decode = true;
     bool prefill = true;
     bool verify = true;
+    bool self_test = false;
     std::vector<int> batches{1, 4, 16};
     std::vector<int> contexts{8192, 32768, 131072, 262144};
 };
@@ -932,9 +1529,11 @@ Options parse_options(int argc, char** argv) {
             options.prefill = mode == "all" || mode == "prefill";
             if (!options.decode && !options.prefill) throw std::runtime_error("mode must be all, decode, or prefill");
         } else if (arg == "--no-verify") options.verify = false;
+        else if (arg == "--self-test") options.self_test = true;
         else if (arg == "--help") {
             std::cout << "qsa_sm86_bench [--device 0] [--mode all|decode|prefill] [--batch 1,4,16] "
-                         "[--context 8192,32768,131072,262144] [--warmups 5] [--iterations 30] [--no-verify]\n";
+                         "[--context 8192,32768,131072,262144] [--warmups 20] [--iterations 30] "
+                         "[--self-test] [--no-verify]\n";
             std::exit(0);
         } else {
             throw std::runtime_error("unknown or incomplete argument: " + arg);
@@ -949,9 +1548,16 @@ Options parse_options(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         const Options options = parse_options(argc, argv);
+        if (options.verify || options.self_test) {
+            if (!run_paged_attention_tests(options.device)) {
+                throw std::runtime_error("QSA paged attention test suite failed");
+            }
+            std::cout << "VERIFY_PAGED_ATTENTION_STATUS,PASS\n";
+        }
+        if (options.self_test) return 0;
         std::cout << "# synthetic BF16 projected QSA tensors; query chunk=" << kPrefillChunk
                   << "; score/attention/topk kernels are benchmark-only, not runtime-integrated\n";
-        std::cout << "RESULT,mode,B,context,query_rows,operation,median_us,p95_us,tokens_per_s,working_set_mib\n";
+        std::cout << "RESULT,mode,B,context,query_rows,implementation,operation,median_us,p95_us,tokens_per_s,working_set_mib\n";
         for (const int context : options.contexts) {
             if (context < kCompress || context % kCompress != 0) {
                 std::cerr << "SKIP_CONTEXT," << context << ",must be a positive multiple of compression ratio " << kCompress << '\n';
