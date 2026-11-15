@@ -333,6 +333,136 @@ __global__ void collect_top_blocks(const int* sorted_values,
     }
 }
 
+__device__ __forceinline__ std::uint32_t ordered_float_key(float value) {
+    const std::uint32_t bits = __float_as_uint(value);
+    return (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
+}
+
+// Exact four-pass radix select. A CTA owns one query row, so the working set is
+// bounded to a 1 KiB shared histogram and the input score array is never copied.
+// The final pass also compacts selected IDs in ascending block order, which
+// makes threshold ties choose the same lowest IDs as stable CUB sorting.
+__global__ void select_top_blocks_radix(const float* scores,
+                                        int* top_blocks,
+                                        const int* positions,
+                                        int rows,
+                                        int blocks) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int complete = min(blocks, (positions[row] + 1) / kCompress);
+    const int count = min(kBlockBudget, complete);
+    int* output = top_blocks + static_cast<std::size_t>(row) * kBlockBudget;
+    if (count < kBlockBudget) {
+        for (int i = threadIdx.x; i < kBlockBudget; i += blockDim.x) {
+            output[i] = i < count ? i : -1;
+        }
+        return;
+    }
+
+    __shared__ unsigned int histogram[256];
+    __shared__ unsigned int prefix;
+    __shared__ unsigned int greater_count;
+    __shared__ unsigned int remaining_rank;
+    __shared__ unsigned int threshold_key;
+    if (threadIdx.x == 0) {
+        prefix = 0;
+        greater_count = 0;
+        remaining_rank = kBlockBudget - 1;
+        threshold_key = 0;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) histogram[i] = 0;
+        __syncthreads();
+        const int shift = 24 - pass * 8;
+        const unsigned int prefix_mask = pass == 0 ? 0u : (0xffffffffu << (32 - pass * 8));
+        for (int base = 0; base < blocks; base += blockDim.x) {
+            const int index = base + threadIdx.x;
+            if (index < blocks) {
+                const float score = scores[static_cast<std::size_t>(row) * blocks + index];
+                const unsigned int key = ordered_float_key(score);
+                if ((key & prefix_mask) == prefix) {
+                    const unsigned int digit = (key >> shift) & 0xffu;
+                    const unsigned int active = __activemask();
+                    const unsigned int peers = __match_any_sync(active, digit);
+                    const int leader = __ffs(static_cast<int>(peers)) - 1;
+                    if ((threadIdx.x & 31) == leader) {
+                        atomicAdd(&histogram[digit], static_cast<unsigned int>(__popc(peers)));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int rank = remaining_rank;
+            int digit = 255;
+            for (; digit >= 0; --digit) {
+                const unsigned int bucket_count = histogram[digit];
+                if (rank < bucket_count) break;
+                rank -= bucket_count;
+                greater_count += bucket_count;
+            }
+            remaining_rank = rank;
+            threshold_key |= static_cast<unsigned int>(digit) << shift;
+            prefix = threshold_key;
+        }
+        __syncthreads();
+    }
+
+    __shared__ unsigned int warp_equal[8];
+    __shared__ unsigned int warp_selected[8];
+    __shared__ unsigned int selected_before;
+    __shared__ unsigned int equal_before;
+    const unsigned int tie_count = kBlockBudget - greater_count;
+    if (threadIdx.x == 0) {
+        selected_before = 0;
+        equal_before = 0;
+    }
+    __syncthreads();
+    constexpr unsigned int kWarpMask = 0xffffffffu;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    for (int base = 0; base < blocks; base += blockDim.x) {
+        const int index = base + threadIdx.x;
+        const unsigned int key = index < blocks
+            ? ordered_float_key(scores[static_cast<std::size_t>(row) * blocks + index]) : 0u;
+        const bool greater = index < blocks && key > threshold_key;
+        const bool equal = index < blocks && key == threshold_key;
+        const unsigned int equal_mask = __ballot_sync(kWarpMask, equal);
+        const unsigned int lane_mask = (1u << lane) - 1u;
+        if (lane == 0) {
+            warp_equal[warp] = __popc(equal_mask);
+        }
+        __syncthreads();
+        unsigned int prior_equal = equal_before;
+        for (int prior_warp = 0; prior_warp < warp; ++prior_warp) {
+            prior_equal += warp_equal[prior_warp];
+        }
+        const unsigned int equal_rank = prior_equal + __popc(equal_mask & lane_mask);
+        const bool selected = greater || (equal && equal_rank < tie_count);
+        const unsigned int selected_mask = __ballot_sync(kWarpMask, selected);
+        if (lane == 0) warp_selected[warp] = __popc(selected_mask);
+        __syncthreads();
+        unsigned int prior_selected = selected_before;
+        unsigned int total_equal = 0;
+        unsigned int total_selected = 0;
+        for (int prior_warp = 0; prior_warp < 8; ++prior_warp) {
+            if (prior_warp < warp) prior_selected += warp_selected[prior_warp];
+            total_equal += warp_equal[prior_warp];
+            total_selected += warp_selected[prior_warp];
+        }
+        const unsigned int selected_rank = prior_selected + __popc(selected_mask & lane_mask);
+        if (selected) output[selected_rank] = index;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            selected_before += total_selected;
+            equal_before += total_equal;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void expand_indices(const int* top_blocks,
                                const int* positions,
                                int* token_indices,
@@ -782,9 +912,6 @@ struct Case {
         attention_output = allocate<__nv_bfloat16>(output_elements);
         gated_output = allocate<__nv_bfloat16>(output_elements);
         scores = allocate<float>(sort_elements);
-        sorted_scores = allocate<float>(sort_elements);
-        sort_values = allocate<int>(sort_elements);
-        sorted_values = allocate<int>(sort_elements);
         top_blocks = allocate<int>(rows * kBlockBudget);
         token_indices = allocate<int>(rows * kMaxSelected);
         selected_counts = allocate<int>(rows);
@@ -792,16 +919,37 @@ struct Case {
         query_positions = allocate<int>(rows);
         index_query_positions = allocate<int>(query_storage_rows);
         segment_offsets = allocate<int>(rows + 1);
+    }
 
-        std::size_t free_before = 0;
-        std::size_t total = 0;
-        check(cudaMemGetInfo(&free_before, &total), "cudaMemGetInfo before CUB workspace");
+    std::size_t cub_auxiliary_bytes() const {
+        return sorted_scores.bytes() + sort_values.bytes() + sorted_values.bytes() + sort_workspace.bytes();
+    }
+
+    void ensure_cub_storage(cudaStream_t stream) {
+        if (sorted_scores.count() != 0) return;
+        const std::size_t sort_elements = static_cast<std::size_t>(rows) * blocks;
+        sorted_scores = allocate<float>(sort_elements);
+        sort_values = allocate<int>(sort_elements);
+        sorted_values = allocate<int>(sort_elements);
         check(cub::DeviceSegmentedRadixSort::SortPairsDescending(
                   nullptr, sort_workspace_bytes, scores.get(), sorted_scores.get(),
                   sort_values.get(), sorted_values.get(), static_cast<int>(sort_elements), rows,
                   segment_offsets.get(), segment_offsets.get() + 1, 0, sizeof(float) * 8),
               "query CUB segmented radix-sort workspace");
         sort_workspace = allocate<std::uint8_t>(sort_workspace_bytes);
+        initialize_sort_values<<<bounded_grid(sort_elements), 256, 0, stream>>>(
+            sort_values.get(), rows, blocks);
+        check(cudaGetLastError(), "initialize CUB Top-K IDs");
+    }
+
+    void release_cub_storage() {
+        const std::size_t bytes = cub_auxiliary_bytes();
+        sorted_scores = DeviceArray<float>(0);
+        sort_values = DeviceArray<int>(0);
+        sorted_values = DeviceArray<int>(0);
+        sort_workspace = DeviceArray<std::uint8_t>(0);
+        sort_workspace_bytes = 0;
+        allocated_bytes -= bytes;
     }
 
     void initialize(cudaStream_t stream) {
@@ -864,9 +1012,6 @@ struct Case {
               "upload padded index-query positions");
         check(cudaMemcpyAsync(segment_offsets.get(), host_offsets.data(), (rows + 1) * sizeof(int), cudaMemcpyHostToDevice, stream),
               "upload segment offsets");
-        initialize_sort_values<<<bounded_grid(static_cast<std::size_t>(rows) * blocks), 256, 0, stream>>>(
-            sort_values.get(), rows, blocks);
-
         prepare_compressed_keys<<<batch * blocks, kIndexDim, 0, stream>>>(
             raw_index_keys.get(), compressed_index_keys.get(), context, blocks, 0, blocks, batch);
         prepare_index_queries<<<query_storage_rows * kIndexHeads, kIndexDim, 0, stream>>>(
@@ -875,7 +1020,8 @@ struct Case {
         check(cudaStreamSynchronize(stream), "synchronize QSA data initialization");
     }
 
-    void sort_topk(cudaStream_t stream) {
+    void sort_topk_cub(cudaStream_t stream) {
+        ensure_cub_storage(stream);
         const int items = rows * blocks;
         check(cub::DeviceSegmentedRadixSort::SortPairsDescending(
                   sort_workspace.get(), sort_workspace_bytes, scores.get(), sorted_scores.get(),
@@ -883,6 +1029,11 @@ struct Case {
                   segment_offsets.get(), segment_offsets.get() + 1, 0, sizeof(float) * 8, stream),
               "CUB segmented radix sort");
         collect_top_blocks<<<rows, 256, 0, stream>>>(sorted_values.get(), top_blocks.get(), query_positions.get(), rows, blocks);
+    }
+
+    void sort_topk_native(cudaStream_t stream) {
+        select_top_blocks_radix<<<rows, 256, 0, stream>>>(
+            scores.get(), top_blocks.get(), query_positions.get(), rows, blocks);
     }
 
     void expand(cudaStream_t stream) {
@@ -968,21 +1119,23 @@ struct Case {
             attention_output.get(), gates.get(), gated_output.get(), count);
     }
 
-    void run_pipeline(cudaStream_t stream) {
+    void run_pipeline(cudaStream_t stream, bool native_topk = true) {
         prepare_query(stream);
         prepare_kv(stream);
         score(stream);
-        sort_topk(stream);
+        if (native_topk) sort_topk_native(stream);
+        else sort_topk_cub(stream);
         expand(stream);
         attend(stream);
         gate(stream);
     }
 
-    void run_paged_pipeline(cudaStream_t stream) {
+    void run_paged_pipeline(cudaStream_t stream, bool native_topk = true) {
         prepare_query(stream);
         prepare_kv_paged(stream);
         score(stream);
-        sort_topk(stream);
+        if (native_topk) sort_topk_native(stream);
+        else sort_topk_cub(stream);
         expand(stream);
         attend_paged(stream);
         gate(stream);
@@ -1100,10 +1253,21 @@ bool verify_reference(Case& test, cudaStream_t stream, bool paged) {
     }
     const int selected_blocks = std::min(kBlockBudget, complete_blocks);
     std::partial_sort(cpu_scores.begin(), cpu_scores.begin() + selected_blocks, cpu_scores.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
+                      [](const auto& a, const auto& b) {
+                          return a.first != b.first ? a.first > b.first : a.second < b.second;
+                      });
+    std::vector<int> expected_blocks(selected_blocks);
+    std::vector<int> actual_blocks(selected_blocks);
+    for (int i = 0; i < selected_blocks; ++i) {
+        expected_blocks[i] = cpu_scores[i].second;
+        actual_blocks[i] = h_top_blocks[i];
+    }
+    std::sort(expected_blocks.begin(), expected_blocks.end());
+    std::sort(actual_blocks.begin(), actual_blocks.end());
     int matching_blocks = 0;
-    for (int i = 0; i < selected_blocks; ++i) matching_blocks += (h_top_blocks[i] == cpu_scores[i].second);
-    if (matching_blocks != selected_blocks) {
+    for (int i = 0; i < selected_blocks; ++i) matching_blocks += (actual_blocks[i] == expected_blocks[i]);
+    if (matching_blocks != selected_blocks ||
+        std::adjacent_find(actual_blocks.begin(), actual_blocks.end()) != actual_blocks.end()) {
         std::cerr << "VERIFY_TOPK_MISMATCH,matching=" << matching_blocks << ",expected=" << selected_blocks << '\n';
         return false;
     }
@@ -1350,6 +1514,128 @@ bool run_paged_attention_tests(int device) {
     return passed;
 }
 
+bool run_topk_tests(int device) {
+    check(cudaSetDevice(device), "select QSA Top-K-test GPU");
+    check(cudaFree(nullptr), "initialize QSA Top-K-test CUDA context");
+    cudaDeviceProp properties{};
+    check(cudaGetDeviceProperties(&properties, device), "query QSA Top-K-test GPU");
+    if (properties.major != 8 || properties.minor != 6) {
+        throw std::runtime_error("QSA Top-K tests require an SM86 GPU");
+    }
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create QSA Top-K-test stream");
+    bool passed = true;
+    try {
+        const std::array<int, 4> block_counts{2048, 8192, 32768, 65536};
+        const std::array<const char*, 6> distributions{
+            "random", "all_equal", "concentrated", "near_threshold", "masked", "partial"};
+        for (const int blocks : block_counts) {
+            DeviceArray<float> scores(blocks);
+            DeviceArray<float> sorted_scores(blocks);
+            DeviceArray<int> input_ids(blocks);
+            DeviceArray<int> sorted_ids(blocks);
+            DeviceArray<int> top_cub(kBlockBudget);
+            DeviceArray<int> top_native(kBlockBudget);
+            DeviceArray<int> positions(1);
+            DeviceArray<int> offsets(2);
+            std::size_t workspace_bytes = 0;
+            check(cub::DeviceSegmentedRadixSort::SortPairsDescending(
+                      nullptr, workspace_bytes, scores.get(), sorted_scores.get(), input_ids.get(), sorted_ids.get(),
+                      blocks, 1, offsets.get(), offsets.get() + 1, 0, sizeof(float) * 8),
+                  "query QSA Top-K test CUB workspace");
+            DeviceArray<std::uint8_t> workspace(workspace_bytes);
+            const std::vector<int> host_offsets{0, blocks};
+            check(cudaMemcpyAsync(offsets.get(), host_offsets.data(), host_offsets.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream), "upload Top-K test segment offsets");
+
+            for (const char* distribution : distributions) {
+                std::mt19937 generator(static_cast<std::uint32_t>(blocks * 31 + std::string(distribution).size()));
+                std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                std::vector<float> host_scores(blocks);
+                std::vector<int> host_ids(blocks);
+                std::iota(host_ids.begin(), host_ids.end(), 0);
+                int complete = blocks;
+                if (std::string(distribution) == "masked") complete = blocks - 97;
+                if (std::string(distribution) == "partial") complete = std::min(173, blocks);
+                float near = 8.0f;
+                for (int i = 0; i < blocks; ++i) {
+                    if (i >= complete) {
+                        host_scores[i] = -std::numeric_limits<float>::infinity();
+                    } else if (std::string(distribution) == "all_equal") {
+                        host_scores[i] = 3.0f;
+                    } else if (std::string(distribution) == "concentrated") {
+                        host_scores[i] = i < 256 ? 100.0f : (i < 2048 ? 50.0f : 0.0f);
+                    } else if (std::string(distribution) == "near_threshold") {
+                        host_scores[i] = near;
+                        near = std::nextafter(near, 0.0f);
+                    } else if (std::string(distribution) == "random") {
+                        host_scores[i] = uniform(generator);
+                    } else {
+                        host_scores[i] = static_cast<float>(generator() % 127u);
+                    }
+                }
+                const int position = complete * kCompress - 1;
+                check(cudaMemcpyAsync(scores.get(), host_scores.data(), host_scores.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream), "upload QSA Top-K test scores");
+                check(cudaMemcpyAsync(input_ids.get(), host_ids.data(), host_ids.size() * sizeof(int),
+                                      cudaMemcpyHostToDevice, stream), "upload QSA Top-K test IDs");
+                check(cudaMemcpyAsync(positions.get(), &position, sizeof(int), cudaMemcpyHostToDevice, stream),
+                      "upload QSA Top-K test query position");
+                check(cub::DeviceSegmentedRadixSort::SortPairsDescending(
+                          workspace.get(), workspace_bytes, scores.get(), sorted_scores.get(), input_ids.get(),
+                          sorted_ids.get(), blocks, 1, offsets.get(), offsets.get() + 1,
+                          0, sizeof(float) * 8, stream), "run CUB QSA Top-K test");
+                collect_top_blocks<<<1, 256, 0, stream>>>(sorted_ids.get(), top_cub.get(), positions.get(), 1, blocks);
+                select_top_blocks_radix<<<1, 256, 0, stream>>>(scores.get(), top_native.get(), positions.get(), 1, blocks);
+                check(cudaGetLastError(), "launch QSA Top-K test kernels");
+                check(cudaStreamSynchronize(stream), "synchronize QSA Top-K test kernels");
+
+                const int selected = std::min(kBlockBudget, complete);
+                std::vector<std::pair<float, int>> expected;
+                expected.reserve(complete);
+                for (int i = 0; i < complete; ++i) expected.emplace_back(host_scores[i], i);
+                std::partial_sort(expected.begin(), expected.begin() + selected, expected.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                  });
+                std::vector<int> expected_cub(kBlockBudget, -1);
+                std::vector<int> expected_native(kBlockBudget, -1);
+                std::vector<int> actual_cub(kBlockBudget);
+                std::vector<int> actual_native(kBlockBudget);
+                for (int i = 0; i < selected; ++i) {
+                    expected_cub[i] = expected[i].second;
+                    expected_native[i] = expected[i].second;
+                }
+                std::sort(expected_native.begin(), expected_native.begin() + selected);
+                check(cudaMemcpy(actual_cub.data(), top_cub.get(), actual_cub.size() * sizeof(int),
+                                 cudaMemcpyDeviceToHost), "copy CUB Top-K test output");
+                check(cudaMemcpy(actual_native.data(), top_native.get(), actual_native.size() * sizeof(int),
+                                 cudaMemcpyDeviceToHost), "copy native Top-K test output");
+                const bool cub_ok = actual_cub == expected_cub;
+                const bool native_ok = actual_native == expected_native;
+                passed = passed && cub_ok && native_ok;
+                std::cout << "TOPK_SELF_TEST,blocks=" << blocks << ",distribution=" << distribution
+                          << ",valid=" << complete << ",selected=" << selected
+                          << ",cub=" << (cub_ok ? "PASS" : "FAIL")
+                          << ",native=" << (native_ok ? "PASS" : "FAIL") << '\n';
+                if (!cub_ok || !native_ok) {
+                    for (int i = 0; i < std::min(kBlockBudget, 16); ++i) {
+                        std::cerr << "TOPK_SELF_TEST_MISMATCH,index=" << i << ",expected_cub=" << expected_cub[i]
+                                  << ",actual_cub=" << actual_cub[i] << ",expected_native=" << expected_native[i]
+                                  << ",actual_native=" << actual_native[i] << '\n';
+                    }
+                }
+            }
+        }
+        check(cudaStreamSynchronize(stream), "finish QSA Top-K-test stream");
+        cudaStreamDestroy(stream);
+    } catch (...) {
+        if (stream != nullptr) cudaStreamDestroy(stream);
+        throw;
+    }
+    return passed;
+}
+
 void report(const Case& test,
             const char* implementation,
             const char* name,
@@ -1359,6 +1645,29 @@ void report(const Case& test,
               << test.rows << ',' << implementation << ',' << name << ',' << std::fixed << std::setprecision(3)
               << stats.median_us << ',' << stats.p95_us << ',' << std::setprecision(2) << tokens_per_second << ','
               << std::setprecision(1) << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0) << '\n';
+}
+
+std::vector<int> copy_top_blocks(const Case& test) {
+    std::vector<int> result(static_cast<std::size_t>(test.rows) * kBlockBudget);
+    check(cudaMemcpy(result.data(), test.top_blocks.get(), result.size() * sizeof(int), cudaMemcpyDeviceToHost),
+          "copy QSA Top-K output");
+    return result;
+}
+
+bool same_selected_sets(const std::vector<int>& a, const std::vector<int>& b, int rows) {
+    for (int row = 0; row < rows; ++row) {
+        auto a_begin = a.begin() + static_cast<std::size_t>(row) * kBlockBudget;
+        auto b_begin = b.begin() + static_cast<std::size_t>(row) * kBlockBudget;
+        std::vector<int> row_a(a_begin, a_begin + kBlockBudget);
+        std::vector<int> row_b(b_begin, b_begin + kBlockBudget);
+        std::sort(row_a.begin(), row_a.end());
+        std::sort(row_b.begin(), row_b.end());
+        if (row_a != row_b) return false;
+        for (auto it = std::upper_bound(row_a.begin(), row_a.end(), -1); it != row_a.end(); ++it) {
+            if (it + 1 != row_a.end() && *it == *(it + 1)) return false;
+        }
+    }
+    return true;
 }
 
 void run_case(int device, int batch, int context, bool prefill, int warmups, int iterations, bool do_verify) {
@@ -1374,25 +1683,32 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
         std::size_t total = 0;
         check(cudaMemGetInfo(&free_before, &total), "query free VRAM before case");
         Case test(device, batch, context, prefill, warmups, iterations);
-        std::size_t free_after = 0;
-        check(cudaMemGetInfo(&free_after, &total), "query free VRAM after allocation");
         test.initialize(stream);
+        test.ensure_cub_storage(stream);
         test.prepare_query(stream);
         test.prepare_kv(stream);
         test.score(stream);
         check(cudaGetLastError(), "launch QSA index scoring");
-        test.sort_topk(stream);
+        test.sort_topk_cub(stream);
         test.expand(stream);
         test.attend(stream);
         test.gate(stream);
         check(cudaGetLastError(), "launch QSA setup pipeline");
         check(cudaStreamSynchronize(stream), "synchronize QSA setup pipeline");
+        std::size_t free_after = 0;
+        check(cudaMemGetInfo(&free_after, &total), "query free VRAM after CUB allocation");
 
         std::cout << "CASE," << prop.name << ",SM" << prop.major << prop.minor << ','
                   << (prefill ? "prefill" : "decode") << ',' << batch << ',' << context << ',' << test.rows << ','
                   << test.chunk << ',' << std::fixed << std::setprecision(1)
                   << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0) << ','
                   << static_cast<double>(free_before - free_after) / (1024.0 * 1024.0) << '\n';
+        const std::size_t cub_auxiliary_bytes = test.cub_auxiliary_bytes();
+        std::cout << "TOPK_MEMORY,implementation=cub,sorted_scores_bytes=" << test.sorted_scores.bytes()
+                  << ",input_indices_bytes=" << test.sort_values.bytes()
+                  << ",sorted_indices_bytes=" << test.sorted_values.bytes()
+                  << ",workspace_bytes=" << test.sort_workspace.bytes()
+                  << ",total_auxiliary_bytes=" << cub_auxiliary_bytes << '\n';
 
         const bool verify_case = do_verify && batch == 1 && context == 8192;
         if (verify_case && !verify_reference(test, stream, false)) {
@@ -1417,7 +1733,7 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
         const Stats index_score = benchmark(stream, warmups, iterations, [&]() { test.score(stream); });
         report(test, "shared", "indexer_score", index_score);
 
-        const Stats topk = benchmark(stream, warmups, iterations, [&]() { test.sort_topk(stream); });
+        const Stats topk = benchmark(stream, warmups, iterations, [&]() { test.sort_topk_cub(stream); });
         report(test, "shared", "topk_cub_segmented_radix_sort", topk);
 
         const Stats expansion = benchmark(stream, warmups, iterations, [&]() { test.expand(stream); });
@@ -1429,7 +1745,8 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
         const Stats gate = benchmark(stream, warmups, iterations, [&]() { test.gate(stream); });
         report(test, "shared", "output_gate_sigmoid_mul", gate);
 
-        const Stats end_to_end = benchmark(stream, warmups, iterations, [&]() { test.run_pipeline(stream); });
+        const Stats end_to_end = benchmark(stream, warmups, iterations,
+                                            [&]() { test.run_pipeline(stream, false); });
         const double tokens = static_cast<double>(test.rows) * 1.0e6 / end_to_end.median_us;
         report(test, "legacy", "pipeline_including_incremental_kv", end_to_end, tokens);
 
@@ -1442,17 +1759,12 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
         }
 
         test.allocate_split_workspace();
-        std::size_t free_with_candidate = 0;
-        check(cudaMemGetInfo(&free_with_candidate, &total), "query free VRAM after Split-KV workspace");
-        std::cout << "MEMORY,paged_splitkv,allocated_mib=" << std::fixed << std::setprecision(1)
-                  << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0)
-                  << ",free_delta_mib=" << static_cast<double>(free_before - free_with_candidate) / (1024.0 * 1024.0)
-                  << '\n';
         test.prepare_paged_cache(stream);
+        std::vector<__nv_bfloat16> cub_paged_output;
         if (verify_case) {
             test.prepare_query(stream);
             test.score(stream);
-            test.sort_topk(stream);
+            test.sort_topk_cub(stream);
             test.expand(stream);
             test.attend_paged(stream);
             test.gate(stream);
@@ -1470,6 +1782,7 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
                       << ",B=" << batch << ",context=" << context
                       << ",max_abs=" << pair_error.max_abs << ",rms=" << pair_error.rms << '\n';
             if (pair_error.max_abs > 0.01) throw std::runtime_error("legacy and paged BF16 attention outputs diverged");
+            cub_paged_output = std::move(paged_output);
         }
 
         const Stats paged_kv_prep = benchmark(stream, warmups, iterations, [&]() { test.prepare_kv_paged(stream); });
@@ -1478,9 +1791,67 @@ void run_case(int device, int batch, int context, bool prefill, int warmups, int
         const Stats paged_attention = benchmark(stream, warmups, iterations, [&]() { test.attend_paged(stream); });
         report(test, "paged_splitkv", "sparse_gqa_attention_bf16", paged_attention);
 
-        const Stats paged_pipeline = benchmark(stream, warmups, iterations, [&]() { test.run_paged_pipeline(stream); });
-        const double paged_tokens = static_cast<double>(test.rows) * 1.0e6 / paged_pipeline.median_us;
-        report(test, "paged_splitkv", "pipeline_including_incremental_kv", paged_pipeline, paged_tokens);
+        const Stats cub_paged_pipeline = benchmark(stream, warmups, iterations,
+                                                   [&]() { test.run_paged_pipeline(stream, false); });
+        const double cub_paged_tokens = static_cast<double>(test.rows) * 1.0e6 / cub_paged_pipeline.median_us;
+        report(test, "paged_splitkv_cub", "pipeline_including_incremental_kv",
+               cub_paged_pipeline, cub_paged_tokens);
+
+        test.score(stream);
+        test.sort_topk_cub(stream);
+        check(cudaStreamSynchronize(stream), "synchronize CUB Top-K before exact set comparison");
+        const std::vector<int> cub_selected = copy_top_blocks(test);
+        std::size_t free_with_cub = 0;
+        check(cudaMemGetInfo(&free_with_cub, &total), "query VRAM with CUB Top-K storage");
+        const std::size_t cub_pipeline_bytes = test.allocated_bytes;
+
+        test.release_cub_storage();
+        std::size_t free_with_native = 0;
+        check(cudaMemGetInfo(&free_with_native, &total), "query VRAM with native Top-K storage");
+        std::cout << "TOPK_MEMORY,implementation=native,temporary_bytes=0,workspace_bytes=0"
+                  << ",allocated_mib=" << std::fixed << std::setprecision(1)
+                  << static_cast<double>(test.allocated_bytes) / (1024.0 * 1024.0)
+                  << ",free_delta_mib=" << static_cast<double>(free_before - free_with_native) / (1024.0 * 1024.0)
+                  << '\n';
+        std::cout << "TOPK_MEMORY,implementation=cub,temporary_bytes=" << cub_auxiliary_bytes
+                  << ",allocated_mib=" << static_cast<double>(cub_pipeline_bytes) / (1024.0 * 1024.0)
+                  << ",free_delta_mib=" << static_cast<double>(free_before - free_with_cub) / (1024.0 * 1024.0)
+                  << '\n';
+
+        const Stats native_topk = benchmark(stream, warmups, iterations, [&]() { test.sort_topk_native(stream); });
+        report(test, "native_radix_select", "topk_exact_threshold", native_topk);
+        check(cudaStreamSynchronize(stream), "synchronize native Top-K before exact set comparison");
+        const std::vector<int> native_selected = copy_top_blocks(test);
+        const bool topk_equal = same_selected_sets(cub_selected, native_selected, test.rows);
+        std::cout << "VERIFY_TOPK_SET,mode=" << (prefill ? "prefill" : "decode")
+                  << ",B=" << batch << ",context=" << context << ",rows=" << test.rows
+                  << ",status=" << (topk_equal ? "PASS" : "FAIL") << '\n';
+        if (!topk_equal) throw std::runtime_error("native Top-K selected a different set than CUB");
+
+        const Stats native_paged_pipeline = benchmark(stream, warmups, iterations,
+                                                      [&]() { test.run_paged_pipeline(stream); });
+        const double native_tokens = static_cast<double>(test.rows) * 1.0e6 / native_paged_pipeline.median_us;
+        report(test, "paged_splitkv_native", "pipeline_including_incremental_kv",
+               native_paged_pipeline, native_tokens);
+        if (verify_case) {
+            test.run_paged_pipeline(stream);
+            check(cudaGetLastError(), "launch native Top-K paged verification pipeline");
+            check(cudaStreamSynchronize(stream), "synchronize native Top-K paged verification pipeline");
+            if (!verify_reference(test, stream, true)) {
+                throw std::runtime_error("native Top-K paged pipeline failed independent BF16 reference");
+            }
+            std::vector<__nv_bfloat16> native_output(legacy_output.size());
+            check(cudaMemcpy(native_output.data(), test.attention_output.get(),
+                             native_output.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+                  "copy native Top-K paged attention output");
+            const ErrorStats pair_error = compare(native_output, cub_paged_output);
+            std::cout << "VERIFY_TOPK_PIPELINE,mode=" << (prefill ? "prefill" : "decode")
+                      << ",B=" << batch << ",context=" << context
+                      << ",max_abs_vs_cub=" << pair_error.max_abs << ",rms_vs_cub=" << pair_error.rms << '\n';
+            if (pair_error.max_abs > 0.01) {
+                throw std::runtime_error("native Top-K changed paged BF16 attention beyond tolerance");
+            }
+        }
         check(cudaStreamSynchronize(stream), "synchronize completed QSA benchmark case");
         cudaStreamDestroy(stream);
     } catch (...) {
@@ -1553,6 +1924,10 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("QSA paged attention test suite failed");
             }
             std::cout << "VERIFY_PAGED_ATTENTION_STATUS,PASS\n";
+            if (!run_topk_tests(options.device)) {
+                throw std::runtime_error("QSA exact Top-K test suite failed");
+            }
+            std::cout << "VERIFY_TOPK_STATUS,PASS\n";
         }
         if (options.self_test) return 0;
         std::cout << "# synthetic BF16 projected QSA tensors; query chunk=" << kPrefillChunk
