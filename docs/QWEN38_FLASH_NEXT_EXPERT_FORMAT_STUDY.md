@@ -28,20 +28,29 @@ CUDA Graph replay, median of repeated samples, single GPU process per card. RTX 
 
 | Logical M | W4A16 Marlin GPU0 / GPU1 | W4A8 INT8 IMMA GPU0 / GPU1 | W3A8 expanded INT8 IMMA GPU0 / GPU1 |
 |---:|---:|---:|---:|
-| 1 | 32.6 / 32.8 | 136.8 / 136.2 | 119.6 / 131.6 |
-| 128 | 46.6 / 46.5 | 134.9 / 133.3 | 134.1 / 133.9 |
-| 512 | 71.8 / 73.6 | 352.4 / 351.6 | 351.7 / 355.1 |
-| 2048 | 267.6 / 262.2 | 1343.4 / 1341.5 | 1344.8 / 1343.4 |
+| 1 | 32.6 / 32.6 | 118.9 / 118.1 | 119.0 / 118.6 |
+| 128 | 46.8 / 46.1 | 135.2 / 133.9 | 135.0 / 133.8 |
+| 512 | 77.7 / 77.9 | 354.2 / 354.5 | 355.0 / 354.7 |
+| 2048 | 262.4 / 262.2 | 1346.2 / 1344.8 | 1347.9 / 1346.1 |
 
-At M=1, 128, 512, and 2048, W4A8 relative L2 error against W4A16 was respectively 2.89%, 2.58%, 2.62%, and 2.61%. W3A8 was 38.9%, 43.5%, 43.7%, and 43.5%. These temporary reconstructions were not quality-optimized; they establish execution feasibility and parity cost only. W4A16 was the reference route, so its self-difference is zero by construction.
+Numerical reference: an independent dense BF16 PyTorch linear path, using the selected checkpoint's INT4 values unpacked and multiplied by the saved BF16 group scales, then rounded to BF16. This does not use Marlin, INT8 reconstruction, or the packed IMMA path.
+
+| Logical M | W4A16 Marlin relative L2 / max abs vs dense BF16 | W4A8 IMMA relative L2 / max abs | W3A8→INT8 IMMA relative L2 / max abs |
+|---:|---:|---:|---:|
+| 1 | 7.4e-8 / 4.8e-7 | 2.89% / 0.0127 | 38.92% / 0.2109 |
+| 128 | 0.404% / 0.0049 | 2.58% / 0.0180 | 43.54% / 0.3008 |
+| 512 | 0.466% / 0.0039 | 2.63% / 0.0239 | 43.68% / 0.3447 |
+| 2048 | 0.0267% / 0.0039 | 2.61% / 0.0244 | 43.52% / 0.4219 |
+
+These temporary reconstructions were not quality-optimized; the errors establish execution fidelity cost only.
 
 These are isolated expert timings, not MoE token throughput: they omit router/top-k, expert dispatch/combination, inter-GPU traffic, and serving scheduling. No whole-MoE speedup is inferred.
 
 ## Preparation and memory
 
-Measured preprocessing was separated from steady-state CUDA Graph latency. Reading the selected Safetensors tensors took 7.7–10.8 ms in the two initial runs. W4-to-Marlin repack took 18.7–19.1 ms, followed by about 0.85–0.91 ms H2D for the source. W4-to-INT8 reconstruction took 7.7–9.3 ms in those runs and about 0.88 ms H2D. W3 pack plus expand/requantize took 22.1–31.2 ms and about 0.69–0.72 ms H2D. A later CPU-pinned rerun had much larger first-call conversion times (0.50 s W4 decode, 84 ms W4A8 reconstruction, 0.72 s W3 conversion), so conversion timing is sensitive to CPU first-use/thread state and is not treated as a stable throughput result.
+Measured preprocessing was separated from steady-state CUDA Graph latency. In the final runs, reading the selected Safetensors tensors took 7.8–8.3 ms; W4 decode took 7.2–7.3 ms; W4-to-Marlin repack took 19.3–24.6 ms; and source H2D took 0.82–0.87 ms. W4-to-INT8 reconstruction took 8.0–8.2 ms plus 0.86–0.89 ms H2D. W3 pack plus expand/requantize took 19.5–27.9 ms plus 0.69–0.70 ms H2D. A CPU-pinned rerun had much larger first-call conversion times (0.50 s W4 decode, 84 ms W4A8 reconstruction, 0.72 s W3 conversion), so conversion timing is sensitive to CPU first-use/thread state and is not treated as a stable throughput result.
 
-All three representations co-resident in the benchmark process used about 23.6 MiB of PyTorch allocated VRAM, including temporary tensors and scratch. That is not a model occupancy measurement. The exact representation footprints above are more useful per expert. With 512 experts and 48 layers, the observed expert footprint extrapolates to roughly 58 GiB W4 or 115 GiB W8 execution weights, before non-expert tensors and runtime memory. Both RTX 3090s have 24 GiB; expert placement/streaming or model parallelism is still required.
+All three representations and the dense reference co-resident in the final benchmark process used about 33.0 MiB of PyTorch allocated VRAM, including temporary tensors and scratch. That is not a model occupancy measurement. The exact representation footprints above are more useful per expert. With 512 experts and 48 layers, the observed expert footprint extrapolates to roughly 58 GiB W4 or 115 GiB W8 execution weights, before non-expert tensors and runtime memory. Both RTX 3090s have 24 GiB; expert placement/streaming or model parallelism is still required.
 
 The Ryzen 9 7900 exposes AVX-512 VNNI, AVX-512 BF16, 12 cores/24 threads and one NUMA node. The CPU candidate used oneDNN-backed `torch._int_mm` on these real reconstructed weights, including activation quantization and all three expert projections plus SwiGLU. Under the measured run pinned to CPUs 0–11:
 

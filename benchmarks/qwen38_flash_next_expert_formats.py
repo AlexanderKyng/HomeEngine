@@ -167,6 +167,13 @@ def make_expert_forward(linears: dict[str, object]):
     return forward
 
 
+def make_dense_bf16_projection(weight: torch.Tensor):
+    def linear(x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, weight)
+
+    return linear
+
+
 def make_cpu_w8_projection(q8: torch.Tensor, scale: torch.Tensor):
     wt = q8.t().contiguous()
 
@@ -266,6 +273,10 @@ def main():
         w4_fn = make_expert_forward({k: v for k, v in w4a16.items()})
         w8_fn = make_expert_forward({name: make_w8_projection(*w4a8[name]) for name in w4a8})
         w3_fn = make_expert_forward({name: make_w8_projection(w3a8[name][2], w3a8[name][3]) for name in w3a8})
+        dense_fn = make_expert_forward({
+            name: make_dense_bf16_projection(p["dequant_cpu"].to(device, dtype=torch.bfloat16).contiguous())
+            for name, p in projections.items()
+        })
         after_free, total = torch.cuda.mem_get_info(device)
         peak = torch.cuda.max_memory_allocated(device)
         print(f"GPU,{device_id},{torch.cuda.get_device_name(device)},sm=86,vram_used_before={before_total-before_free},vram_free_after_all_formats={after_free},torch_current_allocated={torch.cuda.memory_allocated(device)},torch_peak_allocated={peak}")
@@ -282,7 +293,7 @@ def main():
         for batch in args.batch_sizes:
             print(f"MMA_SHAPE,{device_id},logical_M={batch},torch_int_mm_M={max(batch,32)}")
             x = torch.randn((batch, cfg["hidden_size"]), device=device, dtype=torch.bfloat16, generator=torch.Generator(device=device).manual_seed(1700 + batch))
-            reference = w4_fn(x).float()
+            reference = dense_fn(x).float()
             torch.cuda.synchronize(device)
             for tag, fn in (("W4A16_MARLIN", w4_fn), ("W4A8_INT8_IMMA", w8_fn), ("W3A8_INT8_IMMA", w3_fn)):
                 try:
@@ -293,7 +304,11 @@ def main():
                     diff = out.float() - reference
                     rel_l2 = diff.norm().item() / reference.norm().clamp_min(1.0e-12).item()
                     max_abs = diff.abs().max().item()
-                    print(f"NUMERICS,{device_id},{batch},{tag},max_abs_vs_W4A16={max_abs:.6g},relative_l2_vs_W4A16={rel_l2:.6g}")
+                    marlin_out = w4_fn(x).float()
+                    diff_marlin = out.float() - marlin_out
+                    rel_l2_marlin = diff_marlin.norm().item() / marlin_out.norm().clamp_min(1.0e-12).item()
+                    max_abs_marlin = diff_marlin.abs().max().item()
+                    print(f"NUMERICS,{device_id},{batch},{tag},reference=dense_BF16_from_checkpoint_W4,max_abs={max_abs:.6g},relative_l2={rel_l2:.6g},max_abs_vs_W4A16={max_abs_marlin:.6g},relative_l2_vs_W4A16={rel_l2_marlin:.6g}")
                     p50, pmin, pmax = cuda_graph_latency(fn, x, args.warmup, args.samples, args.repetitions)
                     print(f"LATENCY_US,{device_id},{batch},{tag},p50={p50:.3f},min={pmin:.3f},max={pmax:.3f}")
                 except Exception as e:
