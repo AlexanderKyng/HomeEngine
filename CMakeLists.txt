@@ -82,6 +82,12 @@ add_executable(w8a8_linear_bench
 target_include_directories(w8a8_linear_bench PRIVATE include)
 target_link_libraries(w8a8_linear_bench PRIVATE CUDA::cudart CUDA::cublasLt)
 
+add_executable(qsa_sm86_bench
+    benchmarks/qsa_sm86_bench.cu
+)
+set_target_properties(qsa_sm86_bench PROPERTIES CUDA_ARCHITECTURES 86)
+target_link_libraries(qsa_sm86_bench PRIVATE CUDA::cudart)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(safetensors_test
