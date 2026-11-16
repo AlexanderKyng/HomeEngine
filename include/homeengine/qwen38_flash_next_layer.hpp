@@ -1,0 +1,380 @@
+#pragma once
+
+#include "homeengine/cuda_buffer_pool.hpp"
+#include "homeengine/hybrid_moe.hpp"
+#include "homeengine/model_loader.hpp"
+#include "homeengine/ops.hpp"
+#include "homeengine/qsa_attention.hpp"
+#include "homeengine/tensor.hpp"
+#include "homeengine/w8a8_gemm.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace homeengine::runtime {
+
+enum class LayerPrecisionMode {
+    OfficialBf16,
+    ZankichQuantized,
+    Exl3,
+};
+
+struct Exl3ExpertFiles {
+    std::filesystem::path gate_trellis;
+    std::filesystem::path gate_suh;
+    std::filesystem::path gate_svh;
+    int gate_bpw = 4;
+
+    std::filesystem::path up_trellis;
+    std::filesystem::path up_suh;
+    std::filesystem::path up_svh;
+    int up_bpw = 3;
+
+    std::filesystem::path down_trellis;
+    std::filesystem::path down_suh;
+    std::filesystem::path down_svh;
+    int down_bpw = 4;
+};
+
+struct Layer0Config {
+    std::filesystem::path checkpoint_dir;
+    // Optional explicit shard list (useful when a checkpoint directory has no index.json).
+    std::vector<std::string> shard_files;
+    LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
+
+    // Optional per-expert CPU EXL3 overrides (expert_id -> EXL3 binary triplet files).
+    std::unordered_map<int, Exl3ExpertFiles> cpu_exl3_experts;
+
+    // Optional expert IDs to place on CPU (EXL3->U8A8 AVX-512 VNNI) directly from an EXL3 checkpoint.
+    std::vector<int> cpu_exl3_expert_ids;
+
+    int device_id = 0;
+    int max_batch_size = 1;
+    int max_seq_len = 32;
+    int max_forward_seq_len = 0;  // 0 -> defaults to max_seq_len
+    int max_state_slots = 2;
+
+    // Reserved for upcoming TP=2 and multi-layer integration.
+    int tp_rank = 0;
+    int tp_size = 1;
+    int layer_idx = 0;
+
+    // Fixed Qwen3.8-Flash-Next GDN Layer (Layer 0, 1, 2, 4, ...) architectural dimensions.
+    int hidden_size = 2560;
+    int hc_count = 4;
+    int hc_lowrank = 320;
+    float rms_norm_eps = 1e-6f;
+    int linear_conv_kernel_dim = 4;
+    int linear_num_key_heads = 16;
+    int linear_key_head_dim = 128;
+    int linear_num_value_heads = 48;
+    int linear_value_head_dim = 128;
+    int num_experts = 512;
+    int num_experts_per_tok = 10;
+    bool norm_topk_prob = true;
+    int moe_intermediate_size = 640;
+    int shared_expert_intermediate_size = 640;
+
+    [[nodiscard]] int effective_max_forward_seq_len() const noexcept {
+        return (max_forward_seq_len > 0) ? max_forward_seq_len : max_seq_len;
+    }
+};
+
+using GdnLayerConfig = Layer0Config;
+
+struct GdnLayerState {
+    cuda::DeviceTensor conv_state;       // [batch, conv_dim=10240, kernel=4] BF16
+    cuda::DeviceTensor recurrent_state;  // [batch, num_v_heads=48, k_dim=128, v_dim=128] FP32
+    int batch_size = 0;
+    bool has_previous_state = false;
+
+    void allocate(cuda::DeviceBufferPool& pool,
+                  int batch,
+                  int conv_dim = 10240,
+                  int conv_kernel = 4,
+                  int num_v_heads = 48,
+                  int head_k_dim = 128,
+                  int head_v_dim = 128);
+    void reset(cudaStream_t stream = nullptr);
+};
+
+struct LayerMemoryReport {
+    std::size_t weight_pool_reserved_bytes = 0;
+    std::size_t scratch_pool_reserved_bytes = 0;
+    std::size_t gdn_state_pool_reserved_bytes = 0;
+    std::size_t state_pool_reserved_bytes = 0;
+    std::size_t cublas_workspace_bytes = 0;
+    std::size_t w8a8_workspace_bytes = 0;
+    std::size_t cpu_exl3_compressed_bytes = 0;
+    std::size_t cpu_exl3_workspace_bytes = 0;
+    std::size_t gpu_routed_expert_bytes = 0;
+    std::size_t cuda_vram_used_bytes = 0;
+    std::size_t cuda_vram_total_bytes = 0;
+};
+
+// Complete native runtime for Qwen3.8-Flash-Next Gated DeltaNet Transformer Layers (Layers 0, 1, 2, 4, ...)
+// (4-stream Hyper-Connections + Gated DeltaNet + Top-10 Routed MoE + Gated Shared Expert).
+class Qwen38FlashNextLayer0 {
+public:
+    explicit Qwen38FlashNextLayer0(Layer0Config config);
+    Qwen38FlashNextLayer0(Layer0Config config, std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm);
+    ~Qwen38FlashNextLayer0();
+
+    Qwen38FlashNextLayer0(const Qwen38FlashNextLayer0&) = delete;
+    Qwen38FlashNextLayer0& operator=(const Qwen38FlashNextLayer0&) = delete;
+
+    void load();
+
+    [[nodiscard]] GdnLayerState create_state(int batch_size) const;
+
+    // Execute one complete Layer 0 forward pass:
+    //   input_hyper_bf16:  [batch_size, seq_len, hc_count * hidden_size] BF16 on GPU
+    //   output_hyper_bf16: [batch_size, seq_len, hc_count * hidden_size] BF16 on GPU
+    //   conv_mask_u8:      optional [batch_size, seq_len] uint8 mask on GPU (nullptr if unpadded)
+    void forward(const void* input_hyper_bf16,
+                 void* output_hyper_bf16,
+                 int batch_size,
+                 int seq_len,
+                 GdnLayerState& state,
+                 const std::uint8_t* conv_mask_u8 = nullptr,
+                 cudaStream_t stream = nullptr);
+
+    [[nodiscard]] const Layer0Config& config() const noexcept { return config_; }
+    [[nodiscard]] const MoeExecutionStats& moe_stats() const noexcept;
+    [[nodiscard]] LayerMemoryReport memory_report() const;
+    [[nodiscard]] cuda::DeviceBufferPool& state_pool() noexcept { return state_pool_; }
+
+private:
+    struct Impl;
+    Layer0Config config_;
+    mutable cuda::DeviceBufferPool weight_pool_;
+    mutable cuda::DeviceBufferPool scratch_pool_;
+    mutable cuda::DeviceBufferPool state_pool_;
+    std::unique_ptr<Impl> impl_;
+};
+
+using Qwen38FlashNextGdnLayer = Qwen38FlashNextLayer0;
+
+struct FullAttentionConfig {
+    std::filesystem::path checkpoint_dir;
+    std::vector<std::string> shard_files;
+    LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
+
+    std::unordered_map<int, Exl3ExpertFiles> cpu_exl3_experts;
+
+    // Optional expert IDs to place on CPU (EXL3->U8A8 AVX-512 VNNI) directly from an EXL3 checkpoint.
+    std::vector<int> cpu_exl3_expert_ids;
+
+    int device_id = 0;
+    int max_batch_size = 1;
+    int max_seq_len = 2064;
+    int max_forward_seq_len = 0;  // 0 -> defaults to max_seq_len
+    int max_state_slots = 2;
+
+    // Reserved for upcoming TP=2 and multi-layer integration.
+    int tp_rank = 0;
+    int tp_size = 1;
+    int layer_idx = 3;
+
+    // Fixed Qwen3.8-Flash-Next Full Attention Layer (Layer 3, 7, ...) dimensions.
+    int hidden_size = 2560;
+    int hc_count = 4;
+    int hc_lowrank = 320;
+    float rms_norm_eps = 1e-6f;
+
+    QsaAttentionConfig attn;
+
+    int num_experts = 512;
+    int num_experts_per_tok = 10;
+    bool norm_topk_prob = true;
+    int moe_intermediate_size = 640;
+    int shared_expert_intermediate_size = 640;
+
+    int effective_max_forward_seq_len() const noexcept {
+        return (max_forward_seq_len > 0) ? max_forward_seq_len : max_seq_len;
+    }
+};
+
+// Complete native runtime for Qwen3.8-Flash-Next Full Attention Transformer Layers (Layer 3, 7, ...)
+// (4-stream Hyper-Connections + QSA Sparse GQA Attention + Top-10 Routed MoE + Gated Shared Expert).
+class Qwen38FlashNextFullAttentionLayer {
+public:
+    explicit Qwen38FlashNextFullAttentionLayer(FullAttentionConfig config);
+    Qwen38FlashNextFullAttentionLayer(FullAttentionConfig config,
+                                      std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm);
+    ~Qwen38FlashNextFullAttentionLayer();
+
+    Qwen38FlashNextFullAttentionLayer(const Qwen38FlashNextFullAttentionLayer&) = delete;
+    Qwen38FlashNextFullAttentionLayer& operator=(const Qwen38FlashNextFullAttentionLayer&) = delete;
+
+    void load();
+
+    [[nodiscard]] QsaLayerState create_state(int batch_size) const;
+
+    // Execute one complete Full Attention layer forward pass (causal prefill or decode step):
+    //   input_hyper_bf16:    [batch_size, seq_len, hc_count * hidden_size] BF16 on GPU
+    //   output_hyper_bf16:   [batch_size, seq_len, hc_count * hidden_size] BF16 on GPU
+    //   valid_mask_u8:       optional [batch_size, seq_len] uint8 mask on GPU (nullptr if all valid)
+    //   position_ids_3bt:    optional [3, batch_size, seq_len] int64 M-RoPE positions on GPU (nullptr -> sequential past_len + t)
+    void forward(const void* input_hyper_bf16,
+                 void* output_hyper_bf16,
+                 int batch_size,
+                 int seq_len,
+                 QsaLayerState& state,
+                 const std::uint8_t* valid_mask_u8 = nullptr,
+                 const std::int64_t* position_ids_3bt = nullptr,
+                 cudaStream_t stream = nullptr);
+
+    [[nodiscard]] const FullAttentionConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const MoeExecutionStats& moe_stats() const noexcept;
+    [[nodiscard]] LayerMemoryReport memory_report() const;
+    [[nodiscard]] cuda::DeviceBufferPool& state_pool() noexcept { return state_pool_; }
+
+private:
+    struct Impl;
+    FullAttentionConfig config_;
+    mutable cuda::DeviceBufferPool weight_pool_;
+    mutable cuda::DeviceBufferPool scratch_pool_;
+    mutable cuda::DeviceBufferPool state_pool_;
+    std::unique_ptr<Impl> impl_;
+};
+
+enum class LayerKind : std::uint8_t {
+    Gdn = 0,
+    FullAttention = 1,
+};
+
+struct MultiLayerConfig {
+    std::filesystem::path checkpoint_dir;
+    std::vector<std::string> shard_files;
+    LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
+
+    int start_layer = 0;
+    int num_layers = 4;
+
+    int device_id = 0;
+    int max_batch_size = 1;
+    int max_seq_len = 32;          // KV cache / valid mask capacity for QSA layers
+    int max_forward_seq_len = 0;   // 0 -> defaults to max_seq_len; max tokens per forward call
+    int max_state_slots = 2;
+
+    int tp_rank = 0;
+    int tp_size = 1;
+
+    // Optional per-layer CPU EXL3 placement (layer_idx -> expert IDs / overrides).
+    std::unordered_map<int, std::vector<int>> cpu_exl3_expert_ids_by_layer;
+    std::unordered_map<int, std::unordered_map<int, Exl3ExpertFiles>> cpu_exl3_experts_by_layer;
+
+    // Fixed Qwen3.8-Flash-Next architectural hyperparameters.
+    int hidden_size = 2560;
+    int hc_count = 4;
+    int hc_lowrank = 320;
+    float rms_norm_eps = 1e-6f;
+    int linear_conv_kernel_dim = 4;
+    int linear_num_key_heads = 16;
+    int linear_key_head_dim = 128;
+    int linear_num_value_heads = 48;
+    int linear_value_head_dim = 128;
+    QsaAttentionConfig attn{};
+    int num_experts = 512;
+    int num_experts_per_tok = 10;
+    bool norm_topk_prob = true;
+    int moe_intermediate_size = 640;
+    int shared_expert_intermediate_size = 640;
+
+    // Qwen3.8-Flash-Next interleaving: [GDN, GDN, GDN, QSA] (full attention every 4th layer).
+    int full_attention_period = 4;
+
+    [[nodiscard]] int effective_max_forward_seq_len() const noexcept {
+        return (max_forward_seq_len > 0) ? max_forward_seq_len : max_seq_len;
+    }
+
+    [[nodiscard]] LayerKind layer_kind(int layer_idx) const noexcept {
+        return (full_attention_period > 0 &&
+                ((layer_idx % full_attention_period) == (full_attention_period - 1)))
+            ? LayerKind::FullAttention
+            : LayerKind::Gdn;
+    }
+};
+
+struct LayerStateEntry {
+    int layer_idx = 0;
+    LayerKind kind = LayerKind::Gdn;
+    GdnLayerState gdn{};
+    QsaLayerState qsa{};
+
+    void reset(cudaStream_t stream = nullptr);
+};
+
+struct MultiLayerState {
+    int start_layer = 0;
+    int batch_size = 0;
+    std::vector<LayerStateEntry> layers;
+
+    void reset(cudaStream_t stream = nullptr);
+    [[nodiscard]] LayerStateEntry& layer(int offset);
+    [[nodiscard]] const LayerStateEntry& layer(int offset) const;
+};
+
+struct MultiLayerMemoryReport {
+    std::vector<LayerMemoryReport> per_layer;
+    std::size_t weight_pool_reserved_bytes = 0;
+    std::size_t scratch_pool_reserved_bytes = 0;
+    std::size_t inter_layer_pool_reserved_bytes = 0;
+    std::size_t state_pool_reserved_bytes = 0;
+    std::size_t shared_cublas_workspace_bytes = 0;
+    std::size_t cpu_exl3_compressed_bytes = 0;
+    std::size_t cpu_exl3_workspace_bytes = 0;
+    std::size_t gpu_routed_expert_bytes = 0;
+    std::size_t cuda_vram_used_bytes = 0;
+    std::size_t cuda_vram_total_bytes = 0;
+};
+
+// Reusable multi-layer sequential runtime for contiguous Qwen3.8-Flash-Next layer ranges
+// (e.g. Layers 0..3: GDN, GDN, GDN, QSA) with persistent per-layer states, shared cuBLAS
+// workspace, bounded inter-layer ping-pong buffers, and explicit memory ownership.
+class Qwen38FlashNextMultiLayer {
+public:
+    explicit Qwen38FlashNextMultiLayer(MultiLayerConfig config);
+    ~Qwen38FlashNextMultiLayer();
+
+    Qwen38FlashNextMultiLayer(const Qwen38FlashNextMultiLayer&) = delete;
+    Qwen38FlashNextMultiLayer& operator=(const Qwen38FlashNextMultiLayer&) = delete;
+
+    void load();
+
+    [[nodiscard]] MultiLayerState create_state(int batch_size) const;
+
+    void forward(const void* input_hyper_bf16,
+                 void* output_hyper_bf16,
+                 int batch_size,
+                 int seq_len,
+                 MultiLayerState& state,
+                 const std::uint8_t* valid_mask_u8 = nullptr,
+                 const std::int64_t* position_ids_3bt = nullptr,
+                 cudaStream_t stream = nullptr,
+                 void* const* layer_outputs_dev = nullptr);
+
+    [[nodiscard]] const MultiLayerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] LayerKind layer_kind(int offset) const;
+    [[nodiscard]] const MoeExecutionStats& layer_moe_stats(int offset) const;
+    [[nodiscard]] MultiLayerMemoryReport memory_report() const;
+    [[nodiscard]] std::size_t total_pool_reserved_bytes() const;
+
+private:
+    struct Impl;
+    MultiLayerConfig config_;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Helper to load a single binary tensor file produced for EXL3 fixtures.
+std::vector<std::uint16_t> load_u16_binary_file(const std::filesystem::path& path);
+
+}  // namespace homeengine::runtime
