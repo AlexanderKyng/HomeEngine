@@ -1,0 +1,93 @@
+#pragma once
+
+#include "homeengine/qwen38_flash_next_layer.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace homeengine::runtime {
+
+struct Qwen38FlashNextTextModelConfig {
+    MultiLayerConfig layers;
+    std::filesystem::path ngram_file;
+    int vocab_size = 248320;
+    int eos_token_id = 248044;
+    int max_batch_size = 1;
+};
+
+struct Qwen38FlashNextTextState {
+    int batch_size = 0;
+    std::vector<LayerStateEntry> layers;
+    cuda::DeviceTensor ple_conv_state;  // [4 * hidden, 9], FP16
+    std::array<std::int64_t, 2> ple_token_history{};
+    bool ple_history_initialized = false;
+};
+
+struct Qwen38FlashNextTextMemoryReport {
+    std::size_t model_resident_bytes = 0;
+    std::size_t active_layer_bytes = 0;
+    std::size_t recurrent_state_bytes = 0;
+    std::size_t qsa_state_bytes = 0;
+    std::size_t ple_state_bytes = 0;
+    std::size_t cuda_used_bytes = 0;
+    std::size_t cuda_total_bytes = 0;
+    std::size_t host_rss_bytes = 0;
+    std::size_t host_peak_rss_bytes = 0;
+};
+
+// Optional device-side captures for numerical validation. Buffers are caller-owned BF16 storage;
+// each pointer must hold seq_len * 4 * hidden_size elements, except token_embeddings which holds
+// seq_len * hidden_size elements. Null fields are ignored.
+struct Qwen38FlashNextTextCaptures {
+    void* token_embeddings_bf16 = nullptr;
+    void* expanded_streams_bf16 = nullptr;
+    void* layer0_input_bf16 = nullptr;
+    void* ple_input_bf16 = nullptr;
+    void* ple_output_bf16 = nullptr;
+};
+
+// Text-only Qwen3.8-Flash-Next execution. Embedding, final hyper-connection readout,
+// LM head and the PLE table stay resident/streamed as appropriate. Transformer-layer
+// weights are loaded one layer at a time and released after their output is complete.
+// All GDN, QSA/indexer, and PLE state remains sequence-local across calls.
+class Qwen38FlashNextTextModel {
+public:
+    explicit Qwen38FlashNextTextModel(Qwen38FlashNextTextModelConfig config);
+    ~Qwen38FlashNextTextModel();
+
+    Qwen38FlashNextTextModel(const Qwen38FlashNextTextModel&) = delete;
+    Qwen38FlashNextTextModel& operator=(const Qwen38FlashNextTextModel&) = delete;
+
+    void load();
+    [[nodiscard]] Qwen38FlashNextTextState create_state(int batch_size) const;
+
+    // token_ids are row-major host int32 IDs. logits_bf16 is device [B,T,vocab_size].
+    // This milestone intentionally accepts B=1 and contiguous causal chunks only.
+    void forward(std::span<const std::int32_t> token_ids,
+                 int batch_size,
+                 int seq_len,
+                 Qwen38FlashNextTextState& state,
+                 void* logits_bf16,
+                 cudaStream_t stream = nullptr,
+                 void* const* layer_outputs_dev = nullptr,
+                 Qwen38FlashNextTextCaptures* captures = nullptr);
+
+    [[nodiscard]] Qwen38FlashNextTextModelConfig config() const;
+    [[nodiscard]] Qwen38FlashNextTextMemoryReport memory_report(
+        const Qwen38FlashNextTextState* state = nullptr) const;
+    [[nodiscard]] std::chrono::microseconds last_prefill_latency() const noexcept;
+    [[nodiscard]] std::size_t last_active_layer_peak_bytes() const noexcept;
+
+private:
+    struct Impl;
+    Qwen38FlashNextTextModelConfig config_;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace homeengine::runtime

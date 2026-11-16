@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86)
+endif()
+
 project(homeengine LANGUAGES CXX CUDA)
 
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0 OR
@@ -87,6 +91,55 @@ add_executable(qsa_sm86_bench
 )
 set_target_properties(qsa_sm86_bench PROPERTIES CUDA_ARCHITECTURES 86)
 target_link_libraries(qsa_sm86_bench PRIVATE CUDA::cudart)
+
+find_package(OpenMP REQUIRED)
+
+set(HOMEENGINE_CPU_MARCH "native" CACHE STRING
+    "Target CPU microarchitecture for -march on AVX-512 VNNI targets (empty uses explicit AVX-512 VNNI flags)")
+if(HOMEENGINE_CPU_MARCH)
+    set(HOMEENGINE_CPU_OPT_FLAGS -O3 -march=${HOMEENGINE_CPU_MARCH})
+else()
+    set(HOMEENGINE_CPU_OPT_FLAGS -O3 -mavx512f -mavx512bw -mavx512vl -mavx512vnni -mf16c -mfma)
+endif()
+
+add_library(homeengine_cpu_exl3 STATIC
+    src/cpu/cpu_exl3_expert.cpp
+)
+target_include_directories(homeengine_cpu_exl3 PUBLIC include)
+target_compile_options(homeengine_cpu_exl3 PRIVATE ${HOMEENGINE_CPU_OPT_FLAGS})
+target_link_libraries(homeengine_cpu_exl3 PUBLIC OpenMP::OpenMP_CXX)
+
+add_library(homeengine_runtime STATIC
+    src/tensor.cu
+    src/model_loader.cpp
+    src/ops.cu
+    src/exl3_kernel.cu
+    src/w4a16_expert.cu
+    src/hybrid_moe.cu
+    src/qsa_attention.cu
+    src/qwen38_flash_next_layer.cu
+    src/qwen38_flash_next_model.cu
+    src/activation_quantization.cu
+    src/w8a8_gemm.cu
+    src/w8a8_linear.cu
+)
+target_include_directories(homeengine_runtime PUBLIC include)
+target_link_libraries(homeengine_runtime PUBLIC
+    homeengine_safetensors
+    homeengine_cpu_exl3
+    CUDA::cudart
+    CUDA::cublas
+    CUDA::cublasLt
+)
+
+add_executable(cpu_exl3_expert_bench
+    benchmarks/cpu_exl3_expert_bench.cpp
+)
+target_compile_options(cpu_exl3_expert_bench PRIVATE ${HOMEENGINE_CPU_OPT_FLAGS})
+target_compile_definitions(cpu_exl3_expert_bench PRIVATE
+    HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(cpu_exl3_expert_bench PRIVATE homeengine_cpu_exl3)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -213,4 +266,79 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "W8A8_FIDELITY_TEST_STATUS: PASS"
         TIMEOUT 3600
     )
+
+    add_executable(cpu_exl3_expert_test
+        tests/cpu_exl3_expert_test.cpp
+    )
+    target_compile_options(cpu_exl3_expert_test PRIVATE ${HOMEENGINE_CPU_OPT_FLAGS})
+    target_compile_definitions(cpu_exl3_expert_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_link_libraries(cpu_exl3_expert_test PRIVATE homeengine_cpu_exl3)
+    add_test(NAME cpu_exl3_expert COMMAND cpu_exl3_expert_test)
+    set_tests_properties(cpu_exl3_expert PROPERTIES
+        PASS_REGULAR_EXPRESSION "CPU_EXL3_EXPERT_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(qwen38_flash_next_layer_test
+        tests/qwen38_flash_next_layer_test.cu
+    )
+    target_compile_definitions(qwen38_flash_next_layer_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        HOMEENGINE_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    target_link_libraries(qwen38_flash_next_layer_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen38_flash_next_layer0 COMMAND qwen38_flash_next_layer_test)
+    set_tests_properties(qwen38_flash_next_layer0 PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER_TEST_STATUS: PASS"
+        TIMEOUT 600
+    )
+
+    add_executable(qwen38_flash_next_layer3_test
+        tests/qwen38_flash_next_layer3_test.cu
+    )
+    target_compile_definitions(qwen38_flash_next_layer3_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        HOMEENGINE_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    target_link_libraries(qwen38_flash_next_layer3_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen38_flash_next_layer3 COMMAND qwen38_flash_next_layer3_test)
+    set_tests_properties(qwen38_flash_next_layer3 PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER3_TEST_STATUS: PASS"
+        TIMEOUT 600
+    )
+
+    add_executable(qwen38_flash_next_layer0_exl3_test
+        tests/qwen38_flash_next_layer0_exl3_test.cu
+    )
+    target_compile_definitions(qwen38_flash_next_layer0_exl3_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        HOMEENGINE_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    target_link_libraries(qwen38_flash_next_layer0_exl3_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen38_flash_next_layer0_exl3 COMMAND qwen38_flash_next_layer0_exl3_test)
+    set_tests_properties(qwen38_flash_next_layer0_exl3 PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER0_EXL3_TEST_STATUS: PASS"
+        TIMEOUT 600
+    )
+
+    add_executable(qwen38_flash_next_layers0_3_exl3_test
+        tests/qwen38_flash_next_layers0_3_exl3_test.cu
+    )
+    target_compile_definitions(qwen38_flash_next_layers0_3_exl3_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        HOMEENGINE_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    target_link_libraries(qwen38_flash_next_layers0_3_exl3_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen38_flash_next_layers0_3_exl3 COMMAND qwen38_flash_next_layers0_3_exl3_test)
+    set_tests_properties(qwen38_flash_next_layers0_3_exl3 PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYERS0_3_EXL3_TEST_STATUS: PASS"
+        TIMEOUT 600
+    )
+
+    add_executable(qwen38_flash_next_text_model_test
+        tests/qwen38_flash_next_text_model_test.cpp
+    )
+    target_link_libraries(qwen38_flash_next_text_model_test PRIVATE homeengine_runtime)
 endif()
