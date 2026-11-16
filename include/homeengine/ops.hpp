@@ -1,0 +1,191 @@
+#pragma once
+
+#include "homeengine/tensor.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+#include <memory>
+
+namespace homeengine::cuda {
+
+// Persistent cuBLASLt BF16 linear operator (C[M,N] = A[M,K] @ W[N,K]^T)
+// with FP32 accumulation and a bounded device workspace.
+class CublasBf16Gemm {
+public:
+    explicit CublasBf16Gemm(int device = 0, std::size_t workspace_bytes = 32ull * 1024 * 1024);
+    ~CublasBf16Gemm();
+
+    CublasBf16Gemm(const CublasBf16Gemm&) = delete;
+    CublasBf16Gemm& operator=(const CublasBf16Gemm&) = delete;
+    CublasBf16Gemm(CublasBf16Gemm&&) noexcept;
+    CublasBf16Gemm& operator=(CublasBf16Gemm&&) noexcept;
+
+    [[nodiscard]] int device() const noexcept;
+    [[nodiscard]] std::size_t workspace_bytes() const noexcept;
+
+    void linear(const void* a_bf16,
+                const void* w_nk_bf16,
+                void* out_bf16,
+                int m,
+                int n,
+                int k,
+                cudaStream_t stream);
+
+    void linear_f16(const void* a_f16,
+                    const void* w_nk_f16,
+                    void* out_f16,
+                    int m,
+                    int n,
+                    int k,
+                    cudaStream_t stream);
+
+    void linear_f16_to_f32(const void* a_f16,
+                           const void* w_nk_f16,
+                           float* out_f32,
+                           int m,
+                           int n,
+                           int k,
+                           cudaStream_t stream);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Broadcast [M, hidden_size] BF16 -> [M, hc_count, hidden_size] BF16.
+void repeat_streams_bf16(const void* input_bf16,
+                         void* hyper_states_bf16,
+                         int m,
+                         int hc_count,
+                         int hidden_size,
+                         cudaStream_t stream);
+
+// Zero-centered grouped RMSNorm: out = bf16(x * rsqrt(mean(x^2)+eps) * (1 + weight)).
+void grouped_rms_norm_zero_centered_bf16(const void* input_bf16,
+                                         const void* weight_bf16,
+                                         void* output_bf16,
+                                         int rows,
+                                         int total_dim,
+                                         int group_size,
+                                         float eps,
+                                         cudaStream_t stream);
+
+void grouped_rms_norm_zero_centered_f16w_bf16(const void* input_bf16,
+                                              const void* weight_f16,
+                                              void* output_bf16,
+                                              int rows,
+                                              int total_dim,
+                                              int group_size,
+                                              float eps,
+                                              cudaStream_t stream);
+
+void bf16_to_f16(const void* in_bf16,
+                 void* out_f16,
+                 std::size_t elements,
+                 cudaStream_t stream);
+
+void f16_to_bf16(const void* in_f16,
+                 void* out_bf16,
+                 std::size_t elements,
+                 cudaStream_t stream);
+
+// GDN per-head gated RMSNorm (output_gate_type="sigmoid"):
+// out = bf16(bf16(weight * bf16(x * rsqrt(mean(x^2)+eps))) * sigmoid(z)).
+void gated_rms_norm_sigmoid_bf16(const void* input_bf16,
+                                 const void* gate_z_bf16,
+                                 const void* weight_bf16,
+                                 void* output_bf16,
+                                 int rows,
+                                 int head_dim,
+                                 float eps,
+                                 cudaStream_t stream);
+
+// out[i] = bf16(silu(float(in[i]) * scale)).
+void scale_silu_bf16(const void* input_bf16,
+                     void* output_bf16,
+                     int elements,
+                     float scale,
+                     cudaStream_t stream);
+
+// Hyper-connection stream mix:
+// x_mixed[m, d] = bf16(mean_{s=0..hc-1}(bf16(sigmoid(up_logits[m, s, d])) * norm_h[m, s, d])).
+void hc_mix_streams_bf16(const void* up_logits_bf16,
+                         const void* norm_h_bf16,
+                         void* x_mixed_bf16,
+                         int m,
+                         int hc_count,
+                         int hidden_size,
+                         cudaStream_t stream);
+
+// out[i] = bf16(post_scale * sigmoid(float(in[i]) * pre_scale)).
+void scaled_sigmoid_bf16(const void* input_bf16,
+                         void* output_bf16,
+                         int elements,
+                         float pre_scale,
+                         float post_scale,
+                         cudaStream_t stream);
+
+// Hyper-connection residual injection:
+// hyper_out[m, s, d] = bf16(hyper_in[m, s, d] + bf16(branch_out[m, d] * inject_w[m, s])).
+void hc_residual_inject_bf16(const void* hyper_in_bf16,
+                             const void* branch_out_bf16,
+                             const void* inject_w_bf16,
+                             void* hyper_out_bf16,
+                             int m,
+                             int hc_count,
+                             int hidden_size,
+                             cudaStream_t stream);
+
+// Apply boolean/uint8 padding mask [B, T] to [B*T, D] BF16 states (zeros masked rows).
+void apply_padding_mask_bf16(void* hidden_bf16,
+                             const std::uint8_t* mask,
+                             int total_tokens,
+                             int hidden_size,
+                             cudaStream_t stream);
+
+// MoE Top-K Softmax Router matching Qwen4ExpTextTopKRouter:
+// FP32 softmax -> Top-K -> normalize -> cast to BF16 (and matching FP32 values).
+void moe_router_topk_softmax_bf16(const void* router_logits_bf16,
+                                  std::int32_t* topk_ids,
+                                  float* topk_weights_f32,
+                                  void* topk_weights_bf16,
+                                  int num_tokens,
+                                  int num_experts,
+                                  int topk,
+                                  bool norm_topk_prob,
+                                  cudaStream_t stream);
+
+void moe_router_topk_softmax_f32(const float* router_logits_f32,
+                                 std::int32_t* topk_ids,
+                                 float* topk_weights_f32,
+                                 void* topk_weights_bf16,
+                                 int num_tokens,
+                                 int num_experts,
+                                 int topk,
+                                 bool norm_topk_prob,
+                                 cudaStream_t stream);
+
+// Combine routed GPU output, optional routed CPU output, and sigmoid-gated shared expert output.
+void combine_moe_outputs_bf16(const void* routed_gpu_bf16,
+                              const void* routed_cpu_bf16,
+                              const void* shared_out_bf16,
+                              const void* shared_gate_logits_bf16,
+                              void* output_bf16,
+                              int num_tokens,
+                              int hidden_size,
+                              bool has_cpu_routed,
+                              cudaStream_t stream);
+
+// Unpack compressed_tensors INT8 channel-wise weights:
+// packed_i32 [N, K/4] (uint8 = int8 + 128) -> signed int8 [N, K]
+// scale_bf16 [N] -> float [N].
+void unpack_u8_offset128_to_i8_nk(const std::int32_t* packed_i32,
+                                  const void* scale_bf16,
+                                  std::int8_t* out_i8,
+                                  float* out_scale_f32,
+                                  int n,
+                                  int k,
+                                  cudaStream_t stream);
+
+}  // namespace homeengine::cuda
