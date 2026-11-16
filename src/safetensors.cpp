@@ -387,6 +387,10 @@ const std::byte* File::payload_data(std::uint64_t offset) const noexcept {
     return impl_->mapping + impl_->payload_offset + offset;
 }
 
+bool File::contains(std::string_view name) const noexcept {
+    return impl_->by_name.find(name) != impl_->by_name.end();
+}
+
 const TensorInfo& File::tensor(std::string_view name) const {
     const auto it = impl_->by_name.find(name);
     if (it == impl_->by_name.end()) throw std::out_of_range("Safetensors tensor not found: " + std::string(name));
@@ -399,6 +403,19 @@ std::vector<std::byte> File::load_cpu(std::string_view name) const {
     std::vector<std::byte> result(static_cast<std::size_t>(info.byte_size));
     if (!result.empty()) std::memcpy(result.data(), impl_->mapping + impl_->payload_offset + info.data_offset, result.size());
     return result;
+}
+
+void File::load_cpu_range(std::string_view name,
+                          std::uint64_t byte_offset,
+                          std::size_t byte_size,
+                          void* dst) const {
+    const auto& info = tensor(name);
+    if (byte_offset > info.byte_size || byte_size > info.byte_size - byte_offset) {
+        throw std::out_of_range("Safetensors tensor slice out of bounds: " + std::string(name));
+    }
+    if (byte_size == 0) return;
+    if (dst == nullptr) throw std::invalid_argument("load_cpu_range destination must not be null");
+    std::memcpy(dst, impl_->mapping + impl_->payload_offset + info.data_offset + byte_offset, byte_size);
 }
 
 void File::advise_drop_cache(std::string_view name) const noexcept {

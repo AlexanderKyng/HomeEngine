@@ -13,11 +13,22 @@ cuda::BufferLease File::load_cuda(std::string_view name, cuda::DeviceBufferPool&
     const auto& info = tensor(name);
     if (info.byte_size > std::numeric_limits<std::size_t>::max())
         throw std::runtime_error("tensor exceeds CUDA address space");
-    auto lease = pool.acquire(static_cast<std::size_t>(info.byte_size));
+    return load_cuda_range(name, 0, static_cast<std::size_t>(info.byte_size), pool);
+}
+
+cuda::BufferLease File::load_cuda_range(std::string_view name,
+                                          std::uint64_t byte_offset,
+                                          std::size_t byte_size,
+                                          cuda::DeviceBufferPool& pool) const {
+    const auto& info = tensor(name);
+    if (byte_offset > info.byte_size || byte_size > info.byte_size - byte_offset) {
+        throw std::out_of_range("Safetensors tensor slice out of bounds: " + std::string(name));
+    }
+    auto lease = pool.acquire(byte_size);
     if (lease.device() != pool.device()) throw std::runtime_error("CUDA pool returned a lease for the wrong device");
-    if (lease.capacity() < info.byte_size) throw std::runtime_error("CUDA pool lease is smaller than requested tensor");
-    if (info.byte_size != 0) {
-        const auto* source = reinterpret_cast<const char*>(payload_data(info.data_offset));
+    if (lease.capacity() < byte_size) throw std::runtime_error("CUDA pool lease is smaller than requested tensor slice");
+    if (byte_size != 0) {
+        const auto* source = reinterpret_cast<const char*>(payload_data(info.data_offset + byte_offset));
         int previous_device = 0;
         auto status = cudaGetDevice(&previous_device);
         if (status != cudaSuccess)
@@ -28,7 +39,7 @@ cuda::BufferLease File::load_cuda(std::string_view name, cuda::DeviceBufferPool&
             if (status != cudaSuccess)
                 throw std::runtime_error("cannot select tensor pool CUDA device: " + std::string(cudaGetErrorString(status)));
         }
-        const auto copy_status = cudaMemcpy(lease.data(), source, static_cast<std::size_t>(info.byte_size), cudaMemcpyHostToDevice);
+        const auto copy_status = cudaMemcpy(lease.data(), source, byte_size, cudaMemcpyHostToDevice);
         const auto restore_status = changed_device ? cudaSetDevice(previous_device) : cudaSuccess;
         if (copy_status != cudaSuccess)
             throw std::runtime_error("Safetensors host-to-device copy failed: " + std::string(cudaGetErrorString(copy_status)));

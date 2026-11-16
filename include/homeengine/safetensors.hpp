@@ -55,10 +55,17 @@ public:
     [[nodiscard]] const std::string& path() const noexcept;
     [[nodiscard]] std::uint64_t payload_size() const noexcept;
     [[nodiscard]] const std::vector<TensorInfo>& tensors() const noexcept;
+    [[nodiscard]] bool contains(std::string_view name) const noexcept;
     [[nodiscard]] const TensorInfo& tensor(std::string_view name) const;
 
     // Copies only the selected tensor into an owning CPU buffer.
     [[nodiscard]] std::vector<std::byte> load_cpu(std::string_view name) const;
+
+    // Copies a byte range of a selected tensor into caller-provided CPU memory.
+    void load_cpu_range(std::string_view name,
+                        std::uint64_t byte_offset,
+                        std::size_t byte_size,
+                        void* dst) const;
 
     // Drops cached pages for this tensor where supported by the filesystem.
     // This is a best-effort hint used by the SSD benchmark, not a guarantee.
@@ -68,6 +75,13 @@ public:
     // the selected tensor from the mapped shard into the lease.
     [[nodiscard]] cuda::BufferLease load_cuda(std::string_view name,
                                               cuda::DeviceBufferPool& pool) const;
+
+    // Acquires a pool lease and synchronously copies a byte range of a mapped
+    // tensor into the lease without loading the entire tensor.
+    [[nodiscard]] cuda::BufferLease load_cuda_range(std::string_view name,
+                                                    std::uint64_t byte_offset,
+                                                    std::size_t byte_size,
+                                                    cuda::DeviceBufferPool& pool) const;
 
 private:
     struct Impl;
