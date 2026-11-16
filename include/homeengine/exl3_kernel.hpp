@@ -1,0 +1,101 @@
+#pragma once
+
+#include "homeengine/tensor.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <utility>
+
+namespace homeengine::cuda {
+
+constexpr std::uint32_t kExl3Mul1Constant = 0x83DCD12Du;
+
+// Device-side POD descriptor for one EXL3-compressed projection [K -> N]
+// using the mul1 codebook (cb = 2) and 16x16 trellis tiles.
+struct Exl3GpuPtrs {
+    const std::uint16_t* trellis = nullptr;
+    const void* suh_f16 = nullptr;
+    const void* svh_f16 = nullptr;
+    int k = 0;
+    int n = 0;
+    int k2 = 0;  // 2 * bits + (half_k ? 1 : 0), e.g. 7 for 3.5 bpw, 8 for 4 bpw, 12 for 6 bpw
+};
+
+struct Exl3GpuExpertPtrs {
+    Exl3GpuPtrs gate;
+    Exl3GpuPtrs up;
+    Exl3GpuPtrs down;
+};
+
+struct Exl3MoeTile {
+    int exp_id;
+    int sorted_start;
+    int len;
+};
+
+// Bounded preallocated scratch views for dense EXL3 linear projection.
+struct Exl3LinearScratch {
+    void* a_had_f16 = nullptr;      // >= M * K * sizeof(uint16_t)
+    float* split_c_f32 = nullptr;   // >= max_split_k * M * N * sizeof(float)
+    int max_split_k = 1;
+};
+
+// Bounded preallocated scratch views for grouped GPU EXL3 MoE execution.
+struct Exl3MoeScratch {
+    int* exp_counts = nullptr;          // [num_experts]
+    int* exp_offsets = nullptr;         // [num_experts]
+    int* sorted_pairs = nullptr;        // [max_pairs]
+    Exl3MoeTile* tiles = nullptr;       // [max_pairs]
+    int* num_tiles = nullptr;           // [1]
+    void* a_had_f16 = nullptr;          // [2 * max_pairs * hidden_dim] FP16 (reused for down [max_pairs * inter_dim])
+    void* gate_bf16 = nullptr;          // [max_pairs * inter_dim] BF16
+    void* up_bf16 = nullptr;            // [max_pairs * inter_dim] BF16
+    void* mid_bf16 = nullptr;           // [max_pairs * inter_dim] BF16
+    void* pair_out_bf16 = nullptr;      // [max_pairs * hidden_dim] BF16
+};
+
+// Decode half-bit rate k2 = 2 * bits + half_k from trellis.shape[2] (16*bits or 16*bits+8).
+[[nodiscard]] int exl3_k2_from_tile_width(int tile_u16);
+
+// Recommended split-K factor for dense EXL3 linear at (m, k, n) given max_split_k.
+[[nodiscard]] int exl3_recommend_split_k(int m, int k, int n, int max_split_k = 16) noexcept;
+
+// Compute worst-case split_c_f32 element count across m in [1..max_m] for projections (k, n).
+[[nodiscard]] std::size_t exl3_max_split_c_elements(
+    int max_m,
+    std::initializer_list<std::pair<int, int>> proj_kn_shapes,
+    int max_split_k = 16) noexcept;
+
+// Execute compressed GPU-resident EXL3 linear projection:
+//   output_bf16[M, N] = input_bf16[M, K] @ reconstruct(proj)
+// Reconstructs tiles on demand in registers/shared memory; never expands weights persistently.
+void exl3_linear_bf16(const void* input_bf16,
+                      const Exl3GpuPtrs& proj,
+                      const Exl3LinearScratch& scratch,
+                      void* output_bf16,
+                      int m,
+                      cudaStream_t stream);
+
+// Execute GPU-resident EXL3 routed MoE forward pass for active GPU experts (topk_ids >= 0).
+// If uniform_gate_k2 / uniform_up_k2 / uniform_down_k2 are > 0, uses specialized fixed-rate
+// kernels; pass 0 for mixed-rate fallback across experts.
+void exl3_moe_forward(const void* input_bf16,
+                      const Exl3GpuExpertPtrs* d_experts,
+                      const std::int32_t* d_topk_ids,
+                      const float* d_topk_weights_f32,
+                      const Exl3MoeScratch& scratch,
+                      void* output_bf16,
+                      int num_tokens,
+                      int topk,
+                      int num_experts,
+                      int hidden_dim,
+                      int inter_dim,
+                      int uniform_gate_k2,
+                      int uniform_up_k2,
+                      int uniform_down_k2,
+                      cudaStream_t stream);
+
+}  // namespace homeengine::cuda

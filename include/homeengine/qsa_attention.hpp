@@ -1,0 +1,190 @@
+#pragma once
+
+#include "homeengine/tensor.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace homeengine::runtime {
+
+struct QsaAttentionConfig {
+    int hidden_size = 2560;
+    int num_attention_heads = 24;
+    int num_key_value_heads = 2;
+    int head_dim = 256;
+    double partial_rotary_factor = 0.25;  // rotary_dim = 64, half_rotary = 32
+    double rope_theta = 10000000.0;
+    float rms_norm_eps = 1e-6f;
+
+    // QSA Indexer parameters.
+    int indexer_num_heads = 4;
+    int indexer_head_dim = 128;
+    int indexer_block_size = 4;
+    int indexer_topk_blocks = 512;  // 512 * 4 + up to 3 trailing = 2051 tokens max
+
+    int rotary_dim() const noexcept {
+        return static_cast<int>(static_cast<double>(head_dim) * partial_rotary_factor);
+    }
+
+    int half_rotary_dim() const noexcept { return rotary_dim() / 2; }
+
+    int max_selected_tokens() const noexcept {
+        return indexer_topk_blocks * indexer_block_size + (indexer_block_size - 1);
+    }
+};
+
+struct QsaLayerState {
+    cuda::DeviceTensor k_cache;          // [B, max_seq_len, num_kv_heads, head_dim] BF16
+    cuda::DeviceTensor v_cache;          // [B, max_seq_len, num_kv_heads, head_dim] BF16
+    cuda::DeviceTensor indexer_k_cache;  // [B, max_seq_len, indexer_head_dim] BF16 (unrotated raw)
+    cuda::DeviceTensor pos_cos;          // [B, max_seq_len, half_rotary_dim] BF16
+    cuda::DeviceTensor pos_sin;          // [B, max_seq_len, half_rotary_dim] BF16
+    cuda::DeviceTensor valid_mask;       // [B, max_seq_len] U8 (1 = valid, 0 = masked/padding)
+
+    int batch_size = 0;
+    int max_seq_len = 0;
+    int current_seq_len = 0;
+
+    void allocate(cuda::DeviceBufferPool& pool,
+                  int batch,
+                  int max_seq,
+                  const QsaAttentionConfig& cfg);
+    void reset(cudaStream_t stream = nullptr);
+};
+
+// Precomputes interleaved M-RoPE cos/sin into state.pos_cos / state.pos_sin at positions [past_len .. past_len + seq_len - 1].
+// If position_ids_3bt_dev is nullptr, uses sequential positions [past_len + t] for T, H, W streams.
+void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
+                                  void* pos_cos_bf16,
+                                  void* pos_sin_bf16,
+                                  int batch_size,
+                                  int seq_len,
+                                  int past_len,
+                                  int max_seq_len,
+                                  int rotary_dim,
+                                  double rope_theta,
+                                  cudaStream_t stream);
+
+// Updates valid_mask [B, max_seq_len] at [past_len .. past_len + seq_len - 1].
+// If step_valid_mask_u8 is nullptr, fills 1 for all newly written positions.
+void launch_update_valid_mask(std::uint8_t* valid_mask_u8,
+                              const std::uint8_t* step_valid_mask_u8,
+                              int batch_size,
+                              int seq_len,
+                              int past_len,
+                              int max_seq_len,
+                              cudaStream_t stream);
+
+// Splits index_qk_proj [M, (num_idx_heads + 1) * idx_head_dim] into:
+// - idx_q_out [M, num_idx_heads, idx_head_dim] (zero-centered q_layernorm + partial RoPE)
+// - indexer_k_cache [B, max_seq_len, idx_head_dim] at [b, past_len + t, :] (raw unrotated)
+void launch_qsa_indexer_prep_q_cache_k(const void* index_qk_bf16,
+                                       const void* q_layernorm_w_bf16,
+                                       const void* pos_cos_bf16,
+                                       const void* pos_sin_bf16,
+                                       void* idx_q_out_bf16,
+                                       void* indexer_k_cache_bf16,
+                                       int batch_size,
+                                       int seq_len,
+                                       int past_len,
+                                       int max_seq_len,
+                                       int num_idx_heads,
+                                       int idx_head_dim,
+                                       int rotary_dim,
+                                       float eps,
+                                       cudaStream_t stream);
+
+// Compacts valid KV positions [0 .. past_len + seq_len - 1] per batch element into vis_pos / vis_prefix.
+void launch_qsa_compact_valid_positions(const std::uint8_t* valid_mask_u8,
+                                        std::int32_t* vis_pos_i32,
+                                        std::int32_t* vis_prefix_i32,
+                                        std::int32_t* total_vis_per_batch_i32,
+                                        int batch_size,
+                                        int total_kv_len,
+                                        int max_seq_len,
+                                        cudaStream_t stream);
+
+// Pools complete 4-token blocks of raw indexer keys (FP32 mean -> BF16), applies zero-centered k_layernorm,
+// and applies partial RoPE using the first position (k0) of each block.
+void launch_qsa_pool_blocks(const void* indexer_k_cache_bf16,
+                            const void* k_layernorm_w_bf16,
+                            const void* pos_cos_bf16,
+                            const void* pos_sin_bf16,
+                            const std::int32_t* vis_pos_i32,
+                            const std::int32_t* total_vis_per_batch_i32,
+                            void* block_keys_bf16,
+                            int batch_size,
+                            int total_kv_len,
+                            int max_seq_len,
+                            int max_blocks,
+                            int idx_head_dim,
+                            int rotary_dim,
+                            int block_size,
+                            float eps,
+                            cudaStream_t stream);
+
+// Scores pooled blocks per query via sum_h(relu(dot(q_h, block_k)) / sqrt(head_dim)), selects Top-512 blocks
+// deterministically, expands blocks into selected_indices [M, max_selected], and appends trailing 0..3 tokens.
+void launch_qsa_score_select_blocks(const void* idx_q_bf16,
+                                    const void* block_keys_bf16,
+                                    const std::int32_t* vis_pos_i32,
+                                    const std::int32_t* vis_prefix_i32,
+                                    std::uint32_t* block_scores_u32,
+                                    std::int32_t* selected_indices_i32,
+                                    std::int32_t* selected_counts_i32,
+                                    int batch_size,
+                                    int seq_len,
+                                    int past_len,
+                                    int max_seq_len,
+                                    int max_blocks,
+                                    int max_selected,
+                                    int num_idx_heads,
+                                    int idx_head_dim,
+                                    int block_size,
+                                    int topk_blocks,
+                                    cudaStream_t stream);
+
+// Splits interleaved q_proj [M, num_q_heads, 2, head_dim] into q_out and gate_out,
+// applies zero-centered q_norm/k_norm + partial RoPE (64/256), and appends K/V to caches.
+void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
+                                    const void* k_proj_bf16,
+                                    const void* v_proj_bf16,
+                                    const void* q_norm_w_bf16,
+                                    const void* k_norm_w_bf16,
+                                    const void* pos_cos_bf16,
+                                    const void* pos_sin_bf16,
+                                    void* q_out_bf16,
+                                    void* gate_out_bf16,
+                                    void* k_cache_bf16,
+                                    void* v_cache_bf16,
+                                    int batch_size,
+                                    int seq_len,
+                                    int past_len,
+                                    int max_seq_len,
+                                    int num_q_heads,
+                                    int num_kv_heads,
+                                    int head_dim,
+                                    int rotary_dim,
+                                    float eps,
+                                    cudaStream_t stream);
+
+// Executes sparse GQA over selected_indices, exact FP32 softmax -> BF16 probabilities, V aggregation,
+// and fused BF16 sigmoid(gate) output gating into attn_out [M, num_q_heads, head_dim].
+void launch_qsa_sparse_gqa_forward(const void* q_bf16,
+                                   const void* gate_bf16,
+                                   const void* k_cache_bf16,
+                                   const void* v_cache_bf16,
+                                   const std::int32_t* selected_indices_i32,
+                                   const std::int32_t* selected_counts_i32,
+                                   void* attn_out_bf16,
+                                   int batch_size,
+                                   int seq_len,
+                                   int max_seq_len,
+                                   int max_selected,
+                                   int num_q_heads,
+                                   int num_kv_heads,
+                                   int head_dim,
+                                   cudaStream_t stream);
+
+}  // namespace homeengine::runtime
