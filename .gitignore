@@ -2,3 +2,45 @@
 .vscode
 
 docs
+
+# Build directories and CMake outputs
+build/
+cmake-build-*/
+out/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+CTestTestfile.cmake
+DartConfiguration.tcl
+Makefile
+cmake_install.cmake
+install_manifest.txt
+Testing/
+compile_commands.json
+
+# Compiled binaries and intermediates
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+*.cubin
+*.fatbin
+*.ptx
+
+# Python, caches, editors, and OS files
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.cache/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
