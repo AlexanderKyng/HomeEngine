@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -424,12 +425,27 @@ void run_tests()
         expect_throws("unaligned k", [&]() { validate_exl3_projection(bad); });
 
         bad = gate.view;
-        bad.bpw = 5;
-        expect_throws("unsupported bpw=5", [&]() { validate_exl3_projection(bad); });
+        bad.bpw = 6;
+        expect_throws("unsupported bpw=6", [&]() { validate_exl3_projection(bad); });
 
         auto bad_ex = expert;
         bad_ex.down.k = 512;
         expect_throws("mismatched expert down.k", [&]() { validate_exl3_expert(bad_ex); });
+    }
+
+    // Tile_u16=80 / 5-bpw uses a 40-dword packed ring and the gather
+    // decoder path. Exercise it independently of the checkpoint-backed test.
+    {
+        constexpr int k = 128, n = 128;
+        std::vector<std::uint16_t> trellis(static_cast<std::size_t>(k / 16) * (n / 16) * 80, 0);
+        std::vector<std::uint16_t> suh(k, 0x3c00), svh(n, 0x3c00), input(k, 0x3f80), output(n, 0xffff);
+        Exl3ProjectionView five_bpw{trellis.data(), suh.data(), svh.data(), k, n, 5, false};
+        validate_exl3_projection(five_bpw);
+        Exl3CpuWorkspace five_ws(1, 1, 1, k, n);
+        exl3_u8a8_linear_cpu(input.data(), five_bpw, five_ws, output.data(), 1);
+        if (std::any_of(output.begin(), output.end(), [](std::uint16_t v) {
+                return !std::isfinite(std::bit_cast<float>(static_cast<std::uint32_t>(v) << 16));
+            })) throw std::runtime_error("5-bpw EXL3 projection produced a non-finite value");
     }
 
     // Deterministic Gaussian BF16 inputs

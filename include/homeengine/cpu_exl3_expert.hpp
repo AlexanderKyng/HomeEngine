@@ -9,7 +9,7 @@ namespace homeengine::cpu {
 
 // Non-owning view of one EXL3 compressed linear projection [K -> N].
 // Layout matches ExLlamaV3 mul1 (cb = 2) 16x16 trellis tiles in host RAM:
-// - trellis: packed uint16_t words of shape [K/16, N/16, 16 * bpw]
+// - trellis: packed uint16_t words of shape [K/16, N/16, tile_u16]
 // - suh:     FP16 input Hadamard sign/scale vector of shape [K] (uint16_t IEEE bits)
 // - svh:     FP16 output Hadamard sign/scale vector of shape [N] (uint16_t IEEE bits)
 // Compressed weights remain untouched in RAM; never expanded persistently.
@@ -19,12 +19,13 @@ struct Exl3ProjectionView {
     const std::uint16_t* svh     = nullptr;
     int k   = 0; // input dimension, must be positive multiple of 128
     int n   = 0; // output dimension, must be positive multiple of 128
-    int bpw = 0; // bits per weight: 2, 3, or 4 (validated on Qwen3.8-Flash-Next K=3,4)
+    int bpw = 0; // whole bits per weight for integer formats; 3 for the explicit 3.5-bpw format
+    bool half_bpw = false; // true means EXL3 KA=3, mask=0xAAAA, tile_u16=56 (never integer 3-bpw)
 
     [[nodiscard]] constexpr std::size_t trellis_words() const noexcept
     {
         return static_cast<std::size_t>(k / 16) * static_cast<std::size_t>(n / 16) *
-               static_cast<std::size_t>(16 * bpw);
+               static_cast<std::size_t>(half_bpw ? 56 : 16 * bpw);
     }
 
     [[nodiscard]] constexpr std::size_t compressed_bytes() const noexcept

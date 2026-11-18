@@ -51,10 +51,40 @@ TileExtractLUT make_tile_lut(int bpw)
 const TileExtractLUT g_lut2 = make_tile_lut(2);
 const TileExtractLUT g_lut3 = make_tile_lut(3);
 const TileExtractLUT g_lut4 = make_tile_lut(4);
+const TileExtractLUT g_lut5 = make_tile_lut(5);
 
-inline const TileExtractLUT& select_lut(int bpw) noexcept
+TileExtractLUT make_tile_lut_3p5()
 {
-    return (bpw == 2) ? g_lut2 : ((bpw == 3) ? g_lut3 : g_lut4);
+    // EXL3 fractional tile_u16=56: 256 indices form an MSB-first bit ring.
+    // KA=3, MASK=0xAAAA assigns 3 bits to even positions and 4 to odd positions.
+    TileExtractLUT lut{};
+    constexpr int words_u32 = 28;
+    for (int blk = 0; blk < 16; ++blk) {
+        for (int j = 0; j < 16; ++j) {
+            const int i = blk * 16 + j;
+            const int d = 3 + (i & 1);
+            const int rem = (i + 1) % 16;
+            const int end = 896 + ((i + 1) / 16) * 56 + rem * 3 + rem / 2;
+            const int b0 = end - 16;
+            const int b1 = end;
+            const int i0 = (b0 >> 5) % words_u32;
+            const int i1 = ((b1 - 1) >> 5) % words_u32;
+            const int s0 = (((b1 - 1) >> 5) + 1) * 32 - b1;
+            lut.i0[blk][j] = i0;
+            lut.i1[blk][j] = i1;
+            lut.s_lo[blk][j] = s0;
+            lut.s_hi[blk][j] = 32 - s0;
+        }
+    }
+    return lut;
+}
+
+const TileExtractLUT g_lut3p5 = make_tile_lut_3p5();
+
+inline const TileExtractLUT& select_lut(int bpw, bool half_bpw) noexcept
+{
+    if (half_bpw) return g_lut3p5;
+    return (bpw == 2) ? g_lut2 : ((bpw == 3) ? g_lut3 : ((bpw == 4) ? g_lut4 : g_lut5));
 }
 
 inline void h16_in_zmm(__m512& z) noexcept
@@ -114,13 +144,15 @@ inline void had128_avx512(__m512 z[8]) noexcept
 inline void decode_exl3_tile_u8_vnni(
     const std::uint16_t* __restrict__ trellis_tile,
     int bpw,
+    bool half_bpw,
     std::uint8_t* __restrict__ dst_k4_n16_k4) noexcept
 {
-    const TileExtractLUT& lut = select_lut(bpw);
+    const TileExtractLUT& lut = select_lut(bpw, half_bpw);
     const std::uint32_t* tp   = reinterpret_cast<const std::uint32_t*>(trellis_tile);
 
     const __m512i w_lo = _mm512_loadu_si512(tp);
-    const __m512i w_hi = (bpw == 2) ? w_lo
+    const __m512i w_hi = half_bpw ? _mm512_maskz_loadu_epi32(0x0FFFu, tp + 16)
+                       : (bpw == 2) ? w_lo
                        : (bpw == 3) ? _mm512_maskz_loadu_epi32(0x00FFu, tp + 16)
                                     : _mm512_loadu_si512(tp + 16);
 
@@ -141,8 +173,15 @@ inline void decode_exl3_tile_u8_vnni(
         const __m512i vlo_s = _mm512_loadu_si512(lut.s_lo[blk]);
         const __m512i vhi_s = _mm512_loadu_si512(lut.s_hi[blk]);
 
-        const __m512i a  = _mm512_permutex2var_epi32(w_lo, vi0, w_hi);
-        const __m512i b  = _mm512_permutex2var_epi32(w_lo, vi1, w_hi);
+        // tile_u16=80 (5 bpw) contains 40 dwords, beyond the 32-dword
+        // two-source permute window. Gather only the 16 words needed for each
+        // vector; all other formats retain their existing register path.
+        const __m512i a = (bpw == 5 && !half_bpw)
+            ? _mm512_i32gather_epi32(vi0, tp, 4)
+            : _mm512_permutex2var_epi32(w_lo, vi0, w_hi);
+        const __m512i b = (bpw == 5 && !half_bpw)
+            ? _mm512_i32gather_epi32(vi1, tp, 4)
+            : _mm512_permutex2var_epi32(w_lo, vi1, w_hi);
         const __m512i w0 = _mm512_and_epi32(
             _mm512_or_epi32(_mm512_sllv_epi32(a, vhi_s), _mm512_srlv_epi32(b, vlo_s)),
             vmask16);
@@ -256,9 +295,10 @@ inline void run_vnni_gemm_chunk(
     const int k                = pv.k;
     const int n                = pv.n;
     const int bpw              = pv.bpw;
+    const bool half_bpw        = pv.half_bpw;
     const int tiles_n          = n >> 4;
     const int tiles_k          = k >> 4;
-    const int words_u16        = 16 * bpw;
+    const int words_u16        = half_bpw ? 56 : 16 * bpw;
     const int k4_total         = k >> 2;
     const std::size_t strip_b  = static_cast<std::size_t>(k4_total) * 128;
 
@@ -270,9 +310,9 @@ inline void run_vnni_gemm_chunk(
             alignas(64) std::uint8_t t0[256];
             alignas(64) std::uint8_t t1[256];
             decode_exl3_tile_u8_vnni(
-                pv.trellis + static_cast<std::size_t>(tk * tiles_n + tn0) * words_u16, bpw, t0);
+                pv.trellis + static_cast<std::size_t>(tk * tiles_n + tn0) * words_u16, bpw, half_bpw, t0);
             decode_exl3_tile_u8_vnni(
-                pv.trellis + static_cast<std::size_t>(tk * tiles_n + tn1) * words_u16, bpw, t1);
+                pv.trellis + static_cast<std::size_t>(tk * tiles_n + tn1) * words_u16, bpw, half_bpw, t1);
             for (int k4 = 0; k4 < 4; ++k4) {
                 std::uint8_t* out = dst_strip + static_cast<std::size_t>(tk * 4 + k4) * 128;
                 _mm512_storeu_si512(out + 0, _mm512_loadu_si512(t0 + k4 * 64));
@@ -408,8 +448,8 @@ void validate_exl3_projection(const Exl3ProjectionView& proj)
     if (proj.n <= 0 || (proj.n % 128) != 0) {
         throw std::invalid_argument("Exl3ProjectionView.n must be a positive multiple of 128");
     }
-    if (proj.bpw < 2 || proj.bpw > 4) {
-        throw std::invalid_argument("Exl3ProjectionView.bpw must be 2, 3, or 4");
+    if (proj.half_bpw ? proj.bpw != 3 : (proj.bpw < 2 || proj.bpw > 5)) {
+        throw std::invalid_argument("Exl3ProjectionView must describe 2, 3, 4, 5, or explicit 3.5 bpw");
     }
 }
 

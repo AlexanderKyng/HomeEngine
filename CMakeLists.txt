@@ -276,6 +276,18 @@ if(BUILD_TESTING)
     )
     target_link_libraries(cpu_exl3_expert_test PRIVATE homeengine_cpu_exl3)
     add_test(NAME cpu_exl3_expert COMMAND cpu_exl3_expert_test)
+
+    add_executable(cpu_exl3_35_checkpoint_test
+        tests/cpu_exl3_35_checkpoint_test.cpp
+    )
+    target_compile_options(cpu_exl3_35_checkpoint_test PRIVATE ${HOMEENGINE_CPU_OPT_FLAGS})
+    target_link_libraries(cpu_exl3_35_checkpoint_test PRIVATE homeengine_cpu_exl3)
+
+    add_executable(cpu_exl3_35_routed_bench
+        benchmarks/cpu_exl3_35_routed_bench.cpp
+    )
+    target_compile_options(cpu_exl3_35_routed_bench PRIVATE ${HOMEENGINE_CPU_OPT_FLAGS})
+    target_link_libraries(cpu_exl3_35_routed_bench PRIVATE homeengine_cpu_exl3)
     set_tests_properties(cpu_exl3_expert PROPERTIES
         PASS_REGULAR_EXPRESSION "CPU_EXL3_EXPERT_TEST_STATUS: PASS"
         TIMEOUT 300
