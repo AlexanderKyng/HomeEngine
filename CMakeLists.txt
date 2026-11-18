@@ -31,6 +31,9 @@ add_executable(homeengine
 
 target_include_directories(homeengine PRIVATE include)
 target_link_libraries(homeengine PRIVATE CUDA::cudart CUDA::cublasLt)
+target_compile_definitions(homeengine PRIVATE
+    HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 
 add_library(homeengine_safetensors STATIC
     src/safetensors.cpp
@@ -131,6 +134,7 @@ target_link_libraries(homeengine_runtime PUBLIC
     CUDA::cublas
     CUDA::cublasLt
 )
+target_link_libraries(homeengine PRIVATE homeengine_runtime)
 
 add_executable(cpu_exl3_expert_bench
     benchmarks/cpu_exl3_expert_bench.cpp
@@ -173,6 +177,28 @@ if(BUILD_TESTING)
     add_test(NAME homeengine_probe COMMAND homeengine probe)
     set_tests_properties(homeengine_probe PROPERTIES
         PASS_REGULAR_EXPRESSION "PROBE_STATUS: PASS"
+        TIMEOUT 60
+    )
+    add_test(NAME homeengine_qwen38_exl3_cli_help COMMAND homeengine qwen38-exl3 --help)
+    set_tests_properties(homeengine_qwen38_exl3_cli_help PROPERTIES
+        PASS_REGULAR_EXPRESSION "--n-cpu-moe"
+        TIMEOUT 60
+    )
+    add_test(NAME homeengine_generate_cli_help COMMAND homeengine generate --help)
+    set_tests_properties(homeengine_generate_cli_help PROPERTIES
+        PASS_REGULAR_EXPRESSION "--prompt TEXT"
+        TIMEOUT 60
+    )
+    add_test(NAME homeengine_chat_cli_help COMMAND homeengine chat --help)
+    set_tests_properties(homeengine_chat_cli_help PROPERTIES
+        PASS_REGULAR_EXPRESSION "--max-context"
+        TIMEOUT 60
+    )
+    add_executable(incremental_text_test tests/incremental_text_test.cpp)
+    target_include_directories(incremental_text_test PRIVATE include)
+    add_test(NAME incremental_text_streaming COMMAND incremental_text_test)
+    set_tests_properties(incremental_text_streaming PROPERTIES
+        PASS_REGULAR_EXPRESSION "INCREMENTAL_TEXT_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 

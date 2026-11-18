@@ -1,9 +1,1112 @@
+#include "homeengine/qwen38_flash_next_model.hpp"
+#include "homeengine/incremental_text.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <string_view>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
 
 int run_probe();
 int run_p2p_benchmark();
 int run_memory_benchmark();
+
+namespace {
+
+void cuda_check(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
+}
+
+void print_usage(std::ostream& out) {
+    out << "Usage:\n"
+        << "  homeengine probe\n"
+        << "  homeengine bench-p2p\n"
+        << "  homeengine bench-memory\n"
+        << "  homeengine qwen38-exl3 --checkpoint PATH --token-ids ID[,ID...] [options]\n\n"
+        << "  homeengine generate --checkpoint PATH --prompt TEXT [--max-new-tokens N] [--n-cpu-moe N]\n\n"
+        << "  homeengine chat --checkpoint PATH [--max-context N] [--max-new-tokens N] [--n-cpu-moe N]\n\n"
+        << "Qwen3.8-Flash-Next EXL3 inference options:\n"
+        << "  --checkpoint PATH     EXL3 checkpoint directory (or parent containing checkpoint/)\n"
+        << "  --token-ids CSV       Prompt token IDs produced by an external tokenizer\n"
+        << "  --n-cpu-moe N         Put routed MoE experts from initial layers [0,N) on CPU (0..48; default 0)\n"
+        << "  --max-new-tokens N    Greedy decode steps (default 1)\n"
+        << "  --help                Show this help\n";
+}
+
+void print_generate_usage(std::ostream& out) {
+    out << "Usage: homeengine generate --checkpoint PATH --prompt TEXT [options]\n"
+        << "  --checkpoint PATH     EXL3 checkpoint directory (or parent containing checkpoint/)\n"
+        << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
+        << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
+        << "  --n-cpu-moe N         CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --logits-output PATH  Optional row-major BF16 prediction logits for fidelity analysis\n"
+        << "  --help                Show this help\n";
+}
+
+void print_chat_usage(std::ostream& out) {
+    out << "Usage: homeengine chat --checkpoint PATH [options]\n"
+        << "  --checkpoint PATH      EXL3 checkpoint directory (or parent containing checkpoint/)\n"
+        << "  --system TEXT          Optional initial system message\n"
+        << "  --n-cpu-moe N          CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --max-new-tokens N     Maximum assistant tokens per turn (default 128)\n"
+        << "  --no-thinking          Use the checkpoint's no-thinking template variant\n"
+        << "  --max-context N        Total conversation tokens (default 4096)\n"
+        << "  --max-forward-tokens N Maximum tokens processed by one forward call (default 256)\n"
+        << "  --token-trace PATH     Write the exact token sequence consumed by the persistent state\n"
+        << "  --verify-reference     Compare final state/logits with a fresh full-transcript session\n"
+        << "  /exit                  End the conversation\n";
+}
+
+int parse_int(std::string_view value, const char* option);
+
+std::string base64_encode(std::string_view input) {
+    static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string output;
+    output.reserve((input.size() + 2) / 3 * 4);
+    for (std::size_t i = 0; i < input.size(); i += 3) {
+        const auto a = static_cast<unsigned char>(input[i]);
+        const auto b = i + 1 < input.size() ? static_cast<unsigned char>(input[i + 1]) : 0;
+        const auto c = i + 2 < input.size() ? static_cast<unsigned char>(input[i + 2]) : 0;
+        output.push_back(alphabet[a >> 2]);
+        output.push_back(alphabet[((a & 3) << 4) | (b >> 4)]);
+        output.push_back(i + 1 < input.size() ? alphabet[((b & 15) << 2) | (c >> 6)] : '=');
+        output.push_back(i + 2 < input.size() ? alphabet[c & 63] : '=');
+    }
+    return output;
+}
+
+std::string base64_decode(std::string_view input) {
+    std::array<int, 256> values{};
+    values.fill(-1);
+    const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (std::size_t i = 0; i < alphabet.size(); ++i)
+        values[static_cast<unsigned char>(alphabet[i])] = static_cast<int>(i);
+    std::string output;
+    int accumulator = 0;
+    int bits = -8;
+    for (const unsigned char c : input) {
+        if (c == '=') break;
+        if (values[c] < 0) throw std::runtime_error("tokenizer returned invalid base64");
+        accumulator = (accumulator << 6) | values[c];
+        bits += 6;
+        if (bits >= 0) {
+            output.push_back(static_cast<char>((accumulator >> bits) & 255));
+            bits -= 8;
+        }
+    }
+    return output;
+}
+
+std::vector<std::string_view> split_fields(std::string_view line, char separator) {
+    std::vector<std::string_view> fields;
+    std::size_t begin = 0;
+    for (;;) {
+        const auto end = line.find(separator, begin);
+        fields.push_back(line.substr(begin, end == std::string_view::npos ? line.size() - begin : end - begin));
+        if (end == std::string_view::npos) return fields;
+        begin = end + 1;
+    }
+}
+
+class CheckpointTokenizer {
+public:
+    explicit CheckpointTokenizer(const std::filesystem::path& checkpoint) {
+        int to_child[2], from_child[2];
+        if (pipe(to_child) != 0 || pipe(from_child) != 0)
+            throw std::runtime_error("could not create tokenizer pipes");
+        child_ = fork();
+        if (child_ < 0) throw std::runtime_error("could not start tokenizer worker");
+        if (child_ == 0) {
+            dup2(to_child[0], STDIN_FILENO);
+            dup2(from_child[1], STDOUT_FILENO);
+            close(to_child[0]); close(to_child[1]);
+            close(from_child[0]); close(from_child[1]);
+            const auto worker = std::filesystem::path(HOMEENGINE_SOURCE_DIR) /
+                                "scripts/tokenizer_worker.py";
+            const auto checkpoint_arg = checkpoint.string();
+            const char* python = std::getenv("HOMEENGINE_PYTHON");
+            if (python && *python) {
+                execlp(python, python, worker.c_str(), checkpoint_arg.c_str(), nullptr);
+            } else {
+                execlp("python3", "python3", worker.c_str(), checkpoint_arg.c_str(), nullptr);
+                execlp("python", "python", worker.c_str(), checkpoint_arg.c_str(), nullptr);
+            }
+            _exit(127);
+        }
+        close(to_child[0]);
+        close(from_child[1]);
+        input_ = fdopen(to_child[1], "w");
+        output_ = fdopen(from_child[0], "r");
+        if (!input_ || !output_) throw std::runtime_error("could not open tokenizer worker pipes");
+        setvbuf(input_, nullptr, _IOLBF, 0);
+    }
+
+    ~CheckpointTokenizer() {
+        if (input_) { fputs("Q\n", input_); fclose(input_); }
+        if (output_) fclose(output_);
+        if (child_ > 0) { int status = 0; waitpid(child_, &status, 0); }
+    }
+
+    std::vector<std::int32_t> encode(std::string_view text, std::vector<int>& eos_ids) {
+        request("E\t" + base64_encode(text));
+        const auto fields = split_fields(response(), '\t');
+        if (fields.size() != 4 || fields[0] != "E") throw std::runtime_error("malformed tokenizer encode response");
+        eos_ids = parse_ids(fields[2]);
+        return parse_ids32(fields[3]);
+    }
+
+    std::string decode(std::span<const int> ids) {
+        std::string request_line = "D\t";
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i) request_line.push_back(',');
+            request_line += std::to_string(ids[i]);
+        }
+        request(request_line);
+        const auto fields = split_fields(response(), '\t');
+        if (fields.size() != 2 || fields[0] != "D") throw std::runtime_error("malformed tokenizer decode response");
+        return base64_decode(fields[1]);
+    }
+
+private:
+    pid_t child_ = -1;
+    FILE* input_ = nullptr;
+    FILE* output_ = nullptr;
+    std::vector<char> line_;
+
+    void request(const std::string& value) {
+        if (!input_ || std::fprintf(input_, "%s\n", value.c_str()) < 0 || std::fflush(input_) != 0)
+            throw std::runtime_error("failed to send request to tokenizer worker");
+    }
+
+    std::string_view response() {
+        line_.clear();
+        int c;
+        while ((c = std::fgetc(output_)) != EOF && c != '\n') line_.push_back(static_cast<char>(c));
+        if (c == EOF) throw std::runtime_error("tokenizer worker stopped unexpectedly");
+        return {line_.data(), line_.size()};
+    }
+
+    static std::vector<int> parse_ids(std::string_view csv) {
+        std::vector<int> ids;
+        if (csv.empty()) return ids;
+        std::size_t begin = 0;
+        while (begin < csv.size()) {
+            const auto end = csv.find(',', begin);
+            ids.push_back(parse_int(csv.substr(begin, end == std::string_view::npos ? csv.size() - begin : end - begin),
+                                    "tokenizer token ID"));
+            if (end == std::string_view::npos) break;
+            begin = end + 1;
+        }
+        return ids;
+    }
+
+    static std::vector<std::int32_t> parse_ids32(std::string_view csv) {
+        const auto parsed = parse_ids(csv);
+        return {parsed.begin(), parsed.end()};
+    }
+};
+
+class CheckpointChatTokenizer {
+public:
+    explicit CheckpointChatTokenizer(const std::filesystem::path& checkpoint) {
+        int to_child[2], from_child[2];
+        if (pipe(to_child) != 0 || pipe(from_child) != 0)
+            throw std::runtime_error("could not create chat-tokenizer pipes");
+        child_ = fork();
+        if (child_ < 0) throw std::runtime_error("could not start chat-tokenizer worker");
+        if (child_ == 0) {
+            dup2(to_child[0], STDIN_FILENO);
+            dup2(from_child[1], STDOUT_FILENO);
+            close(to_child[0]); close(to_child[1]);
+            close(from_child[0]); close(from_child[1]);
+            const auto worker = std::filesystem::path(HOMEENGINE_SOURCE_DIR) /
+                                "scripts/chat_tokenizer_worker.py";
+            const auto checkpoint_arg = checkpoint.string();
+            const char* python = std::getenv("HOMEENGINE_PYTHON");
+            if (python && *python) {
+                execlp(python, python, worker.c_str(), checkpoint_arg.c_str(), nullptr);
+            } else {
+                execlp("python3", "python3", worker.c_str(), checkpoint_arg.c_str(), nullptr);
+                execlp("python", "python", worker.c_str(), checkpoint_arg.c_str(), nullptr);
+            }
+            _exit(127);
+        }
+        close(to_child[0]);
+        close(from_child[1]);
+        input_ = fdopen(to_child[1], "w");
+        output_ = fdopen(from_child[0], "r");
+        if (!input_ || !output_) throw std::runtime_error("could not open chat-tokenizer pipes");
+        setvbuf(input_, nullptr, _IOLBF, 0);
+    }
+
+    ~CheckpointChatTokenizer() {
+        if (input_) { fputs("Q\n", input_); fclose(input_); }
+        if (output_) fclose(output_);
+        if (child_ > 0) { int status = 0; waitpid(child_, &status, 0); }
+    }
+
+    std::vector<std::int32_t> initial(std::string_view user, std::string_view system, bool enable_thinking) {
+        return ids_request("I\t" + base64_encode(json_message(user, system, enable_thinking)));
+    }
+
+    std::vector<std::int32_t> next_user(std::string_view user, bool enable_thinking) {
+        return ids_request("U\t" + base64_encode(json_message(user, {}, enable_thinking)));
+    }
+
+    std::string decode(std::span<const int> ids) {
+        std::string line = "D\t";
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i) line.push_back(',');
+            line += std::to_string(ids[i]);
+        }
+        request(line);
+        const auto fields = split_fields(response(), '\t');
+        if (fields.size() != 2 || fields[0] != "D") throw std::runtime_error("malformed chat-tokenizer decode response");
+        return base64_decode(fields[1]);
+    }
+
+private:
+    pid_t child_ = -1;
+    FILE* input_ = nullptr;
+    FILE* output_ = nullptr;
+    std::vector<char> line_;
+
+    static std::string json_message(std::string_view user, std::string_view system, bool enable_thinking) {
+        auto quote = [](std::string_view value) {
+            std::string out = "\"";
+            for (unsigned char c : value) {
+                if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+                else if (c == '\n') out += "\\n";
+                else if (c == '\r') out += "\\r";
+                else if (c == '\t') out += "\\t";
+                else if (c < 0x20) throw std::invalid_argument("chat message contains an unsupported control character");
+                else out.push_back(static_cast<char>(c));
+            }
+            out.push_back('"');
+            return out;
+        };
+        std::string json = "{\"user\":" + quote(user);
+        if (!system.empty()) json += ",\"system\":" + quote(system);
+        json += enable_thinking ? ",\"enable_thinking\":true" : ",\"enable_thinking\":false";
+        return json + "}";
+    }
+
+    std::vector<std::int32_t> ids_request(const std::string& line) {
+        request(line);
+        const auto fields = split_fields(response(), '\t');
+        if (fields.size() != 2 || (fields[0] != "I" && fields[0] != "U"))
+            throw std::runtime_error("malformed chat-tokenizer IDs response");
+        std::vector<std::int32_t> ids;
+        if (fields[1].empty()) return ids;
+        for (const auto field : split_fields(fields[1], ','))
+            ids.push_back(static_cast<std::int32_t>(parse_int(field, "chat-tokenizer token ID")));
+        return ids;
+    }
+
+    void request(const std::string& value) {
+        if (!input_ || std::fprintf(input_, "%s\n", value.c_str()) < 0 || std::fflush(input_) != 0)
+            throw std::runtime_error("failed to send request to chat-tokenizer worker");
+    }
+
+    std::string_view response() {
+        line_.clear();
+        int c;
+        while ((c = std::fgetc(output_)) != EOF && c != '\n') line_.push_back(static_cast<char>(c));
+        if (c == EOF) throw std::runtime_error("chat-tokenizer worker stopped unexpectedly");
+        return {line_.data(), line_.size()};
+    }
+};
+
+int parse_int(std::string_view value, const char* option) {
+    std::size_t used = 0;
+    int parsed = 0;
+    try {
+        parsed = std::stoi(std::string(value), &used);
+    } catch (...) {
+        throw std::invalid_argument(std::string(option) + " expects an integer");
+    }
+    if (used != value.size()) throw std::invalid_argument(std::string(option) + " expects an integer");
+    return parsed;
+}
+
+std::vector<std::int32_t> parse_token_ids(std::string_view csv) {
+    std::vector<std::int32_t> ids;
+    std::size_t begin = 0;
+    while (begin < csv.size()) {
+        const auto end = csv.find(',', begin);
+        const auto part = csv.substr(begin, end == std::string_view::npos ? csv.size() - begin : end - begin);
+        if (part.empty()) throw std::invalid_argument("--token-ids contains an empty token ID");
+        const int id = parse_int(part, "--token-ids");
+        if (id < 0 || id >= 248320) throw std::invalid_argument("--token-ids values must be in [0, 248319]");
+        ids.push_back(id);
+        if (end == std::string_view::npos) break;
+        begin = end + 1;
+    }
+    if (ids.empty()) throw std::invalid_argument("--token-ids requires at least one token ID");
+    return ids;
+}
+
+int greedy_argmax(const std::vector<std::uint16_t>& bf16, std::size_t offset, std::size_t count) {
+    if (offset + count > bf16.size()) throw std::runtime_error("logits buffer is too small");
+    float best = -std::numeric_limits<float>::infinity();
+    int best_id = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float value = std::bit_cast<float>(static_cast<std::uint32_t>(bf16[offset + i]) << 16);
+        if (value > best) { best = value; best_id = static_cast<int>(i); }
+    }
+    return best_id;
+}
+
+std::array<std::size_t, 2> cuda_used_by_device() {
+    int original = 0;
+    cuda_check(cudaGetDevice(&original), "get CUDA device for memory sample");
+    std::array<std::size_t, 2> used{};
+    for (int device = 0; device < static_cast<int>(used.size()); ++device) {
+        cuda_check(cudaSetDevice(device), "select CUDA device for memory sample");
+        std::size_t free_bytes = 0, total_bytes = 0;
+        cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "sample CUDA memory");
+        used[static_cast<std::size_t>(device)] = total_bytes - free_bytes;
+    }
+    cuda_check(cudaSetDevice(original), "restore CUDA device after memory sample");
+    return used;
+}
+
+std::vector<std::uint8_t> copy_tensor_bytes(const homeengine::cuda::DeviceTensor& tensor) {
+    std::vector<std::uint8_t> bytes(tensor.byte_size());
+    int original = 0;
+    cuda_check(cudaGetDevice(&original), "get CUDA device for state comparison");
+    cuda_check(cudaSetDevice(tensor.device()), "select state tensor device");
+    cuda_check(cudaMemcpy(bytes.data(), tensor.data(), bytes.size(), cudaMemcpyDeviceToHost),
+               "copy state tensor for comparison");
+    cuda_check(cudaSetDevice(original), "restore CUDA device after state comparison");
+    return bytes;
+}
+
+std::uint64_t hash_state(const homeengine::runtime::Qwen38FlashNextTextState& state) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    auto mix = [&hash](const homeengine::cuda::DeviceTensor& tensor) {
+        for (const auto value : copy_tensor_bytes(tensor)) {
+            hash ^= value;
+            hash *= 1099511628211ULL;
+        }
+    };
+    for (const auto& layer : state.layers) {
+        if (layer.kind == homeengine::runtime::LayerKind::Gdn) {
+            mix(layer.gdn.conv_state);
+            mix(layer.gdn.recurrent_state);
+        } else {
+            mix(layer.qsa.k_cache);
+            mix(layer.qsa.v_cache);
+            mix(layer.qsa.indexer_k_cache);
+            mix(layer.qsa.pos_cos);
+            mix(layer.qsa.pos_sin);
+            mix(layer.qsa.valid_mask);
+            hash ^= static_cast<std::uint64_t>(layer.qsa.current_seq_len);
+            hash *= 1099511628211ULL;
+        }
+    }
+    mix(state.ple_conv_state);
+    return hash;
+}
+
+double cosine_similarity_bf16(std::span<const std::uint16_t> a,
+                              std::span<const std::uint16_t> b,
+                              float& max_abs,
+                              float& rmse) {
+    if (a.size() != b.size() || a.empty()) throw std::invalid_argument("logit comparison size mismatch");
+    double dot = 0.0, aa = 0.0, bb = 0.0, squared = 0.0;
+    max_abs = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const float av = std::bit_cast<float>(static_cast<std::uint32_t>(a[i]) << 16);
+        const float bv = std::bit_cast<float>(static_cast<std::uint32_t>(b[i]) << 16);
+        const double diff = static_cast<double>(av) - bv;
+        dot += static_cast<double>(av) * bv;
+        aa += static_cast<double>(av) * av;
+        bb += static_cast<double>(bv) * bv;
+        squared += diff * diff;
+        max_abs = std::max(max_abs, static_cast<float>(std::abs(diff)));
+    }
+    rmse = static_cast<float>(std::sqrt(squared / a.size()));
+    return dot / std::sqrt(aa * bb);
+}
+
+int run_qwen38_exl3(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--help") { print_usage(std::cout); return 0; }
+    std::filesystem::path checkpoint;
+    std::vector<std::int32_t> prompt_ids;
+    int n_cpu_moe = 0;
+    int max_new_tokens = 1;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help") { print_usage(std::cout); return 0; }
+        if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
+        const std::string_view value(argv[++i]);
+        if (arg == "--checkpoint") checkpoint = value;
+        else if (arg == "--token-ids") prompt_ids = parse_token_ids(value);
+        else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
+        else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
+        else throw std::invalid_argument("unknown inference option: " + std::string(arg));
+    }
+    if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
+    if (prompt_ids.empty()) throw std::invalid_argument("--token-ids is required");
+    if (n_cpu_moe < 0 || n_cpu_moe > 48)
+        throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
+    if (max_new_tokens < 0 || max_new_tokens > 4096)
+        throw std::invalid_argument("--max-new-tokens must be in [0, 4096]");
+
+    using namespace homeengine::runtime;
+    Qwen38FlashNextTextModelConfig config;
+    config.layers.checkpoint_dir = checkpoint;
+    config.layers.precision_mode = LayerPrecisionMode::Exl3;
+    config.layers.device_id = 0;
+    config.layers.max_batch_size = 1;
+    config.layers.max_seq_len = static_cast<int>(prompt_ids.size()) + max_new_tokens + 1;
+    config.layers.max_forward_seq_len = static_cast<int>(prompt_ids.size());
+    config.layers.max_state_slots = 1;
+    config.n_cpu_moe = n_cpu_moe;
+
+    Qwen38FlashNextTextModel model(std::move(config));
+    const auto load_start = std::chrono::steady_clock::now();
+    model.load();
+    const auto load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
+    auto state = model.create_state(1);
+    constexpr std::size_t vocab_size = 248320;
+    std::uint16_t* logits_device = nullptr;
+    const std::size_t prefill_logit_count = prompt_ids.size() * vocab_size;
+    cuda_check(cudaMalloc(&logits_device, prefill_logit_count * sizeof(std::uint16_t)), "allocate logits output");
+    std::vector<std::uint16_t> logits(prefill_logit_count);
+    model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    cuda_check(cudaMemcpy(logits.data(), logits_device, logits.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+               "copy prefill logits");
+    const int prefill_next = greedy_argmax(logits, (prompt_ids.size() - 1) * vocab_size, vocab_size);
+    std::cout << "prefill_tokens=" << prompt_ids.size() << " prefill_latency_ms="
+              << model.last_prefill_latency().count() / 1000.0 << " next_token_id=" << prefill_next << '\n';
+
+    std::vector<int> generated;
+    generated.reserve(static_cast<std::size_t>(max_new_tokens));
+    int token = prefill_next;
+    double decode_total_ms = 0.0;
+    for (int step = 0; step < max_new_tokens; ++step) {
+        generated.push_back(token);
+        const std::int32_t decode_token = token;
+        model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+        const double latency_ms = model.last_prefill_latency().count() / 1000.0;
+        decode_total_ms += latency_ms;
+        cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                   "copy decode logits");
+        token = greedy_argmax(logits, 0, vocab_size);
+        std::cout << "decode_step=" << step << " input_token_id=" << generated.back()
+                  << " next_token_id=" << token << " latency_ms=" << latency_ms << '\n';
+    }
+    const auto memory = model.memory_report(&state);
+    std::cout << "n_cpu_moe=" << n_cpu_moe << " cpu_moe_layers="
+              << (n_cpu_moe == 0 ? "none" : "0-" + std::to_string(n_cpu_moe - 1))
+              << " routed_experts_cpu=" << (512 * n_cpu_moe)
+              << " routed_experts_gpu=" << (512 * (48 - n_cpu_moe)) << '\n'
+              << "cpu_moe_compressed_resident_mib=" << memory.cpu_moe_expert_bytes / 1048576.0
+              << " cpu_moe_workspace_mib=" << memory.cpu_moe_workspace_bytes / 1048576.0
+              << " cpu_moe_pinned_workspace_mib=" << memory.cpu_moe_pinned_workspace_bytes / 1048576.0
+              << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
+              << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
+              << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0 << '\n'
+              << "decode_steps=" << max_new_tokens << " decode_total_ms=" << decode_total_ms
+              << " decode_mean_ms=" << (max_new_tokens ? decode_total_ms / max_new_tokens : 0.0)
+              << " generated_token_ids=";
+    for (std::size_t i = 0; i < generated.size(); ++i) std::cout << (i ? "," : "") << generated[i];
+    std::cout << '\n';
+    for (std::size_t i = 0; i < memory.gpu_device_ids.size(); ++i) {
+        if (memory.gpu_device_ids[i] < 0) continue;
+        std::cout << "gpu_memory device=" << memory.gpu_device_ids[i]
+                  << " assigned_layers=" << memory.gpu_layer_counts[i]
+                  << " used_mib=" << memory.gpu_used_bytes[i] / 1048576.0
+                  << " total_mib=" << memory.gpu_total_bytes[i] / 1048576.0 << '\n';
+    }
+    cuda_check(cudaFree(logits_device), "free logits output");
+    std::cout << "model_load_ms=" << load_ms << " inference_status=PASS\n";
+    return 0;
+}
+
+int run_generate(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--help") { print_generate_usage(std::cout); return 0; }
+    std::filesystem::path checkpoint;
+    std::filesystem::path logits_output;
+    std::string prompt;
+    bool prompt_set = false;
+    int n_cpu_moe = 0;
+    int max_new_tokens = 128;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help") { print_generate_usage(std::cout); return 0; }
+        if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
+        const std::string_view value(argv[++i]);
+        if (arg == "--checkpoint") checkpoint = value;
+        else if (arg == "--prompt") { prompt = value; prompt_set = true; }
+        else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
+        else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
+        else if (arg == "--logits-output") logits_output = value;
+        else throw std::invalid_argument("unknown generation option: " + std::string(arg));
+    }
+    if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
+    if (!prompt_set) throw std::invalid_argument("--prompt is required");
+    if (n_cpu_moe < 0 || n_cpu_moe > 48)
+        throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
+    if (max_new_tokens < 0 || max_new_tokens > 4096)
+        throw std::invalid_argument("--max-new-tokens must be in [0, 4096]");
+
+    CheckpointTokenizer tokenizer(checkpoint);
+    std::vector<int> eos_ids;
+    const auto prompt_ids = tokenizer.encode(prompt, eos_ids);
+    if (prompt_ids.empty()) throw std::invalid_argument("prompt produced no tokens");
+    const auto max_seq = prompt_ids.size() + static_cast<std::size_t>(max_new_tokens);
+    if (max_seq > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("prompt and generation length exceed runtime position limits");
+
+    using namespace homeengine::runtime;
+    Qwen38FlashNextTextModelConfig config;
+    config.layers.checkpoint_dir = checkpoint;
+    config.layers.precision_mode = LayerPrecisionMode::Exl3;
+    config.layers.device_id = 0;
+    config.layers.max_batch_size = 1;
+    config.layers.max_seq_len = std::max(static_cast<int>(max_seq), 2);
+    config.layers.max_forward_seq_len = static_cast<int>(prompt_ids.size());
+    config.layers.max_state_slots = 1;
+    config.n_cpu_moe = n_cpu_moe;
+
+    Qwen38FlashNextTextModel model(std::move(config));
+    const auto load_start = std::chrono::steady_clock::now();
+    auto* standard_output = std::cout.rdbuf(std::cerr.rdbuf());
+    model.load();
+    std::cout.rdbuf(standard_output);
+    const double load_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - load_start).count();
+    auto state = model.create_state(1);
+    constexpr std::size_t vocab_size = 248320;
+    std::uint16_t* logits_device = nullptr;
+    cuda_check(cudaMalloc(&logits_device, prompt_ids.size() * vocab_size * sizeof(std::uint16_t)),
+               "allocate generation logits");
+    std::vector<std::uint16_t> logits(vocab_size);
+    std::ofstream logits_file;
+    if (!logits_output.empty()) {
+        logits_file.open(logits_output, std::ios::binary | std::ios::trunc);
+        if (!logits_file) throw std::runtime_error("could not create logits output: " + logits_output.string());
+    }
+    const auto prefill_start = std::chrono::steady_clock::now();
+    model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    const double prefill_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - prefill_start).count();
+    const auto* last_logits = logits_device + (prompt_ids.size() - 1) * vocab_size;
+    cuda_check(cudaMemcpy(logits.data(), last_logits, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+               "copy final prefill logits");
+    if (logits_file) logits_file.write(reinterpret_cast<const char*>(logits.data()),
+                                       static_cast<std::streamsize>(logits.size() * sizeof(std::uint16_t)));
+    const auto cuda_used_after_prefill = cuda_used_by_device();
+    auto cuda_used_decode_min = cuda_used_after_prefill;
+    auto cuda_used_decode_max = cuda_used_after_prefill;
+
+    std::vector<int> generated;
+    generated.reserve(static_cast<std::size_t>(max_new_tokens));
+    std::string emitted;
+    double decode_total_ms = 0.0;
+    double ttft_ms = 0.0;
+    std::size_t decode_calls = 0;
+    for (int step = 0; step < max_new_tokens; ++step) {
+        const int token = greedy_argmax(logits, 0, vocab_size);
+        generated.push_back(token);
+        if (std::find(eos_ids.begin(), eos_ids.end(), token) == eos_ids.end()) {
+            const std::string decoded = tokenizer.decode(generated);
+            const auto complete = homeengine::complete_utf8_prefix(decoded);
+            if (!std::string_view(decoded).starts_with(emitted))
+                throw std::runtime_error("incremental tokenizer decode changed already emitted text");
+            if (complete > emitted.size()) {
+                const auto delta = std::string_view(decoded).substr(emitted.size(), complete - emitted.size());
+                std::cout.write(delta.data(), static_cast<std::streamsize>(delta.size()));
+                std::cout.flush();
+                emitted.append(delta);
+            }
+        }
+        if (step == 0) {
+            ttft_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - prefill_start).count();
+        }
+        if (std::find(eos_ids.begin(), eos_ids.end(), token) != eos_ids.end() || step + 1 == max_new_tokens) break;
+
+        const std::int32_t decode_token = token;
+        const auto decode_start = std::chrono::steady_clock::now();
+        model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+        cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                   "copy decode logits");
+        if (logits_file) logits_file.write(reinterpret_cast<const char*>(logits.data()),
+                                           static_cast<std::streamsize>(logits.size() * sizeof(std::uint16_t)));
+        const auto cuda_used = cuda_used_by_device();
+        for (std::size_t device = 0; device < cuda_used.size(); ++device) {
+            cuda_used_decode_min[device] = std::min(cuda_used_decode_min[device], cuda_used[device]);
+            cuda_used_decode_max[device] = std::max(cuda_used_decode_max[device], cuda_used[device]);
+        }
+        (void)greedy_argmax(logits, 0, vocab_size);
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - decode_start).count();
+        decode_total_ms += elapsed;
+        ++decode_calls;
+    }
+    const bool terminated = !generated.empty() &&
+        std::find(eos_ids.begin(), eos_ids.end(), generated.back()) != eos_ids.end();
+    if (!terminated && !generated.empty()) {
+        const auto final_text = tokenizer.decode(generated);
+        if (!std::string_view(final_text).starts_with(emitted))
+            throw std::runtime_error("final tokenizer decode changed already emitted text");
+        const auto tail = std::string_view(final_text).substr(emitted.size());
+        std::cout.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        std::cout.flush();
+        emitted.append(tail);
+    }
+    std::cout << '\n';
+
+    const auto memory = model.memory_report(&state);
+    std::size_t gdn_ready = 0;
+    int qsa_cached = 0;
+    for (const auto& layer : state.layers) {
+        if (layer.kind == LayerKind::Gdn) gdn_ready += layer.gdn.has_previous_state ? 1 : 0;
+        else qsa_cached = std::max(qsa_cached, layer.qsa.current_seq_len);
+    }
+    std::cerr << "generation_status=PASS prompt_tokens=" << prompt_ids.size()
+              << " generated_tokens=" << generated.size() << " terminated=" << (terminated ? "true" : "false")
+              << " n_cpu_moe=" << n_cpu_moe << " model_initializations=1 model_loads=1 state_instances=1 model_load_ms=" << load_ms
+              << " prefill_ms=" << prefill_ms
+              << " prefill_tokens_per_second=" << (prefill_ms > 0 ? prompt_ids.size() * 1000.0 / prefill_ms : 0.0)
+              << " ttft_ms=" << ttft_ms << " decode_calls=" << decode_calls
+              << " decode_tokens_per_second=" << (decode_total_ms > 0 ? decode_calls * 1000.0 / decode_total_ms : 0.0)
+              << " decode_total_ms=" << decode_total_ms << " gdn_states_ready=" << gdn_ready
+              << " qsa_cached_tokens=" << qsa_cached << " ple_history=" << state.ple_token_history[0]
+              << ',' << state.ple_token_history[1] << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
+              << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
+              << " cpu_moe_compressed_mib=" << memory.cpu_moe_expert_bytes / 1048576.0
+              << " cpu_moe_workspace_mib=" << memory.cpu_moe_workspace_bytes / 1048576.0 << '\n';
+    if (logits_file) {
+        logits_file.flush();
+        if (!logits_file) throw std::runtime_error("failed while writing generation logits");
+        std::cerr << "logits_output=" << logits_output << " logits_rows=" << generated.size()
+                  << " logits_dtype=bf16 vocab_size=" << vocab_size << '\n';
+    }
+    std::cerr << "generated_token_ids=";
+    for (std::size_t i = 0; i < generated.size(); ++i) std::cerr << (i ? "," : "") << generated[i];
+    std::cerr << '\n';
+    for (std::size_t i = 0; i < memory.gpu_device_ids.size(); ++i) {
+        if (memory.gpu_device_ids[i] < 0) continue;
+        std::cerr << "gpu_memory device=" << memory.gpu_device_ids[i]
+                  << " used_mib=" << memory.gpu_used_bytes[i] / 1048576.0
+                  << " total_mib=" << memory.gpu_total_bytes[i] / 1048576.0
+                  << " after_prefill_used_mib=" << cuda_used_after_prefill[i] / 1048576.0
+                  << " decode_used_min_mib=" << cuda_used_decode_min[i] / 1048576.0
+                  << " decode_used_max_mib=" << cuda_used_decode_max[i] / 1048576.0
+                  << " decode_used_delta_max_mib="
+                  << (static_cast<double>(cuda_used_decode_max[i]) - cuda_used_after_prefill[i]) / 1048576.0 << '\n';
+    }
+    cuda_check(cudaFree(logits_device), "free generation logits");
+    return 0;
+}
+
+int run_chat(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--help") { print_chat_usage(std::cout); return 0; }
+    std::filesystem::path checkpoint;
+    std::filesystem::path token_trace;
+    std::string system_message;
+    int n_cpu_moe = 0;
+    int max_new_tokens = 128;
+    int max_context = 4096;
+    int max_forward_tokens = 256;
+    bool verify_reference = false;
+    bool enable_thinking = true;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help") { print_chat_usage(std::cout); return 0; }
+        if (arg == "--verify-reference") { verify_reference = true; continue; }
+        if (arg == "--no-thinking") { enable_thinking = false; continue; }
+        if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
+        const std::string_view value(argv[++i]);
+        if (arg == "--checkpoint") checkpoint = value;
+        else if (arg == "--system") system_message = value;
+        else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
+        else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
+        else if (arg == "--max-context") max_context = parse_int(value, "--max-context");
+        else if (arg == "--max-forward-tokens") max_forward_tokens = parse_int(value, "--max-forward-tokens");
+        else if (arg == "--token-trace") token_trace = value;
+        else throw std::invalid_argument("unknown chat option: " + std::string(arg));
+    }
+    if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
+    if (n_cpu_moe < 0 || n_cpu_moe > 48)
+        throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
+    if (max_new_tokens < 1 || max_new_tokens > 4096)
+        throw std::invalid_argument("--max-new-tokens must be in [1, 4096]");
+    if (max_context < 2 || max_context > 262144)
+        throw std::invalid_argument("--max-context must be in [2, 262144]");
+    if (max_forward_tokens < 1 || max_forward_tokens > max_context)
+        throw std::invalid_argument("--max-forward-tokens must be in [1, --max-context]");
+
+    CheckpointChatTokenizer tokenizer(checkpoint);
+    std::cout << "HomeEngine chat ready. Enter /exit to finish.\n> " << std::flush;
+    std::string user_text;
+    if (!std::getline(std::cin, user_text) || user_text == "/exit") return 0;
+    auto input_ids = tokenizer.initial(user_text, system_message, enable_thinking);
+    std::vector<std::int32_t> conversation_tokens = input_ids;
+    if (input_ids.empty()) throw std::invalid_argument("chat template produced no tokens");
+    if (input_ids.size() > static_cast<std::size_t>(max_context))
+        throw std::runtime_error("context limit is too small for the initial chat-template prompt (" +
+                                 std::to_string(input_ids.size()) + " tokens > " + std::to_string(max_context) + ")");
+    if (input_ids.size() > static_cast<std::size_t>(max_forward_tokens))
+        throw std::runtime_error("initial chat-template prompt exceeds --max-forward-tokens; increase that limit");
+
+    using namespace homeengine::runtime;
+    Qwen38FlashNextTextModelConfig config;
+    config.layers.checkpoint_dir = checkpoint;
+    config.layers.precision_mode = LayerPrecisionMode::Exl3;
+    config.layers.device_id = 0;
+    config.layers.max_batch_size = 1;
+    config.layers.max_seq_len = max_context;
+    config.layers.max_forward_seq_len = max_forward_tokens;
+    config.layers.max_state_slots = 1;
+    config.n_cpu_moe = n_cpu_moe;
+    Qwen38FlashNextTextModel model(std::move(config));
+
+    const auto load_start = std::chrono::steady_clock::now();
+    auto* standard_output = std::cout.rdbuf(std::cerr.rdbuf());
+    model.load();
+    std::cout.rdbuf(standard_output);
+    const double load_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - load_start).count();
+    auto state = model.create_state(1);
+    constexpr std::size_t vocab_size = 248320;
+    std::uint16_t* logits_device = nullptr;
+    cuda_check(cudaMalloc(&logits_device, static_cast<std::size_t>(max_forward_tokens) * vocab_size * sizeof(std::uint16_t)),
+               "allocate chat logits");
+    std::vector<std::uint16_t> logits(vocab_size);
+    const auto initial_start = std::chrono::steady_clock::now();
+    model.forward(input_ids, 1, static_cast<int>(input_ids.size()), state, logits_device);
+    cuda_check(cudaMemcpy(logits.data(), logits_device + (input_ids.size() - 1) * vocab_size,
+                          vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "copy chat prefill logits");
+    double first_prefill_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - initial_start).count();
+    std::size_t sequence_tokens = input_ids.size();
+    std::vector<std::size_t> forward_chunks{input_ids.size()};
+    std::size_t total_prefill_tokens = input_ids.size();
+    double total_prefill_ms = first_prefill_ms;
+    std::size_t total_decode_tokens = 0;
+    double total_decode_ms = 0.0;
+    double first_ttft_ms = 0.0;
+    bool first_token_seen = false;
+    int completed_turns = 0;
+    bool pending_token = false;
+    std::int32_t pending_id = 0;
+    bool previous_was_im_end = false;
+    bool end_of_text = false;
+    bool context_error = false;
+    auto cuda_min = cuda_used_by_device();
+    auto cuda_max = cuda_min;
+
+    for (;;) {
+        std::vector<int> generated;
+        generated.reserve(static_cast<std::size_t>(max_new_tokens));
+        std::string emitted;
+        double decode_ms = 0.0;
+        std::size_t decode_calls = 0;
+        bool context_stopped = false;
+        for (int step = 0; step < max_new_tokens; ++step) {
+            const int token = greedy_argmax(logits, 0, vocab_size);
+            generated.push_back(token);
+            if (!first_token_seen) {
+                first_token_seen = true;
+                first_ttft_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - initial_start).count();
+            }
+            if (token == 248044) { end_of_text = true; break; }
+            if (token == 248046) {
+                previous_was_im_end = true;
+                pending_token = true;
+                pending_id = token;
+                break;
+            }
+
+            const std::string decoded = tokenizer.decode(generated);
+            const auto complete = homeengine::complete_utf8_prefix(decoded);
+            if (!std::string_view(decoded).starts_with(emitted))
+                throw std::runtime_error("incremental chat decode changed already emitted UTF-8 text");
+            if (complete > emitted.size()) {
+                const auto delta = std::string_view(decoded).substr(emitted.size(), complete - emitted.size());
+                std::cout.write(delta.data(), static_cast<std::streamsize>(delta.size()));
+                std::cout.flush();
+                emitted.append(delta);
+            }
+
+            if (step + 1 == max_new_tokens || sequence_tokens >= static_cast<std::size_t>(max_context)) {
+                pending_token = true;
+                pending_id = token;
+                context_stopped = sequence_tokens >= static_cast<std::size_t>(max_context);
+                break;
+            }
+            const auto decode_start = std::chrono::steady_clock::now();
+            const std::int32_t decode_token = token;
+            model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+            conversation_tokens.push_back(decode_token);
+            cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                       "copy chat decode logits");
+            ++sequence_tokens;
+            forward_chunks.push_back(1);
+            ++decode_calls;
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - decode_start).count();
+            decode_ms += elapsed;
+            const auto current_cuda = cuda_used_by_device();
+            for (std::size_t d = 0; d < current_cuda.size(); ++d) {
+                cuda_min[d] = std::min(cuda_min[d], current_cuda[d]);
+                cuda_max[d] = std::max(cuda_max[d], current_cuda[d]);
+            }
+        }
+        if (!end_of_text && !generated.empty()) {
+            const std::string final_text = tokenizer.decode(generated);
+            if (!std::string_view(final_text).starts_with(emitted))
+                throw std::runtime_error("final chat decode changed already emitted UTF-8 text");
+            const auto tail = std::string_view(final_text).substr(emitted.size());
+            std::cout.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+            std::cout.flush();
+        }
+        ++completed_turns;
+        total_decode_tokens += decode_calls;
+        total_decode_ms += decode_ms;
+        std::cout << '\n';
+        const auto memory = model.memory_report(&state);
+        int qsa_seq_min = std::numeric_limits<int>::max();
+        int qsa_seq_max = 0;
+        int qsa_layers = 0;
+        int gdn_ready = 0;
+        for (const auto& layer : state.layers) {
+            if (layer.kind == LayerKind::Gdn) {
+                gdn_ready += layer.gdn.has_previous_state ? 1 : 0;
+            } else {
+                qsa_seq_min = std::min(qsa_seq_min, layer.qsa.current_seq_len);
+                qsa_seq_max = std::max(qsa_seq_max, layer.qsa.current_seq_len);
+                ++qsa_layers;
+            }
+        }
+        if (qsa_layers == 0 || qsa_seq_min != static_cast<int>(sequence_tokens) ||
+            qsa_seq_max != static_cast<int>(sequence_tokens) || gdn_ready == 0)
+            throw std::runtime_error("chat model state length/readiness does not match the continuous token sequence");
+        double allocation_delta_mib = 0.0;
+        for (std::size_t d = 0; d < cuda_max.size(); ++d)
+            allocation_delta_mib = std::max(allocation_delta_mib,
+                (static_cast<double>(cuda_max[d]) - cuda_min[d]) / 1048576.0);
+        std::cerr << "chat_turn=" << completed_turns << " response_tokens=" << generated.size()
+                  << " decode_calls=" << decode_calls << " decode_ms=" << decode_ms
+                  << " decode_tokens_per_second=" << (decode_ms > 0 ? decode_calls * 1000.0 / decode_ms : 0.0)
+                  << " context_tokens=" << sequence_tokens << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
+                  << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0
+                  << " qsa_layers=" << qsa_layers << " qsa_seq_min=" << qsa_seq_min
+                  << " qsa_seq_max=" << qsa_seq_max << " gdn_states_ready=" << gdn_ready
+                  << " cuda_delta_max_mib=" << allocation_delta_mib << '\n';
+        std::cerr << "chat_generated_token_ids=";
+        for (std::size_t i = 0; i < generated.size(); ++i)
+            std::cerr << (i ? "," : "") << generated[i];
+        std::cerr << '\n';
+
+        if (end_of_text) {
+            std::cerr << "assistant_eos=endoftext conversation_end=true\n";
+            break;
+        }
+        if (context_stopped)
+            std::cerr << "context_limit_reached=true; response stopped before another model-state append\n";
+
+        std::cout << "> " << std::flush;
+        if (!std::getline(std::cin, user_text) || user_text == "/exit") break;
+        auto suffix = tokenizer.next_user(user_text, enable_thinking);
+        std::vector<std::int32_t> append;
+        append.reserve((pending_token ? 1U : 0U) + (previous_was_im_end ? 0U : 1U) + 1U + suffix.size());
+        if (pending_token) append.push_back(pending_id);
+        if (!previous_was_im_end) append.push_back(248046);
+        append.push_back(198);  // The checkpoint template places a newline after every completed turn.
+        append.insert(append.end(), suffix.begin(), suffix.end());
+        if (append.empty() || append.size() > static_cast<std::size_t>(max_forward_tokens)) {
+            std::cerr << "context_limit_error: next chat-template suffix needs " << append.size()
+                      << " tokens, exceeding --max-forward-tokens=" << max_forward_tokens << '\n';
+            context_error = true;
+            break;
+        }
+        if (sequence_tokens + append.size() > static_cast<std::size_t>(max_context)) {
+            std::cerr << "context_limit_error: conversation needs " << (sequence_tokens + append.size())
+                      << " tokens but --max-context=" << max_context
+                      << "; history was preserved and no tokens were appended\n";
+            context_error = true;
+            break;
+        }
+        const auto append_start = std::chrono::steady_clock::now();
+        model.forward(append, 1, static_cast<int>(append.size()), state, logits_device);
+        conversation_tokens.insert(conversation_tokens.end(), append.begin(), append.end());
+        sequence_tokens += append.size();
+        forward_chunks.push_back(append.size());
+        cuda_check(cudaMemcpy(logits.data(), logits_device + (append.size() - 1) * vocab_size,
+                              vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                   "copy appended chat logits");
+        const double append_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - append_start).count();
+        total_prefill_ms += append_ms;
+        total_prefill_tokens += append.size();
+        pending_token = false;
+        previous_was_im_end = false;
+        const auto after_append = model.memory_report(&state);
+        std::cerr << "chat_prefill turn=" << (completed_turns + 1) << " appended_tokens=" << append.size()
+                  << " prefill_ms=" << append_ms
+                  << " prefill_tokens_per_second=" << append.size() * 1000.0 / std::max(append_ms, 1e-9)
+                  << " context_tokens=" << sequence_tokens << " state_gdn_bytes=" << after_append.recurrent_state_bytes
+                  << " state_qsa_bytes=" << after_append.qsa_state_bytes
+                  << " state_ple_bytes=" << after_append.ple_state_bytes << '\n';
+    }
+
+    bool reference_ok = true;
+    if (verify_reference) {
+        if (conversation_tokens.size() != sequence_tokens)
+            throw std::runtime_error("chat trace length differs from the persistent model-state length");
+        const std::vector<std::uint16_t> incremental_logits = logits;
+        const std::uint64_t incremental_state_hash = hash_state(state);
+        auto reset_state = [&] {
+            for (auto& layer : state.layers) {
+                if (layer.kind == LayerKind::Gdn) layer.gdn.reset();
+                else layer.qsa.reset();
+            }
+            state.ple_conv_state.zero_async(nullptr);
+            cuda_check(cudaDeviceSynchronize(), "reset PLE state for fresh-session reference");
+            state.ple_token_history = {248044, 248044};
+            state.ple_history_initialized = false;
+        };
+        auto run_reference = [&] {
+            std::size_t offset = 0;
+            while (offset < conversation_tokens.size()) {
+                const std::size_t count = std::min(
+                    static_cast<std::size_t>(max_forward_tokens), conversation_tokens.size() - offset);
+                const auto chunk = std::span<const std::int32_t>(conversation_tokens).subspan(offset, count);
+                model.forward(chunk, 1, static_cast<int>(count), state, logits_device);
+                offset += count;
+            }
+            cuda_check(cudaMemcpy(logits.data(),
+                logits_device + ((conversation_tokens.size() - 1) % max_forward_tokens) * vocab_size,
+                vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                "copy fresh-session reference logits");
+        };
+        auto run_replay = [&] {
+            std::size_t offset = 0;
+            for (const auto count : forward_chunks) {
+                if (count == 0 || offset + count > conversation_tokens.size())
+                    throw std::runtime_error("invalid recorded chat forward boundary");
+                const auto chunk = std::span<const std::int32_t>(conversation_tokens).subspan(offset, count);
+                model.forward(chunk, 1, static_cast<int>(count), state, logits_device);
+                offset += count;
+            }
+            if (offset != conversation_tokens.size())
+                throw std::runtime_error("recorded chat forward boundaries do not cover the token trace");
+            cuda_check(cudaMemcpy(logits.data(),
+                logits_device + ((forward_chunks.back() - 1) * vocab_size),
+                vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                "copy fresh-session replay logits");
+        };
+
+        reset_state();
+        const auto reference_start = std::chrono::steady_clock::now();
+        run_reference();
+        const double reference_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - reference_start).count();
+        const std::uint64_t reference_state_hash = hash_state(state);
+        float max_abs = 0.0f, rmse = 0.0f;
+        const double cosine = cosine_similarity_bf16(
+            std::span<const std::uint16_t>(logits), std::span<const std::uint16_t>(incremental_logits), max_abs, rmse);
+        bool qsa_lengths_match = true;
+        for (const auto& layer : state.layers)
+            if (layer.kind == LayerKind::FullAttention)
+                qsa_lengths_match &= layer.qsa.current_seq_len == static_cast<int>(conversation_tokens.size());
+
+        const std::vector<std::uint16_t> first_reference_logits = logits;
+        reset_state();
+        run_reference();
+        const std::uint64_t repeat_state_hash = hash_state(state);
+        const bool full_reference_deterministic =
+            logits == first_reference_logits && repeat_state_hash == reference_state_hash;
+
+        reset_state();
+        run_replay();
+        const std::uint64_t replay_state_hash = hash_state(state);
+        const bool replay_logits_match = logits == incremental_logits;
+        bool replay_lengths_match = true;
+        for (const auto& layer : state.layers)
+            if (layer.kind == LayerKind::FullAttention)
+                replay_lengths_match &= layer.qsa.current_seq_len == static_cast<int>(conversation_tokens.size());
+        const std::vector<std::uint16_t> first_replay_logits = logits;
+        reset_state();
+        run_replay();
+        const std::uint64_t replay_repeat_hash = hash_state(state);
+        const bool deterministic_replay =
+            logits == first_replay_logits && replay_repeat_hash == replay_state_hash;
+        reference_ok = qsa_lengths_match && replay_lengths_match && replay_logits_match &&
+                       replay_state_hash == incremental_state_hash && full_reference_deterministic &&
+                       deterministic_replay;
+        std::cerr << "chat_reference_status=" << (reference_ok ? "PASS" : "HOLD")
+                  << " sequence_tokens=" << conversation_tokens.size()
+                  << " reference_chunks=" << (conversation_tokens.size() + max_forward_tokens - 1) / max_forward_tokens
+                  << " replay_calls=" << forward_chunks.size()
+                  << " reference_ms=" << reference_ms << " full_prefill_logits_cosine=" << cosine
+                  << " logits_max_abs=" << max_abs << " logits_rmse=" << rmse
+                  << " incremental_state_hash=" << incremental_state_hash
+                  << " reference_state_hash=" << reference_state_hash
+                  << " full_prefill_state_hash_equal=" << (incremental_state_hash == reference_state_hash)
+                  << " reference_repeat_state_hash=" << repeat_state_hash
+                  << " deterministic_full_reference=" << full_reference_deterministic
+                  << " replay_state_hash=" << replay_state_hash
+                  << " replay_state_match=" << (replay_state_hash == incremental_state_hash)
+                  << " replay_logits_match=" << replay_logits_match
+                  << " deterministic_replay=" << deterministic_replay
+                  << " qsa_lengths_match=" << qsa_lengths_match
+                  << " replay_lengths_match=" << replay_lengths_match << '\n';
+        if (!reference_ok) context_error = true;
+    }
+    const auto memory = model.memory_report(&state);
+    std::cerr << "chat_status=" << (context_error ? "HOLD" : "PASS") << " turns=" << completed_turns
+              << " model_initializations=1 model_loads=1 model_load_ms=" << load_ms
+              << " first_ttft_ms=" << first_ttft_ms
+              << " prefill_tokens=" << total_prefill_tokens << " prefill_ms=" << total_prefill_ms
+              << " prefill_tokens_per_second=" << (total_prefill_ms > 0 ? total_prefill_tokens * 1000.0 / total_prefill_ms : 0.0)
+              << " decode_tokens=" << total_decode_tokens << " decode_ms=" << total_decode_ms
+              << " decode_tokens_per_second=" << (total_decode_ms > 0 ? total_decode_tokens * 1000.0 / total_decode_ms : 0.0)
+              << " context_tokens=" << sequence_tokens << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
+              << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
+              << " n_cpu_moe=" << n_cpu_moe << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0
+              << " state_gdn_bytes=" << memory.recurrent_state_bytes << " state_qsa_bytes=" << memory.qsa_state_bytes
+              << " state_ple_bytes=" << memory.ple_state_bytes << '\n';
+    cuda_check(cudaFree(logits_device), "free chat logits");
+    if (!token_trace.empty()) {
+        std::ofstream trace(token_trace, std::ios::trunc);
+        if (!trace) throw std::runtime_error("could not create chat token trace: " + token_trace.string());
+        for (std::size_t i = 0; i < conversation_tokens.size(); ++i)
+            trace << (i ? "," : "") << conversation_tokens[i];
+        trace << '\n';
+        if (!trace) throw std::runtime_error("failed while writing chat token trace");
+        std::cerr << "chat_token_trace=" << token_trace << " tokens=" << conversation_tokens.size() << '\n';
+    }
+    return context_error ? 1 : 0;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "probe") {
@@ -15,7 +1118,14 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "bench-memory") {
         return run_memory_benchmark();
     }
-
-    std::cerr << "Usage: homeengine <probe|bench-p2p|bench-memory>\n";
-    return 2;
+    try {
+        if (argc >= 2 && std::string_view(argv[1]) == "qwen38-exl3") return run_qwen38_exl3(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "generate") return run_generate(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "chat") return run_chat(argc, argv);
+        print_usage(std::cerr);
+        return 2;
+    } catch (const std::exception& e) {
+        std::cerr << "homeengine: " << e.what() << '\n';
+        return 2;
+    }
 }
