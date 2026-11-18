@@ -729,6 +729,10 @@ Qwen38FlashNextTextModel::Qwen38FlashNextTextModel(Qwen38FlashNextTextModelConfi
     if (config_.n_cpu_moe < 0 || config_.n_cpu_moe > 48) {
         throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(config_.n_cpu_moe));
     }
+    if (config_.gpu_memory_limit_mib != 0 &&
+        config_.gpu_memory_limit_mib > std::numeric_limits<std::size_t>::max() / (1024ull * 1024ull)) {
+        throw std::invalid_argument("--gpu-memory-limit-mib is too large");
+    }
     config_.layers.checkpoint_dir = resolve_checkpoint_dir(config_.layers.checkpoint_dir);
     if (config_.ngram_file.empty()) config_.ngram_file = config_.layers.checkpoint_dir / "ngram_embedding.safetensors";
     if (!std::filesystem::exists(config_.ngram_file)) throw std::runtime_error("missing PLE table: " + config_.ngram_file.string());
@@ -779,7 +783,30 @@ void Qwen38FlashNextTextModel::load() {
     const std::size_t raw_cap = static_cast<std::size_t>(p.max_m) * kNgramHeads * kNgramWords * sizeof(std::uint16_t);
     p.ngram_staging = cuda::PinnedHostBuffer(raw_cap);
     const std::size_t head_trellis_bytes = p.model_store->info("lm_head.trellis").byte_size;
-    p.model_pool.emplace(p.device, model_pool_caps(p.max_m, config_.vocab_size, head_trellis_bytes));
+    const auto model_caps = model_pool_caps(p.max_m, config_.vocab_size, head_trellis_bytes);
+    if (config_.gpu_memory_limit_mib != 0) {
+        constexpr std::size_t mib = 1024ull * 1024ull;
+        if (config_.gpu_memory_limit_mib > std::numeric_limits<std::size_t>::max() / mib)
+            throw std::invalid_argument("--gpu-memory-limit-mib is too large");
+        const std::size_t limit_bytes = config_.gpu_memory_limit_mib * mib;
+        std::size_t model_pool_bytes = 0;
+        for (const auto bytes : model_caps) {
+            if (bytes > std::numeric_limits<std::size_t>::max() - model_pool_bytes)
+                throw std::overflow_error("model pool size overflows size_t");
+            model_pool_bytes += bytes;
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        cuda::cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "check GPU memory before model-pool allocation");
+        const std::size_t used_bytes = total_bytes - free_bytes;
+        const std::size_t capped_free = used_bytes < limit_bytes ? limit_bytes - used_bytes : 0;
+        if (model_pool_bytes > free_bytes || model_pool_bytes > capped_free) {
+            throw std::runtime_error("--gpu-memory-limit-mib " + std::to_string(config_.gpu_memory_limit_mib) +
+                " cannot fit the persistent model pool: requires " + std::to_string(model_pool_bytes) +
+                " bytes, CUDA has " + std::to_string(free_bytes) + " free bytes and " +
+                std::to_string(capped_free) + " bytes remain under the configured device-memory limit");
+        }
+    }
+    p.model_pool.emplace(p.device, model_caps);
 
     auto load_bf16 = [&](const std::string& key, std::initializer_list<std::uint64_t> shape) {
         p.model_store->validate_tensor(key, safetensors::DType::BF16, shape);
@@ -840,6 +867,23 @@ void Qwen38FlashNextTextModel::load() {
     pool_cfg.checkpoint_dir = resolve_checkpoint_dir(pool_cfg.checkpoint_dir);
     pool_cfg.checkpoint_store = p.model_store;
     pool_cfg.shared_cpu_moe_workspace = p.cpu_moe_workspace;
+    constexpr std::size_t mib = 1024ull * 1024ull;
+    constexpr std::size_t ple_state_bytes =
+        static_cast<std::size_t>(kHcDim) * kPleConvHistory * sizeof(std::uint16_t);
+    if (config_.caller_logits_buffer_bytes > std::numeric_limits<std::size_t>::max() - ple_state_bytes)
+        throw std::overflow_error("caller GPU memory reservation overflows size_t");
+    pool_cfg.additional_gpu_reserve_bytes = config_.caller_logits_buffer_bytes + ple_state_bytes;
+    if (config_.gpu_memory_limit_mib != 0) {
+        pool_cfg.gpu_memory_limit_bytes = config_.gpu_memory_limit_mib * mib;
+        std::size_t free_bytes = 0, total_bytes = 0;
+        cuda::cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "check GPU memory limit after model pool allocation");
+        const std::size_t used_bytes = total_bytes - free_bytes;
+        if (used_bytes >= pool_cfg.gpu_memory_limit_bytes) {
+            throw std::runtime_error("--gpu-memory-limit-mib " + std::to_string(config_.gpu_memory_limit_mib) +
+                " is below the GPU memory already used after model-pool allocation (" +
+                std::to_string(used_bytes / mib) + " MiB)");
+        }
+    }
     pool_cfg.max_forward_seq_len = p.max_m;
     pool_cfg.max_seq_len = std::max(pool_cfg.max_seq_len, 2);
     pool_cfg.max_batch_size = 1;
@@ -974,6 +1018,25 @@ void Qwen38FlashNextTextModel::load() {
     for (int l = 0; l < 48; ++l) {
         auto layer_cfg = p.one_layer_config(l);
         p.layer_contexts.push_back(std::make_unique<Qwen38FlashNextMultiLayer>(std::move(layer_cfg)));
+    }
+    if (config_.gpu_memory_limit_mib != 0) {
+        constexpr std::size_t mib = 1024ull * 1024ull;
+        constexpr std::size_t execution_safety_bytes = 1536ull * mib;
+        if (pool_cfg.additional_gpu_reserve_bytes >
+            std::numeric_limits<std::size_t>::max() - execution_safety_bytes)
+            throw std::overflow_error("GPU execution safety reservation overflows size_t");
+        std::size_t free_bytes = 0, total_bytes = 0;
+        cuda::cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "verify GPU memory limit after layer contexts");
+        const std::size_t used_bytes = total_bytes - free_bytes;
+        const std::size_t required_reserve = pool_cfg.additional_gpu_reserve_bytes + execution_safety_bytes;
+        if (used_bytes > pool_cfg.gpu_memory_limit_bytes ||
+            required_reserve > pool_cfg.gpu_memory_limit_bytes -
+                std::min(pool_cfg.gpu_memory_limit_bytes, used_bytes)) {
+            throw std::runtime_error("--gpu-memory-limit-mib " + std::to_string(config_.gpu_memory_limit_mib) +
+                " cannot fit actual model and layer-context CUDA allocations: " +
+                std::to_string(used_bytes) + " bytes allocated, plus " +
+                std::to_string(required_reserve) + " bytes for caller logits, PLE state and execution safety");
+        }
     }
     p.resident_bytes = p.embedding.byte_size() + p.final_norm.byte_size() + p.final_down.byte_size() +
         p.final_up.byte_size() + p.ple_key_proj.byte_size() + p.ple_value_proj.byte_size() +
@@ -1226,6 +1289,9 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
         report.gpu_layer_weight_pool_bytes[static_cast<std::size_t>(slot)] =
             impl_->layer_pools[static_cast<std::size_t>(slot)].weight_pool
                 ? impl_->layer_pools[static_cast<std::size_t>(slot)].weight_pool->reserved_bytes() : 0;
+        report.gpu_resident_weight_bytes[static_cast<std::size_t>(slot)] =
+            impl_->layer_pools[static_cast<std::size_t>(slot)].resident_weight_bytes;
+        report.resident_layer_weight_bytes += report.gpu_resident_weight_bytes[static_cast<std::size_t>(slot)];
         for (const auto& pool : impl_->layer_pools[static_cast<std::size_t>(slot)].resident_layer_pools) {
             if (pool) {
                 ++report.gpu_resident_layer_counts[static_cast<std::size_t>(slot)];

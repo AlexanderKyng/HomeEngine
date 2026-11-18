@@ -286,6 +286,8 @@ struct MultiLayerConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
+    std::size_t gpu_memory_limit_bytes = 0;  // 0 keeps the runtime's available-memory policy.
+    std::size_t additional_gpu_reserve_bytes = 0;  // Caller-owned allocations outside the layer pools.
 
     int start_layer = 0;
     int num_layers = 4;
@@ -414,6 +416,7 @@ struct Qwen38FlashNextTextLayerPools {
     std::shared_ptr<cuda::DeviceBufferPool> weight_pool;
     std::shared_ptr<cuda::DeviceBufferPool> scratch_pool;
     std::vector<std::shared_ptr<cuda::DeviceBufferPool>> resident_layer_pools;
+    std::size_t resident_weight_bytes = 0;
     bool layer0_resident = false;
 };
 

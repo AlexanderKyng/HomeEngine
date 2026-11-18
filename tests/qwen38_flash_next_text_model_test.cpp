@@ -356,6 +356,12 @@ int main() {
         cfg.layers.max_forward_seq_len = prefill_len;
         cfg.layers.max_state_slots = 1;
         cfg.vocab_size = vocab;
+        constexpr std::size_t out_bytes = static_cast<std::size_t>(vocab) * sizeof(std::uint16_t);
+        constexpr std::size_t layer_bytes = static_cast<std::size_t>(prefill_len) * 4 * 2560 * sizeof(std::uint16_t);
+        if (const char* limit_env = std::getenv("HOMEENGINE_GPU_MEMORY_LIMIT_MIB")) {
+            cfg.gpu_memory_limit_mib = static_cast<std::size_t>(std::stoull(limit_env));
+            cfg.caller_logits_buffer_bytes = 7 * out_bytes + 61 * layer_bytes;
+        }
         int n_cpu_moe = 0;
         if (const char* cpu_moe_env = std::getenv("HOMEENGINE_N_CPU_MOE"))
             n_cpu_moe = cfg.n_cpu_moe = std::atoi(cpu_moe_env);
@@ -366,12 +372,10 @@ int main() {
         model.load();
         auto state = model.create_state(1);
         void *d_pre = nullptr, *d_dec = nullptr, *d_repeat = nullptr;
-        const std::size_t out_bytes = static_cast<std::size_t>(vocab) * sizeof(std::uint16_t);
         check(cudaMalloc(&d_pre, prefill_len * out_bytes), "allocate prefill logits");
         check(cudaMalloc(&d_repeat, prefill_len * out_bytes), "allocate repeat logits");
         check(cudaMalloc(&d_dec, out_bytes), "allocate decode logits");
 
-        constexpr std::size_t layer_bytes = static_cast<std::size_t>(prefill_len) * 4 * 2560 * sizeof(std::uint16_t);
         const std::size_t stream_count = static_cast<std::size_t>(prefill_len) * 4 * 2560;
         const std::size_t embedding_count = static_cast<std::size_t>(prefill_len) * 2560;
         std::vector<void*> layer_outputs(48, nullptr);
@@ -588,6 +592,7 @@ int main() {
         std::cout << "model_resident_mib=" << memory_decode.model_resident_bytes / 1048576.0
                   << " persistent_contexts=" << memory_decode.persistent_layer_contexts
                   << " gpu_resident_layers=" << memory_decode.gpu_resident_layers
+                  << " gpu_resident_weights_mib=" << memory_decode.resident_layer_weight_bytes / 1048576.0
                   << " layer_weight_pool_mib=" << memory_decode.layer_weight_pool_bytes / 1048576.0
                   << " layer_load_allocation_delta_mib=" << memory_decode.active_layer_bytes / 1048576.0
                   << " state_gdn_mib=" << memory_decode.recurrent_state_bytes / 1048576.0

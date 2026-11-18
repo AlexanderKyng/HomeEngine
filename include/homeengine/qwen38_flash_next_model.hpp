@@ -21,6 +21,8 @@ struct Qwen38FlashNextTextModelConfig {
     int max_batch_size = 1;
     int layer_device_count = 2;  // Layer-wise placement count; falls back to one device if P2P is unavailable.
     int n_cpu_moe = 0;           // Offload routed experts on layers [0, n_cpu_moe) to CPU.
+    std::size_t gpu_memory_limit_mib = 0;  // 0 uses available VRAM with the runtime safety reserve.
+    std::size_t caller_logits_buffer_bytes = 0;  // Additional output allocation owned by the CLI.
 };
 
 struct Qwen38FlashNextTextState {
@@ -34,6 +36,7 @@ struct Qwen38FlashNextTextState {
 struct Qwen38FlashNextTextMemoryReport {
     std::size_t model_resident_bytes = 0;
     std::size_t layer_weight_pool_bytes = 0;
+    std::size_t resident_layer_weight_bytes = 0;
     std::size_t persistent_layer_contexts = 0;
     std::size_t gpu_resident_layers = 0;
     std::size_t active_layer_bytes = 0;
@@ -52,6 +55,7 @@ struct Qwen38FlashNextTextMemoryReport {
     std::array<std::size_t, 2> gpu_layer_counts{};
     std::array<std::size_t, 2> gpu_resident_layer_counts{};
     std::array<std::size_t, 2> gpu_layer_weight_pool_bytes{};
+    std::array<std::size_t, 2> gpu_resident_weight_bytes{};
     std::array<std::size_t, 2> gpu_used_bytes{};
     std::array<std::size_t, 2> gpu_total_bytes{};
     std::size_t inter_gpu_activation_bytes = 0;

@@ -47,6 +47,7 @@ void print_usage(std::ostream& out) {
         << "  --checkpoint PATH     EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --token-ids CSV       Prompt token IDs produced by an external tokenizer\n"
         << "  --n-cpu-moe N         Put routed MoE experts from initial layers [0,N) on CPU (0..48; default 0)\n"
+        << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N    Greedy decode steps (default 1)\n"
         << "  --help                Show this help\n";
 }
@@ -57,6 +58,7 @@ void print_generate_usage(std::ostream& out) {
         << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
         << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
         << "  --n-cpu-moe N         CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --logits-output PATH  Optional row-major BF16 prediction logits for fidelity analysis\n"
         << "  --help                Show this help\n";
 }
@@ -66,6 +68,7 @@ void print_chat_usage(std::ostream& out) {
         << "  --checkpoint PATH      EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --system TEXT          Optional initial system message\n"
         << "  --n-cpu-moe N          CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --gpu-memory-limit-mib N Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N     Maximum assistant tokens per turn (default 128)\n"
         << "  --no-thinking          Use the checkpoint's no-thinking template variant\n"
         << "  --max-context N        Total conversation tokens (default 4096)\n"
@@ -76,6 +79,28 @@ void print_chat_usage(std::ostream& out) {
 }
 
 int parse_int(std::string_view value, const char* option);
+std::size_t parse_gpu_memory_limit_mib(std::string_view value) {
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos)
+        throw std::invalid_argument("--gpu-memory-limit-mib expects a positive integer");
+    std::size_t used = 0;
+    unsigned long long parsed = 0;
+    try {
+        parsed = std::stoull(std::string(value), &used);
+    } catch (...) {
+        throw std::invalid_argument("--gpu-memory-limit-mib expects a positive integer");
+    }
+    if (used != value.size() || parsed == 0 || parsed > std::numeric_limits<std::size_t>::max())
+        throw std::invalid_argument("--gpu-memory-limit-mib expects a positive integer");
+    return static_cast<std::size_t>(parsed);
+}
+
+std::size_t bytes_for_logits(std::size_t tokens) {
+    constexpr std::size_t vocab_size = 248320;
+    constexpr std::size_t bytes_per_logit = sizeof(std::uint16_t);
+    if (tokens > std::numeric_limits<std::size_t>::max() / (vocab_size * bytes_per_logit))
+        throw std::overflow_error("logits buffer size overflows size_t");
+    return tokens * vocab_size * bytes_per_logit;
+}
 
 std::string base64_encode(std::string_view input) {
     static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -457,6 +482,7 @@ int run_qwen38_exl3(int argc, char** argv) {
     std::vector<std::int32_t> prompt_ids;
     int n_cpu_moe = 0;
     int max_new_tokens = 1;
+    std::size_t gpu_memory_limit_mib = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") { print_usage(std::cout); return 0; }
@@ -465,6 +491,7 @@ int run_qwen38_exl3(int argc, char** argv) {
         if (arg == "--checkpoint") checkpoint = value;
         else if (arg == "--token-ids") prompt_ids = parse_token_ids(value);
         else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
+        else if (arg == "--gpu-memory-limit-mib") gpu_memory_limit_mib = parse_gpu_memory_limit_mib(value);
         else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
         else throw std::invalid_argument("unknown inference option: " + std::string(arg));
     }
@@ -485,6 +512,8 @@ int run_qwen38_exl3(int argc, char** argv) {
     config.layers.max_forward_seq_len = static_cast<int>(prompt_ids.size());
     config.layers.max_state_slots = 1;
     config.n_cpu_moe = n_cpu_moe;
+    config.gpu_memory_limit_mib = gpu_memory_limit_mib;
+    config.caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
 
     Qwen38FlashNextTextModel model(std::move(config));
     const auto load_start = std::chrono::steady_clock::now();
@@ -555,6 +584,7 @@ int run_generate(int argc, char** argv) {
     bool prompt_set = false;
     int n_cpu_moe = 0;
     int max_new_tokens = 128;
+    std::size_t gpu_memory_limit_mib = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") { print_generate_usage(std::cout); return 0; }
@@ -563,6 +593,7 @@ int run_generate(int argc, char** argv) {
         if (arg == "--checkpoint") checkpoint = value;
         else if (arg == "--prompt") { prompt = value; prompt_set = true; }
         else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
+        else if (arg == "--gpu-memory-limit-mib") gpu_memory_limit_mib = parse_gpu_memory_limit_mib(value);
         else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
         else if (arg == "--logits-output") logits_output = value;
         else throw std::invalid_argument("unknown generation option: " + std::string(arg));
@@ -592,6 +623,8 @@ int run_generate(int argc, char** argv) {
     config.layers.max_forward_seq_len = static_cast<int>(prompt_ids.size());
     config.layers.max_state_slots = 1;
     config.n_cpu_moe = n_cpu_moe;
+    config.gpu_memory_limit_mib = gpu_memory_limit_mib;
+    config.caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
 
     Qwen38FlashNextTextModel model(std::move(config));
     const auto load_start = std::chrono::steady_clock::now();
@@ -697,6 +730,7 @@ int run_generate(int argc, char** argv) {
               << " ttft_ms=" << ttft_ms << " decode_calls=" << decode_calls
               << " decode_tokens_per_second=" << (decode_total_ms > 0 ? decode_calls * 1000.0 / decode_total_ms : 0.0)
               << " decode_total_ms=" << decode_total_ms << " gdn_states_ready=" << gdn_ready
+              << " gpu_resident_weights_mib=" << memory.resident_layer_weight_bytes / 1048576.0
               << " qsa_cached_tokens=" << qsa_cached << " ple_history=" << state.ple_token_history[0]
               << ',' << state.ple_token_history[1] << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
               << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
@@ -735,6 +769,7 @@ int run_chat(int argc, char** argv) {
     int max_new_tokens = 128;
     int max_context = 4096;
     int max_forward_tokens = 256;
+    std::size_t gpu_memory_limit_mib = 0;
     bool verify_reference = false;
     bool enable_thinking = true;
     for (int i = 2; i < argc; ++i) {
@@ -747,6 +782,7 @@ int run_chat(int argc, char** argv) {
         if (arg == "--checkpoint") checkpoint = value;
         else if (arg == "--system") system_message = value;
         else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
+        else if (arg == "--gpu-memory-limit-mib") gpu_memory_limit_mib = parse_gpu_memory_limit_mib(value);
         else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
         else if (arg == "--max-context") max_context = parse_int(value, "--max-context");
         else if (arg == "--max-forward-tokens") max_forward_tokens = parse_int(value, "--max-forward-tokens");
@@ -786,6 +822,8 @@ int run_chat(int argc, char** argv) {
     config.layers.max_forward_seq_len = max_forward_tokens;
     config.layers.max_state_slots = 1;
     config.n_cpu_moe = n_cpu_moe;
+    config.gpu_memory_limit_mib = gpu_memory_limit_mib;
+    config.caller_logits_buffer_bytes = bytes_for_logits(static_cast<std::size_t>(max_forward_tokens));
     Qwen38FlashNextTextModel model(std::move(config));
 
     const auto load_start = std::chrono::steady_clock::now();
@@ -1093,6 +1131,7 @@ int run_chat(int argc, char** argv) {
               << " decode_tokens_per_second=" << (total_decode_ms > 0 ? total_decode_tokens * 1000.0 / total_decode_ms : 0.0)
               << " context_tokens=" << sequence_tokens << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
               << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
+              << " gpu_resident_weights_mib=" << memory.resident_layer_weight_bytes / 1048576.0
               << " n_cpu_moe=" << n_cpu_moe << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0
               << " state_gdn_bytes=" << memory.recurrent_state_bytes << " state_qsa_bytes=" << memory.qsa_state_bytes
               << " state_ple_bytes=" << memory.ple_state_bytes << '\n';

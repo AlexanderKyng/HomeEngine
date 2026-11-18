@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -2281,10 +2282,24 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
         }
     }
     constexpr std::size_t kResidentSafetyMarginBytes = 1536ull * 1024ull * 1024ull;
+    constexpr std::size_t kContextAccountingReserveBytes = 1536ull * 1024ull * 1024ull;
+    const std::size_t safety_reserve = kResidentSafetyMarginBytes;
     if (kResidentSafetyMarginBytes > std::numeric_limits<std::size_t>::max() - future_context_bytes) {
         throw std::overflow_error("resident VRAM safety margin overflows size_t");
     }
-    const std::size_t future_context_reserve = future_context_bytes + kResidentSafetyMarginBytes;
+    const std::size_t context_with_safety = future_context_bytes + safety_reserve;
+    if (config.additional_gpu_reserve_bytes > std::numeric_limits<std::size_t>::max() - context_with_safety) {
+        throw std::overflow_error("additional GPU reservation overflows size_t");
+    }
+    const std::size_t accounting_reserve = config.gpu_memory_limit_bytes != 0
+        ? kContextAccountingReserveBytes : 0;
+    if (accounting_reserve > std::numeric_limits<std::size_t>::max() - context_with_safety ||
+        config.additional_gpu_reserve_bytes > std::numeric_limits<std::size_t>::max() -
+            context_with_safety - accounting_reserve) {
+        throw std::overflow_error("GPU memory reservation overflows size_t");
+    }
+    const std::size_t future_context_reserve = context_with_safety + accounting_reserve +
+        config.additional_gpu_reserve_bytes;
     bool layer0_resident = false;
     if (consider_layer0_resident) {
         shared_caps.insert(shared_caps.end(), per_layer.front().begin(), per_layer.front().end());
@@ -2297,7 +2312,15 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
         }
         std::size_t free_bytes = 0, total_bytes = 0;
         cuda::cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "read VRAM before layer pool allocation");
-        if (requested_bytes <= free_bytes && free_bytes - requested_bytes >= future_context_reserve) {
+        std::size_t allocatable_bytes = free_bytes;
+        if (config.gpu_memory_limit_bytes != 0) {
+            const std::size_t used_bytes = total_bytes - free_bytes;
+            const std::size_t capped_free = used_bytes < config.gpu_memory_limit_bytes
+                ? config.gpu_memory_limit_bytes - used_bytes : 0;
+            allocatable_bytes = std::min(allocatable_bytes, capped_free);
+        }
+        if (requested_bytes <= allocatable_bytes &&
+            allocatable_bytes - requested_bytes >= future_context_reserve) {
             layer0_resident = true;
         } else {
             shared_caps = std::move(max_all_caps);
@@ -2316,6 +2339,13 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
     }
     pools.layer0_resident = layer0_resident;
     pools.resident_layer_pools.resize(static_cast<std::size_t>(config.start_layer + config.num_layers));
+    if (layer0_resident) {
+        for (const auto bytes : per_layer.front()) {
+            if (bytes > std::numeric_limits<std::size_t>::max() - pools.resident_weight_bytes)
+                throw std::overflow_error("resident layer weight size overflows size_t");
+            pools.resident_weight_bytes += bytes;
+        }
+    }
 
     // The transient pool keeps one nonresident layer at a time. Reserve the
     // exact scratch/state/inter-layer capacity that the 48 contexts will
@@ -2349,6 +2379,24 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
                      "read VRAM after transient layer pool allocation");
     std::size_t resident_budget = free_after_transient > future_context_reserve
         ? free_after_transient - future_context_reserve : 0;
+    if (config.gpu_memory_limit_bytes != 0) {
+        const std::size_t used_after_transient = total_after_transient - free_after_transient;
+        if (used_after_transient > config.gpu_memory_limit_bytes ||
+            future_context_reserve > config.gpu_memory_limit_bytes -
+                std::min(config.gpu_memory_limit_bytes, used_after_transient)) {
+            const std::size_t minimum = used_after_transient + future_context_reserve;
+            throw std::runtime_error("--gpu-memory-limit-mib cannot fit the nonresident EXL3 execution path: "
+                "current GPU allocations plus transient weights, all layer contexts/states, caller logits, "
+                "PLE state, 3072 MiB for context accounting and execution safety require at least " +
+                std::to_string(minimum) +
+                " bytes; configured limit is " + std::to_string(config.gpu_memory_limit_bytes) + " bytes");
+        }
+        resident_budget = std::min(resident_budget,
+            config.gpu_memory_limit_bytes - used_after_transient - future_context_reserve);
+        std::cout << "gpu_memory_budget_mib=" << config.gpu_memory_limit_bytes / (1024.0 * 1024.0)
+                  << " persistent_weight_residency_budget_mib=" << resident_budget / (1024.0 * 1024.0)
+                  << " fixed_runtime_reserve_mib=" << future_context_reserve / (1024.0 * 1024.0) << '\n';
+    }
     for (const auto [bytes, local] : candidates) {
         if (bytes == 0) continue;
         if (bytes > resident_budget) break;
@@ -2367,6 +2415,9 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
                 " bytes, remaining budget " + std::to_string(resident_budget) + ", actual free " +
                 std::to_string(free_now) + "): " + e.what());
         }
+        if (bytes > std::numeric_limits<std::size_t>::max() - pools.resident_weight_bytes)
+            throw std::overflow_error("resident layer weight size overflows size_t");
+        pools.resident_weight_bytes += bytes;
         resident_budget -= bytes;
     }
     return pools;
