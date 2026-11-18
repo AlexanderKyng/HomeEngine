@@ -68,6 +68,8 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cpu-expert-split", type=int, default=192)
+    parser.add_argument("--layer0-prefix", action="store_true",
+                        help="Run the complete checkpoint through Layer 0 and the following PLE stage only.")
     args = parser.parse_args()
     if args.checkpoint is None:
         parser.error("pass --checkpoint or set HOMEENGINE_EXL3_MODEL_DIR")
@@ -80,6 +82,22 @@ def main() -> None:
     cfg = Config.from_directory(str(args.checkpoint))
     cfg.infer_params.moe_cpu_split = args.cpu_expert_split
     model = Model.from_config(cfg)
+    if args.layer0_prefix:
+        prefix = []
+        seen_layer0 = False
+        layer0_idx = None
+        for module in model.modules:
+            if seen_layer0 and isinstance(module, TransformerBlock):
+                break
+            prefix.append(module)
+            if isinstance(module, TransformerBlock):
+                seen_layer0 = True
+                layer0_idx = len(prefix) - 1
+        if not seen_layer0:
+            raise RuntimeError("Layer 0 was not found in the model module list")
+        model.modules = prefix
+        model.last_kv_module_idx = layer0_idx
+        model.prepare_layer_map()
     cache = Cache(model, max_num_tokens=256, max_batch_size=1, recurrent_dtype=torch.float)
     t_load = time.perf_counter()
     # ExLlama's flash cache requires a 256-token page even though this parity prompt is three tokens.
@@ -88,10 +106,12 @@ def main() -> None:
     load_sec = time.perf_counter() - t_load
 
     pre_ids = torch.tensor([[42, 314, 159]], dtype=torch.long)
-    dec_ids = torch.tensor([[265]], dtype=torch.long)
+    decode_token_ids = [265] * 5
     params = {"cache": cache, "batch_shape": (1, 256), "past_len": 0, "attn_mode": "flash_attn"}
     block_idx = 0
-    captured_chunks: list[list[torch.Tensor]] = [[] for _ in range(48)]
+    captured_chunks: list[list[torch.Tensor]] = [[] for _ in range(1 if args.layer0_prefix else 48)]
+    first_decode_chunks: list[torch.Tensor | None] = [None for _ in captured_chunks]
+    decode_step = -1
     active_tag = "prefill"
     stage_captures: dict[str, dict[str, torch.Tensor]] = {"prefill": {}, "decode": {}}
     for module in model.modules:
@@ -100,7 +120,7 @@ def main() -> None:
 
             def capture_embedding(x, params, _forward=original_forward):
                 y = _forward(x, params)
-                stage_captures[active_tag]["token_embeddings"] = y.detach()
+                stage_captures[active_tag]["token_embeddings"] = y.detach().clone()
                 return y
 
             module.forward = capture_embedding
@@ -109,7 +129,7 @@ def main() -> None:
 
             def capture_expand(x, params, _forward=original_forward):
                 y = _forward(x, params)
-                stage_captures[active_tag]["expanded_streams"] = y.detach()
+                stage_captures[active_tag]["expanded_streams"] = y.detach().clone()
                 return y
 
             module.forward = capture_expand
@@ -120,7 +140,7 @@ def main() -> None:
                 ple_input = logical_stream_boundary(x, params)
                 y = _forward(x, params)
                 stage_captures[active_tag]["ple_input"] = ple_input.detach()
-                stage_captures[active_tag]["ple_output"] = y.detach()
+                stage_captures[active_tag]["ple_output"] = y.detach().clone()
                 return y
 
             module.forward = capture_ple
@@ -128,6 +148,54 @@ def main() -> None:
             idx = block_idx
             block_idx += 1
             original_forward = module.forward
+            if idx == 0 and module.mlp is not None:
+                original_mlp_forward = module.mlp.forward
+                original_routing_fn = module.mlp.routing_fn
+                original_attn_mix = module.attn_hc.mix_norm
+                original_attn_apply = module.attn_hc.apply_
+                original_gdn_forward = module.attn.forward
+                original_mlp_mix = module.mlp_hc.mix_norm
+
+                def capture_attn_mix(streams, params, norm, _mix=original_attn_mix):
+                    result = _mix(streams, params, norm)
+                    stage_captures[active_tag]["layer0_attn_hc_input"] = result[2].detach().clone()
+                    return result
+
+                def capture_attn_apply(x, y, post, comb, params, _apply=original_attn_apply):
+                    result = _apply(x, y, post, comb, params)
+                    stage_captures[active_tag]["layer0_post_attn_streams"] = result.detach().clone()
+                    return result
+
+                def capture_gdn(x, params, *args, _forward=original_gdn_forward, **kwargs):
+                    result = _forward(x, params, *args, **kwargs)
+                    stage_captures[active_tag]["layer0_gdn_output"] = result.detach().clone()
+                    return result
+
+                def capture_mlp_mix(streams, params, norm, _mix=original_mlp_mix):
+                    result = _mix(streams, params, norm)
+                    stage_captures[active_tag]["layer0_mlp_hc_input"] = result[2].detach().clone()
+                    return result
+
+                module.attn_hc.mix_norm = capture_attn_mix
+                module.attn_hc.apply_ = capture_attn_apply
+                module.attn.forward = capture_gdn
+                module.mlp_hc.mix_norm = capture_mlp_mix
+
+                def capture_routing(bsz, routing_cfg, z, params, _routing=original_routing_fn):
+                    selected, weights = _routing(bsz, routing_cfg, z, params)
+                    stage_captures[active_tag]["layer0_routes"] = selected.detach().to("cpu").contiguous()
+                    stage_captures[active_tag]["layer0_route_weights"] = weights.detach().float().to("cpu").contiguous()
+                    return selected, weights
+
+                module.mlp.routing_fn = capture_routing
+
+                def capture_mlp(x, params, out_dtype=None, _forward=original_mlp_forward):
+                    stage_captures[active_tag]["layer0_moe_input"] = x.detach().clone()
+                    y = _forward(x, params, out_dtype=out_dtype)
+                    stage_captures[active_tag]["layer0_moe_output"] = y.detach().clone()
+                    return y
+
+                module.mlp.forward = capture_mlp
 
             def capture_block(x, params, _forward=original_forward, _idx=idx):
                 block_input = logical_stream_boundary(x, params) if _idx == 0 else None
@@ -138,13 +206,16 @@ def main() -> None:
                     stage_captures[active_tag]["layer0_output"] = boundary.detach()
                 if active_tag == "prefill":
                     captured_chunks[_idx].append(boundary.to(torch.bfloat16).detach().cpu().contiguous())
-                elif _idx == 0:
-                    stage_captures[active_tag][f"layer_{_idx:02d}"] = boundary.detach()
+                elif decode_step == 0:
+                    first_decode_chunks[_idx] = boundary.to(torch.bfloat16).detach().cpu().contiguous()
+                    if _idx == 0:
+                        stage_captures[active_tag][f"layer_{_idx:02d}"] = boundary.detach()
                 return y
 
             module.forward = capture_block
-    if block_idx != 48:
-        raise RuntimeError(f"expected 48 transformer blocks, found {block_idx}")
+    expected_blocks = 1 if args.layer0_prefix else 48
+    if block_idx != expected_blocks:
+        raise RuntimeError(f"expected {expected_blocks} transformer blocks, found {block_idx}")
     t0 = time.perf_counter()
     pre = model.forward(pre_ids, params)
     torch.cuda.synchronize()
@@ -157,31 +228,85 @@ def main() -> None:
             raise RuntimeError(f"layer {idx} boundary shape mismatch: {tuple(boundary.shape)}")
         boundary.view(torch.uint16).numpy().tofile(args.out / f"layer_{idx:02d}.bf16")
     for name, tensor in stage_captures["prefill"].items():
-        save_stage(args.out, "prefill", name, tensor)
+        if name == "layer0_routes":
+            tensor.to(torch.int32).numpy().tofile(args.out / "prefill_layer0_routes.i32")
+        elif name == "layer0_route_weights":
+            tensor.numpy().tofile(args.out / "prefill_layer0_route_weights.f32")
+        else:
+            save_stage(args.out, "prefill", name, tensor)
     states = params["recurrent_states"]
 
     params_dec = {"cache": cache, "batch_shape": (1, 256), "past_len": 3,
                   "attn_mode": "flash_attn", "recurrent_states": states}
+    decode_logits = []
+    decode_layer0 = []
+    first_decode_captures: dict[str, torch.Tensor] = {}
     active_tag = "decode"
     t1 = time.perf_counter()
-    dec = model.forward(dec_ids, params_dec)
-    torch.cuda.synchronize()
+    for step, token_id in enumerate(decode_token_ids):
+        decode_step = step
+        dec = model.forward(torch.tensor([[token_id]], dtype=torch.long), params_dec)
+        torch.cuda.synchronize()
+        decode_logits.append(dec.float().cpu().contiguous())
+        if "layer_00" in stage_captures["decode"]:
+            decode_layer0.append(stage_captures["decode"]["layer_00"].detach().clone())
+        if step == 0:
+            first_decode_captures = dict(stage_captures["decode"])
+        stage_captures["decode"].clear()
+        params_dec["past_len"] += 1
     dec_sec = time.perf_counter() - t1
 
-    if pre is None or tuple(pre.shape) != (1, 3, cfg.vocab_size):
+    if not args.layer0_prefix and (pre is None or tuple(pre.shape) != (1, 3, cfg.vocab_size)):
         raise RuntimeError(f"unexpected reference prefill output: {None if pre is None else tuple(pre.shape)}")
-    if dec is None or tuple(dec.shape) != (1, 1, cfg.vocab_size):
+    if not args.layer0_prefix and (dec is None or tuple(dec.shape) != (1, 1, cfg.vocab_size)):
         raise RuntimeError(f"unexpected reference decode output: {None if dec is None else tuple(dec.shape)}")
-    pre.float().cpu().contiguous().numpy().tofile(args.out / "prefill_logits.f32")
-    dec.float().cpu().contiguous().numpy().tofile(args.out / "decode_logits.f32")
-    for name, tensor in stage_captures["decode"].items():
-        save_stage(args.out, "decode", name, tensor)
+    if args.layer0_prefix:
+        save_stage(args.out, "prefill", "layer0_prefix_output", pre)
+        save_stage(args.out, "decode", "layer0_prefix_output", dec)
+    else:
+        pre.float().cpu().contiguous().numpy().tofile(args.out / "prefill_logits.f32")
+        for step, logits in enumerate(decode_logits):
+            logits.numpy().tofile(args.out / f"decode_logits_step_{step}.f32")
+        decode_logits[0].numpy().tofile(args.out / "decode_logits.f32")
+        for step, boundary in enumerate(decode_layer0):
+            save_stage(args.out, f"decode_step_{step}", "layer_00", boundary)
+        for idx, boundary in enumerate(first_decode_chunks):
+            if boundary is None:
+                raise RuntimeError(f"layer {idx} produced no first-decode boundary")
+            boundary.view(torch.uint16).numpy().tofile(args.out / f"decode_step_0_layer_{idx:02d}.bf16")
+    for name, tensor in first_decode_captures.items():
+        if name == "layer0_routes":
+            tensor.to(torch.int32).numpy().tofile(args.out / "decode_layer0_routes.i32")
+        elif name == "layer0_route_weights":
+            tensor.numpy().tofile(args.out / "decode_layer0_route_weights.f32")
+        else:
+            save_stage(args.out, "decode", name, tensor)
     meta = {
         "checkpoint": str(args.checkpoint), "architecture": cfg.architecture,
-        "layer_count": cfg.num_hidden_layers, "token_ids": [42, 314, 159, 265],
-        "prefill_tokens": 3, "decode_tokens": 1, "moe_cpu_split": args.cpu_expert_split,
+        "layer_count": cfg.num_hidden_layers, "token_ids": [42, 314, 159, *decode_token_ids],
+        "prefill_tokens": 3, "decode_tokens": len(decode_token_ids),
+        "decode_token_ids": decode_token_ids, "decode_state_past_lens": list(range(4, 4 + len(decode_token_ids))),
+        "moe_cpu_split": args.cpu_expert_split,
         "captured_layer_boundaries": block_idx,
+        "layer0_prefix_only": args.layer0_prefix,
         "boundary_capture_semantics": "deferred hc_pending and resid_pending are materialized on a clone",
+        "capture_layouts": {
+            "token_embeddings": [1, "tokens", 2560],
+            "expanded_streams": [1, "tokens", 4, 2560],
+            "layer0_input": [1, "tokens", 4, 2560],
+            "layer0_output": [1, "tokens", 4, 2560],
+            "ple_input": [1, "tokens", 4, 2560],
+            "ple_output": [1, "tokens", 4, 2560],
+            "layer0_routes": ["tokens", 10],
+            "layer0_moe_input": [1, "tokens", 2560],
+            "layer0_moe_output": [1, "tokens", 2560],
+            "layer0_attn_hc_input": [1, "tokens", 2560],
+            "layer0_gdn_output": [1, "tokens", 2560],
+            "layer0_post_attn_streams": [1, "tokens", 4, 2560],
+            "layer0_mlp_hc_input": [1, "tokens", 2560],
+        },
+        "cpu_expert_range_layer0": [512 - args.cpu_expert_split, 512]
+            if args.cpu_expert_split else [],
         "load_seconds": load_sec, "prefill_seconds": pre_sec, "decode_seconds": dec_sec,
         "gpu_allocated_bytes": [torch.cuda.memory_allocated(i) for i in range(2)],
         "gpu_reserved_bytes": [torch.cuda.memory_reserved(i) for i in range(2)],

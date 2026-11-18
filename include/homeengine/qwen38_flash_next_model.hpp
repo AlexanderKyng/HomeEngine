@@ -19,6 +19,8 @@ struct Qwen38FlashNextTextModelConfig {
     int vocab_size = 248320;
     int eos_token_id = 248044;
     int max_batch_size = 1;
+    int layer_device_count = 2;  // Layer-wise placement count; falls back to one device if P2P is unavailable.
+    int n_cpu_moe = 0;           // Offload routed experts on layers [0, n_cpu_moe) to CPU.
 };
 
 struct Qwen38FlashNextTextState {
@@ -31,6 +33,9 @@ struct Qwen38FlashNextTextState {
 
 struct Qwen38FlashNextTextMemoryReport {
     std::size_t model_resident_bytes = 0;
+    std::size_t layer_weight_pool_bytes = 0;
+    std::size_t persistent_layer_contexts = 0;
+    std::size_t gpu_resident_layers = 0;
     std::size_t active_layer_bytes = 0;
     std::size_t recurrent_state_bytes = 0;
     std::size_t qsa_state_bytes = 0;
@@ -39,6 +44,18 @@ struct Qwen38FlashNextTextMemoryReport {
     std::size_t cuda_total_bytes = 0;
     std::size_t host_rss_bytes = 0;
     std::size_t host_peak_rss_bytes = 0;
+    std::size_t cpu_moe_expert_bytes = 0;
+    std::size_t cpu_moe_workspace_bytes = 0;
+    std::size_t cpu_moe_pinned_workspace_bytes = 0;
+    int n_cpu_moe = 0;
+    std::array<int, 2> gpu_device_ids{-1, -1};
+    std::array<std::size_t, 2> gpu_layer_counts{};
+    std::array<std::size_t, 2> gpu_resident_layer_counts{};
+    std::array<std::size_t, 2> gpu_layer_weight_pool_bytes{};
+    std::array<std::size_t, 2> gpu_used_bytes{};
+    std::array<std::size_t, 2> gpu_total_bytes{};
+    std::size_t inter_gpu_activation_bytes = 0;
+    std::vector<int> layer_device_ids;
 };
 
 // Optional device-side captures for numerical validation. Buffers are caller-owned BF16 storage;
@@ -50,6 +67,7 @@ struct Qwen38FlashNextTextCaptures {
     void* layer0_input_bf16 = nullptr;
     void* ple_input_bf16 = nullptr;
     void* ple_output_bf16 = nullptr;
+    Qwen38FlashNextLayer0Captures layer0;
 };
 
 // Text-only Qwen3.8-Flash-Next execution. Embedding, final hyper-connection readout,

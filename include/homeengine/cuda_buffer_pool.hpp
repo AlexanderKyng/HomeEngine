@@ -49,13 +49,15 @@ private:
 
 // A fixed-capacity pool bound to exactly one CUDA device. Each size in
 // capacities is allocated eagerly; acquire() never allocates device memory.
+// Copies are shallow aliases: they share the same buffers and lease state, so
+// simultaneous acquisitions from any copy contend for the same capacity.
 class DeviceBufferPool {
 public:
     DeviceBufferPool(int device, const std::vector<std::size_t>& capacities);
     ~DeviceBufferPool() = default;
 
-    DeviceBufferPool(const DeviceBufferPool&) = delete;
-    DeviceBufferPool& operator=(const DeviceBufferPool&) = delete;
+    DeviceBufferPool(const DeviceBufferPool&) noexcept = default;
+    DeviceBufferPool& operator=(const DeviceBufferPool&) noexcept = default;
     DeviceBufferPool(DeviceBufferPool&&) noexcept = default;
     DeviceBufferPool& operator=(DeviceBufferPool&&) noexcept = default;
 

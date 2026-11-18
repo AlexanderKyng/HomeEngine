@@ -1,12 +1,15 @@
 #include "homeengine/model_loader.hpp"
+#include "homeengine/runtime_profile.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace homeengine::runtime {
 namespace {
@@ -217,6 +220,7 @@ struct CheckpointStore::Impl {
     std::unordered_map<std::string, std::filesystem::path> tensor_to_shard;
     mutable std::mutex cache_mutex;
     mutable std::unordered_map<std::string, std::shared_ptr<safetensors::File>> open_shards;
+    mutable std::unordered_set<std::string> validated_tensors;
 
     std::shared_ptr<safetensors::File> get_shard(const std::filesystem::path& path) const {
         const std::string key = path.string();
@@ -325,6 +329,17 @@ const safetensors::TensorInfo& CheckpointStore::info(std::string_view name) cons
 void CheckpointStore::validate_tensor(std::string_view name,
                                       safetensors::DType expected_dtype,
                                       std::initializer_list<std::uint64_t> expected_shape) const {
+    std::string cache_key(name);
+    cache_key.push_back(':');
+    cache_key += std::to_string(static_cast<int>(expected_dtype));
+    for (const auto dim : expected_shape) {
+        cache_key.push_back(':');
+        cache_key += std::to_string(dim);
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->cache_mutex);
+        if (impl_->validated_tensors.contains(cache_key)) return;
+    }
     const auto& tinfo = info(name);
     if (tinfo.dtype != expected_dtype) {
         std::ostringstream oss;
@@ -353,23 +368,36 @@ void CheckpointStore::validate_tensor(std::string_view name,
         oss << "]";
         throw std::runtime_error(oss.str());
     }
+    {
+        std::lock_guard<std::mutex> lock(impl_->cache_mutex);
+        impl_->validated_tensors.insert(std::move(cache_key));
+    }
 }
 
 std::vector<std::byte> CheckpointStore::load_cpu(std::string_view name) const {
+    const bool profile_enabled = profile::safetensors_enabled();
+    const auto start = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto [file, tname] = impl_->locate(name);
-    return file->load_cpu(tname);
+    auto bytes = file->load_cpu(tname);
+    if (profile_enabled) profile::record_safetensors_cpu(bytes.size(), std::chrono::steady_clock::now() - start);
+    return bytes;
 }
 
 void CheckpointStore::load_cpu_range(std::string_view name,
                                      std::uint64_t byte_offset,
                                      std::size_t byte_size,
                                      void* dst) const {
+    const bool profile_enabled = profile::safetensors_enabled();
+    const auto start = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto [file, tname] = impl_->locate(name);
     file->load_cpu_range(tname, byte_offset, byte_size, dst);
+    if (profile_enabled) profile::record_safetensors_cpu(byte_size, std::chrono::steady_clock::now() - start);
 }
 
 cuda::DeviceTensor CheckpointStore::load_device(std::string_view name,
                                                 cuda::DeviceBufferPool& pool) const {
+    const bool profile_enabled = profile::safetensors_enabled();
+    const auto start = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto [file, tname] = impl_->locate(name);
     const auto& tinfo = file->tensor(tname);
     std::vector<std::int64_t> shape;
@@ -378,6 +406,8 @@ cuda::DeviceTensor CheckpointStore::load_device(std::string_view name,
         shape.push_back(static_cast<std::int64_t>(d));
     }
     auto lease = file->load_cuda(tname, pool);
+    if (profile_enabled) profile::record_safetensors_device(
+        tinfo.byte_size, std::chrono::steady_clock::now() - start, name);
     return cuda::DeviceTensor(std::move(lease), tinfo.dtype, std::move(shape), 0);
 }
 
@@ -387,6 +417,8 @@ cuda::DeviceTensor CheckpointStore::load_device_range(std::string_view name,
                                                       std::uint64_t byte_offset,
                                                       std::size_t byte_size,
                                                       cuda::DeviceBufferPool& pool) const {
+    const bool profile_enabled = profile::safetensors_enabled();
+    const auto start = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto [file, tname] = impl_->locate(name);
     const auto& tinfo = file->tensor(tname);
     if (tinfo.dtype != dtype) {
@@ -397,6 +429,8 @@ cuda::DeviceTensor CheckpointStore::load_device_range(std::string_view name,
         throw std::invalid_argument("load_device_range shape byte size does not match byte_size");
     }
     auto lease = file->load_cuda_range(tname, byte_offset, byte_size, pool);
+    if (profile_enabled) profile::record_safetensors_device(
+        byte_size, std::chrono::steady_clock::now() - start, name);
     return cuda::DeviceTensor(std::move(lease), dtype, std::move(shape), 0);
 }
 

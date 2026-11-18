@@ -492,6 +492,7 @@ bool check_layer1_compatible_hybrid_cpu_exl3(const std::filesystem::path& exl3_d
             static_cast<std::size_t>(num_experts) * sizeof(std::int32_t),
             pairs * sizeof(std::int32_t),
             pairs * sizeof(homeengine::cuda::Exl3MoeTile),
+            static_cast<std::size_t>(num_experts) * sizeof(homeengine::cuda::Exl3GpuExpertPtrs),
             sizeof(std::int32_t),
             2 * pairs * hidden * sizeof(std::uint16_t),
             pairs * inter * sizeof(std::uint16_t),
@@ -505,6 +506,9 @@ bool check_layer1_compatible_hybrid_cpu_exl3(const std::filesystem::path& exl3_d
             static_cast<std::size_t>(tokens) * hidden * sizeof(std::uint16_t),
             pairs * sizeof(std::int32_t),
             pairs * sizeof(float),
+            // EXL3 shared-expert scratch can be larger than the legacy 4-bpw fixture caps.
+            4ull * 1024 * 1024, 4ull * 1024 * 1024,
+            4ull * 1024 * 1024, 4ull * 1024 * 1024,
         };
         homeengine::cuda::DeviceBufferPool wpool(0, wcaps);
         homeengine::cuda::DeviceBufferPool spool(0, scaps);
@@ -676,19 +680,25 @@ int main(int argc, char** argv) {
         const auto res_gpu = run_layer0_exl3_mode(cfg_gpu, input_hyper, B, T, SPLIT);
         all_ok &= verify_mode("[Mode A] Layer0 Complete EXL3 (100% GPU-Resident)", res_gpu, false);
 
-        // Mode B1: Verify 5-bpw Layer 0 CPU placement rejects cleanly rather than silently corrupting
-        std::cout << "[Guard Check] Rejecting incompatible 5-bpw Layer0 expert on {2,3,4}-bpw CPU backend\n";
-        bool rejected_5bpw = false;
+        // Mode B1: Verify the required 5-bpw CPU backend accepts Layer 0 expert placement.
+        std::cout << "[CPU Check] Loading a real 5-bpw Layer0 expert into compressed CPU residency\n";
+        bool accepted_5bpw = false;
         try {
-            Layer0Config cfg_bad = cfg_gpu;
-            cfg_bad.cpu_exl3_expert_ids = {0};
-            Qwen38FlashNextLayer0 layer_bad(cfg_bad);
-            layer_bad.load();
+            Layer0Config cfg_cpu = cfg_gpu;
+            cfg_cpu.cpu_exl3_expert_ids = {0};
+            Qwen38FlashNextLayer0 layer_cpu(cfg_cpu);
+            layer_cpu.load();
+            const auto cpu_memory = layer_cpu.memory_report();
+            accepted_5bpw = cpu_memory.cpu_exl3_compressed_bytes > 0 &&
+                            cpu_memory.gpu_routed_expert_bytes > 0;
+            std::cout << "  cpu_exl3_compressed_mib="
+                      << cpu_memory.cpu_exl3_compressed_bytes / (1024.0 * 1024.0)
+                      << " gpu_routed_compressed_mib="
+                      << cpu_memory.gpu_routed_expert_bytes / (1024.0 * 1024.0) << '\n';
         } catch (const std::exception& ex) {
-            std::cout << "  Expected rejection: " << ex.what() << "\n";
-            rejected_5bpw = true;
+            std::cout << "  5-bpw CPU placement failed: " << ex.what() << "\n";
         }
-        all_ok &= rejected_5bpw;
+        all_ok &= accepted_5bpw;
 
         // Mode B2: Verify real Hybrid GPU EXL3 + CPU EXL3->U8A8 on compatible 4-bpw checkpoint experts
         all_ok &= check_layer1_compatible_hybrid_cpu_exl3(exl3_dir, exl3_fixtures_dir);

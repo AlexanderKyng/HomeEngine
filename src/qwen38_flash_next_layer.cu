@@ -1,4 +1,5 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
+#include "homeengine/runtime_profile.hpp"
 
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/w8a8_linear.hpp"
@@ -7,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -383,11 +385,14 @@ OwnedExl3Projection load_exl3_proj(const std::filesystem::path& trellis_path,
     proj.k = k;
     proj.n = n;
     proj.bpw = bpw;
+    proj.half_bpw = false;
     cpu::validate_exl3_projection(proj.view());
     return proj;
 }
 
 OwnedExl3Expert load_exl3_expert(const Exl3ExpertFiles& files, int hidden_size, int inter_size) {
+    const bool profile_enabled = profile::safetensors_enabled();
+    const auto start = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     OwnedExl3Expert ex;
     ex.gate = load_exl3_proj(files.gate_trellis, files.gate_suh, files.gate_svh,
                              hidden_size, inter_size, files.gate_bpw);
@@ -395,6 +400,14 @@ OwnedExl3Expert load_exl3_expert(const Exl3ExpertFiles& files, int hidden_size, 
                            hidden_size, inter_size, files.up_bpw);
     ex.down = load_exl3_proj(files.down_trellis, files.down_suh, files.down_svh,
                              inter_size, hidden_size, files.down_bpw);
+    if (profile_enabled) {
+        const auto bytes = ex.gate.trellis.size() * sizeof(std::uint16_t) +
+            ex.gate.suh.size() * sizeof(std::uint16_t) + ex.gate.svh.size() * sizeof(std::uint16_t) +
+            ex.up.trellis.size() * sizeof(std::uint16_t) + ex.up.suh.size() * sizeof(std::uint16_t) +
+            ex.up.svh.size() * sizeof(std::uint16_t) + ex.down.trellis.size() * sizeof(std::uint16_t) +
+            ex.down.suh.size() * sizeof(std::uint16_t) + ex.down.svh.size() * sizeof(std::uint16_t);
+        profile::record_external_exl3_cpu(bytes, std::chrono::steady_clock::now() - start);
+    }
     return ex;
 }
 
@@ -497,12 +510,13 @@ OwnedExl3Projection load_exl3_cpu_proj_from_store(const CheckpointStore& store,
         throw std::runtime_error("CPU EXL3 trellis dtype/shape mismatch for " + trellis_key);
     }
     const int tile_u16 = static_cast<int>(tinfo.shape[2]);
-    if ((tile_u16 % 16) != 0 || (tile_u16 / 16) < 2 || (tile_u16 / 16) > 4) {
+    const bool half_bpw = tile_u16 == 56;
+    if (!half_bpw && tile_u16 != 32 && tile_u16 != 48 && tile_u16 != 64 && tile_u16 != 80) {
         throw std::runtime_error(
-            "CPU EXL3 AVX-512 VNNI backend requires integer bpw in {2,3,4} for " + trellis_key +
+            "CPU EXL3 AVX-512 VNNI backend requires 2/3/4/5 or 3.5 bpw (tile_u16=56) for " + trellis_key +
             " (found tile_u16=" + std::to_string(tile_u16) + ")");
     }
-    const int bpw = tile_u16 / 16;
+    const int bpw = half_bpw ? 3 : tile_u16 / 16;
 
     const std::string suh_key = base_key + ".suh";
     const std::string svh_key = base_key + ".svh";
@@ -516,6 +530,7 @@ OwnedExl3Projection load_exl3_cpu_proj_from_store(const CheckpointStore& store,
     proj.k = k;
     proj.n = n;
     proj.bpw = bpw;
+    proj.half_bpw = half_bpw;
     cpu::validate_exl3_projection(proj.view());
     return proj;
 }
@@ -565,6 +580,7 @@ CommonMoeWeights load_common_moe_weights(
     const bool use_zankich = (precision_mode == LayerPrecisionMode::ZankichQuantized);
     const bool use_exl3 = (precision_mode == LayerPrecisionMode::Exl3);
 
+    moe.begin_layer_reload();
     std::unordered_set<int> cpu_id_set(cpu_exl3_expert_ids.begin(), cpu_exl3_expert_ids.end());
 
     CommonMoeWeights mw;
@@ -588,19 +604,23 @@ CommonMoeWeights load_common_moe_weights(
         for (int e = 0; e < num_experts; ++e) {
             auto exl3_it = cpu_exl3_experts.find(e);
             if (exl3_it != cpu_exl3_experts.end()) {
-                moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                if (!moe.has_cpu_exl3_expert(e)) {
+                    moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                }
                 continue;
             }
             const std::string ep = "mlp.experts." + std::to_string(e) + ".";
             if (cpu_id_set.find(e) != cpu_id_set.end()) {
-                OwnedExl3Expert ex;
-                ex.gate = load_exl3_cpu_proj_from_store(
-                    store, layer_idx, ep + "gate_proj", hidden_size, moe_intermediate_size);
-                ex.up = load_exl3_cpu_proj_from_store(
-                    store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size);
-                ex.down = load_exl3_cpu_proj_from_store(
-                    store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size);
-                moe.set_cpu_exl3_expert(e, std::move(ex));
+                if (!moe.has_cpu_exl3_expert(e)) {
+                    OwnedExl3Expert ex;
+                    ex.gate = load_exl3_cpu_proj_from_store(
+                        store, layer_idx, ep + "gate_proj", hidden_size, moe_intermediate_size);
+                    ex.up = load_exl3_cpu_proj_from_store(
+                        store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size);
+                    ex.down = load_exl3_cpu_proj_from_store(
+                        store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size);
+                    moe.set_cpu_exl3_expert(e, std::move(ex));
+                }
                 continue;
             }
             OwnedGpuExl3Expert ex;
@@ -643,7 +663,9 @@ CommonMoeWeights load_common_moe_weights(
         for (int e = 0; e < num_experts; ++e) {
             auto exl3_it = cpu_exl3_experts.find(e);
             if (exl3_it != cpu_exl3_experts.end()) {
-                moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                if (!moe.has_cpu_exl3_expert(e)) {
+                    moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                }
                 continue;
             }
             OwnedBf16Expert ex;
@@ -667,7 +689,9 @@ CommonMoeWeights load_common_moe_weights(
         for (int e = 0; e < num_experts; ++e) {
             auto exl3_it = cpu_exl3_experts.find(e);
             if (exl3_it != cpu_exl3_experts.end()) {
-                moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                if (!moe.has_cpu_exl3_expert(e)) {
+                    moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                }
                 continue;
             }
             const std::string ep = "mlp.experts." + std::to_string(e) + ".";
@@ -810,7 +834,8 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
                     int num_experts,
                     int num_experts_per_tok,
                     bool norm_topk_prob,
-                    cudaStream_t stream) {
+                    cudaStream_t stream,
+                    Qwen38FlashNextLayer0Captures* captures = nullptr) {
     if (!mw.is_exl3) {
         bf16_gemm.linear(hc_s.branch_in.data(), mw.moe_gate_w.data(), moe_s.router_logits.data(),
                          m, num_experts, hidden_size, stream);
@@ -826,6 +851,17 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
             norm_topk_prob,
             stream);
 
+        if (captures && captures->topk_ids_i32) {
+            cuda::cuda_check(cudaMemcpyAsync(captures->topk_ids_i32, moe_s.topk_ids.data(),
+                static_cast<std::size_t>(m) * num_experts_per_tok * sizeof(std::int32_t),
+                cudaMemcpyDeviceToDevice, stream), "capture MoE top-k ids");
+        }
+        if (captures && captures->topk_weights_f32) {
+            cuda::cuda_check(cudaMemcpyAsync(captures->topk_weights_f32, moe_s.topk_weights_f32.data(),
+                static_cast<std::size_t>(m) * num_experts_per_tok * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream), "capture MoE top-k weights");
+        }
+
         moe.forward(
             bf16_gemm,
             hc_s.branch_in.data(),
@@ -838,6 +874,11 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
             hc_s.branch_out.data(),
             m,
             stream);
+        if (captures && captures->moe_output_bf16) {
+            cuda::cuda_check(cudaMemcpyAsync(captures->moe_output_bf16, hc_s.branch_out.data(),
+                static_cast<std::size_t>(m) * hidden_size * sizeof(std::uint16_t),
+                cudaMemcpyDeviceToDevice, stream), "capture MoE output");
+        }
         return;
     }
 
@@ -846,6 +887,11 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
     bf16_gemm.linear_f16_to_f32(hc_s.branch_in_f16.data(), mw.moe_gate_w.data(),
                                 moe_s.router_logits_f32.data_as<float>(),
                                 m, num_experts, hidden_size, stream);
+    if (captures && captures->router_logits_f32) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->router_logits_f32, moe_s.router_logits_f32.data(),
+            static_cast<std::size_t>(m) * num_experts * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream), "capture MoE router logits");
+    }
     cuda::moe_router_topk_softmax_f32(
         moe_s.router_logits_f32.data_as<float>(),
         moe_s.topk_ids.data_as<std::int32_t>(),
@@ -856,6 +902,16 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         num_experts_per_tok,
         norm_topk_prob,
         stream);
+    if (captures && captures->topk_ids_i32) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->topk_ids_i32, moe_s.topk_ids.data(),
+            static_cast<std::size_t>(m) * num_experts_per_tok * sizeof(std::int32_t),
+            cudaMemcpyDeviceToDevice, stream), "capture MoE top-k ids");
+    }
+    if (captures && captures->topk_weights_f32) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->topk_weights_f32, moe_s.topk_weights_f32.data(),
+            static_cast<std::size_t>(m) * num_experts_per_tok * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream), "capture MoE top-k weights");
+    }
 
     SharedExpertExecParams shared_params;
     shared_params.use_exl3 = true;
@@ -873,6 +929,11 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         hc_s.branch_out.data(),
         m,
         stream);
+    if (captures && captures->moe_output_bf16) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->moe_output_bf16, hc_s.branch_out.data(),
+            static_cast<std::size_t>(m) * hidden_size * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToDevice, stream), "capture MoE output");
+    }
 }
 
 void append_exl3_proj_capacities(std::vector<std::size_t>& caps,
@@ -930,14 +991,6 @@ void append_hc_and_moe_weight_capacities(
         caps.push_back(H * sizeof(std::uint16_t));
     }
 
-    caps.push_back(static_cast<std::size_t>(num_experts));
-    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(std::int32_t));
-    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(cuda::W4A16ExpertPtrs));
-    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(cuda::Bf16ExpertPtrs));
-    if (use_exl3) {
-        caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(cuda::Exl3GpuExpertPtrs));
-    }
-
     for (int e = 0; e < num_experts; ++e) {
         if (cpu_exl3_experts.find(e) != cpu_exl3_experts.end() ||
             cpu_id_set.find(e) != cpu_id_set.end()) {
@@ -977,6 +1030,12 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
     const std::size_t pairs = max_tokens * static_cast<std::size_t>(num_experts_per_tok);
 
     // HybridMoeExecutor scratch (11 base tensors).
+    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(std::uint8_t));
+    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(std::int32_t));
+    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(cuda::W4A16ExpertPtrs));
+    caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(cuda::Bf16ExpertPtrs));
+    if (use_exl3) caps.push_back(static_cast<std::size_t>(num_experts) * sizeof(cuda::Exl3GpuExpertPtrs));
+
     caps.push_back(pairs * sizeof(std::int32_t));
     caps.push_back(pairs * sizeof(std::int32_t));
     caps.push_back(pairs * inter * sizeof(std::uint16_t));
@@ -1219,7 +1278,8 @@ struct Qwen38FlashNextLayer0::Impl {
               cfg.moe_intermediate_size,
               cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
               weight_pool,
-              scratch_pool) {
+              scratch_pool,
+              cfg.shared_cpu_moe_workspace) {
         if (cfg.precision_mode != LayerPrecisionMode::Exl3) {
             w8a8_ws_tensor = cuda::DeviceTensor::allocate(
                 scratch_pool, safetensors::DType::U8,
@@ -1300,10 +1360,11 @@ std::vector<std::size_t> build_weight_pool_capacities(const Layer0Config& cfg) {
     const bool use_zankich = (cfg.precision_mode == LayerPrecisionMode::ZankichQuantized);
     const bool use_exl3 = (cfg.precision_mode == LayerPrecisionMode::Exl3);
 
-    std::unique_ptr<CheckpointStore> store;
-    if (use_exl3) {
-        store = std::make_unique<CheckpointStore>(cfg.checkpoint_dir, cfg.shard_files);
+    std::unique_ptr<CheckpointStore> owned_store;
+    if (use_exl3 && !cfg.checkpoint_store) {
+        owned_store = std::make_unique<CheckpointStore>(cfg.checkpoint_dir, cfg.shard_files);
     }
+    const CheckpointStore* store = cfg.checkpoint_store ? cfg.checkpoint_store.get() : owned_store.get();
 
     std::vector<std::size_t> caps;
     caps.reserve(64 + static_cast<std::size_t>(cfg.num_experts) * 6);
@@ -1312,7 +1373,7 @@ std::vector<std::size_t> build_weight_pool_capacities(const Layer0Config& cfg) {
         caps, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
         cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size,
         cfg.precision_mode, cfg.cpu_exl3_experts, cfg.cpu_exl3_expert_ids,
-        store.get(), cfg.layer_idx);
+        store, cfg.layer_idx);
 
     // GDN linear projections.
     if (use_exl3) {
@@ -1428,9 +1489,13 @@ Qwen38FlashNextLayer0::Qwen38FlashNextLayer0(Layer0Config config)
 Qwen38FlashNextLayer0::Qwen38FlashNextLayer0(Layer0Config config,
                                              std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm)
     : config_(std::move(config)),
-      weight_pool_(config_.device_id, build_weight_pool_capacities(config_)),
-      scratch_pool_(config_.device_id, build_scratch_pool_capacities(config_)),
-      state_pool_(config_.device_id, build_state_pool_capacities(config_)) {
+      weight_pool_(config_.shared_weight_pool ? *config_.shared_weight_pool
+                                             : cuda::DeviceBufferPool(config_.device_id, build_weight_pool_capacities(config_))),
+      scratch_pool_(config_.shared_scratch_pool ? *config_.shared_scratch_pool
+                                                : cuda::DeviceBufferPool(config_.device_id, build_scratch_pool_capacities(config_))),
+      state_pool_(config_.device_id, build_state_pool_capacities(config_)),
+      shared_gemm_(shared_gemm ? std::move(shared_gemm)
+                               : std::make_shared<cuda::CublasBf16Gemm>(config_.device_id, kBf16GemmWorkspaceBytes)) {
     if (config_.tp_size != 1 || config_.tp_rank != 0) {
         throw std::invalid_argument(
             "Current single-layer milestone validates tp_size == 1 (TP=2 cross-device collectives are reserved)");
@@ -1439,16 +1504,20 @@ Qwen38FlashNextLayer0::Qwen38FlashNextLayer0(Layer0Config config,
         config_.effective_max_forward_seq_len() <= 0 || config_.max_state_slots <= 0) {
         throw std::invalid_argument("Layer0Config max_batch_size, max_seq_len, and state slots must be positive");
     }
-    impl_ = std::make_unique<Impl>(config_, weight_pool_, scratch_pool_, std::move(shared_gemm));
+    impl_ = std::make_unique<Impl>(config_, weight_pool_, scratch_pool_, shared_gemm_);
 }
 
 Qwen38FlashNextLayer0::~Qwen38FlashNextLayer0() = default;
 
 void Qwen38FlashNextLayer0::load() {
     cuda::DeviceGuard guard(config_.device_id);
+    if (!impl_) impl_ = std::make_unique<Impl>(config_, weight_pool_, scratch_pool_, shared_gemm_);
+    if (impl_->loaded) return;
     cuda::CudaStream load_stream(config_.device_id);
 
-    const CheckpointStore store(config_.checkpoint_dir, config_.shard_files);
+    std::unique_ptr<CheckpointStore> owned_store;
+    if (!config_.checkpoint_store) owned_store = std::make_unique<CheckpointStore>(config_.checkpoint_dir, config_.shard_files);
+    const CheckpointStore& store = config_.checkpoint_store ? *config_.checkpoint_store : *owned_store;
     const int L = config_.layer_idx;
     const int H = config_.hidden_size;
     const int key_dim = config_.linear_num_key_heads * config_.linear_key_head_dim;
@@ -1510,6 +1579,7 @@ void Qwen38FlashNextLayer0::load() {
         impl_->moe);
     impl_->gpu_routed_expert_bytes = impl_->moe.stats().gpu_compressed_bytes;
 
+    if (!impl_->gdn_mixed_qkv) {
     // Preallocate bounded activation/intermediate scratch for max_tokens = max_batch_size * effective_max_forward_seq_len.
     const int M = config_.max_batch_size * config_.effective_max_forward_seq_len();
     allocate_common_hc_moe_scratch(
@@ -1545,9 +1615,29 @@ void Qwen38FlashNextLayer0::load() {
         impl_->exl3_lin_split_c_f32 = cuda::DeviceTensor::allocate(
             scratch_pool_, safetensors::DType::F32, {static_cast<std::int64_t>(split_c_elems)});
     }
+    }
 
     cuda::cuda_check(cudaStreamSynchronize(load_stream.get()), "finish GDN layer load");
     impl_->loaded = true;
+}
+
+void Qwen38FlashNextLayer0::release_execution_buffers() {
+    if (!impl_ || !impl_->loaded) return;
+    impl_->attn_hc = {};
+    impl_->mlp_hc = {};
+    impl_->in_proj_qkv = {};
+    impl_->in_proj_z = {};
+    impl_->out_proj = {};
+    impl_->in_proj_b_w = {};
+    impl_->in_proj_a_w = {};
+    impl_->conv1d_w = {};
+    impl_->dt_bias = {};
+    impl_->a_log = {};
+    impl_->gdn_norm_w = {};
+    impl_->moe_weights = {};
+    impl_->moe.begin_layer_reload();
+    impl_->gpu_routed_expert_bytes = 0;
+    impl_->loaded = false;
 }
 
 GdnLayerState Qwen38FlashNextLayer0::create_state(int batch_size) const {
@@ -1575,7 +1665,8 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
                                     int seq_len,
                                     GdnLayerState& state,
                                     const std::uint8_t* conv_mask_u8,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream,
+                                    Qwen38FlashNextLayer0Captures* captures) {
     if (!impl_->loaded) {
         throw std::logic_error("Qwen38FlashNextLayer0::forward called before load()");
     }
@@ -1598,6 +1689,11 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
     // 1. Attn Hyper-Connection pre-mix (4 streams * 2560 -> 2560 mixed input + inject weights)
     run_hc_pre(*impl_->bf16_gemm, impl_->attn_hc, impl_->hc_s, input_hyper_bf16, m,
                config_.hc_count, H, config_.hc_lowrank, config_.rms_norm_eps, stream);
+    if (captures && captures->attn_hc_input_bf16) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->attn_hc_input_bf16, impl_->hc_s.branch_in.data(),
+            static_cast<std::size_t>(m) * H * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToDevice, stream), "capture Layer 0 attention HC input");
+    }
 
     if (conv_mask_u8 != nullptr) {
         cuda::apply_padding_mask_bf16(impl_->hc_s.branch_in.data(), conv_mask_u8, m, H, stream);
@@ -1674,6 +1770,11 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.rms_norm_eps,
         stream);
     run_linear_weight(impl_->out_proj, impl_->gdn_normed_out, impl_->hc_s.branch_out, m, lin_scratch, stream);
+    if (captures && captures->gdn_output_bf16) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->gdn_output_bf16, impl_->hc_s.branch_out.data(),
+            static_cast<std::size_t>(m) * H * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToDevice, stream), "capture Layer 0 GDN output");
+    }
 
     // 3. Attn Hyper-Connection residual injection
     cuda::hc_residual_inject_bf16(
@@ -1685,9 +1786,19 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.hc_count,
         H,
         stream);
+    if (captures && captures->post_attn_streams_bf16) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->post_attn_streams_bf16, impl_->hc_s.hyper_mid.data(),
+            static_cast<std::size_t>(m) * config_.hc_count * H * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToDevice, stream), "capture post-attention streams");
+    }
     // 4. MLP Hyper-Connection pre-mix
     run_hc_pre(*impl_->bf16_gemm, impl_->mlp_hc, impl_->hc_s, impl_->hc_s.hyper_mid.data(), m,
                config_.hc_count, H, config_.hc_lowrank, config_.rms_norm_eps, stream);
+    if (captures && captures->mlp_hc_input_bf16) {
+        cuda::cuda_check(cudaMemcpyAsync(captures->mlp_hc_input_bf16, impl_->hc_s.branch_in.data(),
+            static_cast<std::size_t>(m) * H * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToDevice, stream), "capture Layer 0 MLP HC input");
+    }
 
     // 5. Sparse MoE Router + Routed Experts (GPU W4A16/BF16 + optional CPU EXL3) + Gated Shared Expert
     run_common_moe(
@@ -1701,7 +1812,8 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.num_experts,
         config_.num_experts_per_tok,
         config_.norm_topk_prob,
-        stream);
+        stream,
+        captures);
 
     // 6. MLP Hyper-Connection residual injection
     cuda::hc_residual_inject_bf16(
@@ -1759,7 +1871,8 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
               cfg.moe_intermediate_size,
               cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
               weight_pool,
-              scratch_pool) {}
+              scratch_pool,
+              cfg.shared_cpu_moe_workspace) {}
 
     int device = 0;
     bool loaded = false;
@@ -1831,10 +1944,11 @@ std::vector<std::size_t> build_full_attn_weight_pool_capacities(const FullAttent
         static_cast<std::size_t>(cfg.attn.indexer_num_heads + 1) * cfg.attn.indexer_head_dim;
     const bool use_exl3 = (cfg.precision_mode == LayerPrecisionMode::Exl3);
 
-    std::unique_ptr<CheckpointStore> store;
-    if (use_exl3) {
-        store = std::make_unique<CheckpointStore>(cfg.checkpoint_dir, cfg.shard_files);
+    std::unique_ptr<CheckpointStore> owned_store;
+    if (use_exl3 && !cfg.checkpoint_store) {
+        owned_store = std::make_unique<CheckpointStore>(cfg.checkpoint_dir, cfg.shard_files);
     }
+    const CheckpointStore* store = cfg.checkpoint_store ? cfg.checkpoint_store.get() : owned_store.get();
 
     std::vector<std::size_t> caps;
     caps.reserve(64 + static_cast<std::size_t>(cfg.num_experts) * 6);
@@ -1843,7 +1957,7 @@ std::vector<std::size_t> build_full_attn_weight_pool_capacities(const FullAttent
         caps, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
         cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size,
         cfg.precision_mode, cfg.cpu_exl3_experts, cfg.cpu_exl3_expert_ids,
-        store.get(), cfg.layer_idx);
+        store, cfg.layer_idx);
 
     // Self-attention + indexer weights (5 linear projections + 4 norm tensors).
     if (use_exl3) {
@@ -1943,6 +2057,321 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
 
 }  // namespace
 
+Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footprints(
+    const MultiLayerConfig& config) {
+    if (!config.checkpoint_store || config.num_layers <= 0 || config.start_layer < 0 ||
+        config.start_layer + config.num_layers > 48) {
+        throw std::invalid_argument("text layer footprint config requires a checkpoint store and valid layer range");
+    }
+    Qwen38FlashNextTextLayerFootprints result;
+    result.weight_bytes.reserve(static_cast<std::size_t>(config.num_layers));
+    result.context_bytes.reserve(static_cast<std::size_t>(config.num_layers));
+    result.weight_pool_capacities.reserve(static_cast<std::size_t>(config.num_layers));
+    const std::size_t per_layer_activation =
+        static_cast<std::size_t>(config.max_batch_size) *
+        static_cast<std::size_t>(config.effective_max_forward_seq_len()) *
+        static_cast<std::size_t>(config.hc_count) * static_cast<std::size_t>(config.hidden_size) *
+        sizeof(std::uint16_t) * 2;
+    auto sum = [](const std::vector<std::size_t>& caps) {
+        std::size_t total = 0;
+        for (const auto cap : caps) {
+            if (cap > std::numeric_limits<std::size_t>::max() - total) {
+                throw std::overflow_error("text layer footprint overflows size_t");
+            }
+            total += cap;
+        }
+        return total;
+    };
+    for (int layer = config.start_layer; layer < config.start_layer + config.num_layers; ++layer) {
+        if (config.layer_kind(layer) == LayerKind::Gdn) {
+            Layer0Config c;
+            c.checkpoint_dir = config.checkpoint_dir;
+            c.shard_files = config.shard_files;
+            c.checkpoint_store = config.checkpoint_store;
+            c.precision_mode = config.precision_mode;
+            c.device_id = config.device_id;
+            c.max_batch_size = config.max_batch_size;
+            c.max_seq_len = config.max_seq_len;
+            c.max_forward_seq_len = config.effective_max_forward_seq_len();
+            c.max_state_slots = config.max_state_slots;
+            c.tp_rank = config.tp_rank;
+            c.tp_size = config.tp_size;
+            c.layer_idx = layer;
+            c.hidden_size = config.hidden_size;
+            c.hc_count = config.hc_count;
+            c.hc_lowrank = config.hc_lowrank;
+            c.rms_norm_eps = config.rms_norm_eps;
+            c.linear_conv_kernel_dim = config.linear_conv_kernel_dim;
+            c.linear_num_key_heads = config.linear_num_key_heads;
+            c.linear_key_head_dim = config.linear_key_head_dim;
+            c.linear_num_value_heads = config.linear_num_value_heads;
+            c.linear_value_head_dim = config.linear_value_head_dim;
+            c.num_experts = config.num_experts;
+            c.num_experts_per_tok = config.num_experts_per_tok;
+            c.norm_topk_prob = config.norm_topk_prob;
+            c.moe_intermediate_size = config.moe_intermediate_size;
+            c.shared_expert_intermediate_size = config.shared_expert_intermediate_size;
+            if (auto it = config.cpu_exl3_expert_ids_by_layer.find(layer); it != config.cpu_exl3_expert_ids_by_layer.end()) c.cpu_exl3_expert_ids = it->second;
+            if (auto it = config.cpu_exl3_experts_by_layer.find(layer); it != config.cpu_exl3_experts_by_layer.end()) c.cpu_exl3_experts = it->second;
+            auto weights = build_weight_pool_capacities(c);
+            std::sort(weights.begin(), weights.end(), std::greater<>());
+            result.weight_bytes.push_back(sum(weights));
+            result.weight_pool_capacities.push_back(std::move(weights));
+            auto context = build_scratch_pool_capacities(c);
+            const auto state = build_state_pool_capacities(c);
+            context.insert(context.end(), state.begin(), state.end());
+            result.context_bytes.push_back(sum(context) + per_layer_activation);
+        } else {
+            FullAttentionConfig c;
+            c.checkpoint_dir = config.checkpoint_dir;
+            c.shard_files = config.shard_files;
+            c.checkpoint_store = config.checkpoint_store;
+            c.precision_mode = config.precision_mode;
+            c.device_id = config.device_id;
+            c.max_batch_size = config.max_batch_size;
+            c.max_seq_len = config.max_seq_len;
+            c.max_forward_seq_len = config.effective_max_forward_seq_len();
+            c.max_state_slots = config.max_state_slots;
+            c.tp_rank = config.tp_rank;
+            c.tp_size = config.tp_size;
+            c.layer_idx = layer;
+            c.hidden_size = config.hidden_size;
+            c.hc_count = config.hc_count;
+            c.hc_lowrank = config.hc_lowrank;
+            c.rms_norm_eps = config.rms_norm_eps;
+            c.attn = config.attn;
+            c.attn.hidden_size = config.hidden_size;
+            c.num_experts = config.num_experts;
+            c.num_experts_per_tok = config.num_experts_per_tok;
+            c.norm_topk_prob = config.norm_topk_prob;
+            c.moe_intermediate_size = config.moe_intermediate_size;
+            c.shared_expert_intermediate_size = config.shared_expert_intermediate_size;
+            if (auto it = config.cpu_exl3_expert_ids_by_layer.find(layer); it != config.cpu_exl3_expert_ids_by_layer.end()) c.cpu_exl3_expert_ids = it->second;
+            if (auto it = config.cpu_exl3_experts_by_layer.find(layer); it != config.cpu_exl3_experts_by_layer.end()) c.cpu_exl3_experts = it->second;
+            auto weights = build_full_attn_weight_pool_capacities(c);
+            std::sort(weights.begin(), weights.end(), std::greater<>());
+            result.weight_bytes.push_back(sum(weights));
+            result.weight_pool_capacities.push_back(std::move(weights));
+            auto context = build_full_attn_scratch_pool_capacities(c);
+            const auto state = build_full_attn_state_pool_capacities(c);
+            context.insert(context.end(), state.begin(), state.end());
+            result.context_bytes.push_back(sum(context) + per_layer_activation);
+        }
+    }
+    return result;
+}
+
+Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
+    const MultiLayerConfig& config) {
+    cuda::DeviceGuard allocation_device_guard(config.device_id);
+    if (!config.checkpoint_store || config.num_layers <= 0 || config.start_layer < 0 ||
+        config.start_layer + config.num_layers > 48) {
+        throw std::invalid_argument("text layer pool config requires a checkpoint store and valid layer range");
+    }
+    std::vector<std::vector<std::size_t>> per_layer;
+    per_layer.reserve(static_cast<std::size_t>(config.num_layers));
+    std::size_t future_context_bytes = 0;
+    const std::size_t forward_tokens = static_cast<std::size_t>(config.max_batch_size) *
+        static_cast<std::size_t>(config.effective_max_forward_seq_len());
+    const std::size_t inter_layer_bytes = 2 * forward_tokens *
+        static_cast<std::size_t>(config.hc_count) * static_cast<std::size_t>(config.hidden_size) *
+        sizeof(std::uint16_t);
+    auto reserve_future_context_bytes = [&](const std::vector<std::size_t>& scratch_caps,
+                                            const std::vector<std::size_t>& state_caps) {
+        for (const auto cap : scratch_caps) {
+            if (cap > std::numeric_limits<std::size_t>::max() - future_context_bytes) {
+                throw std::overflow_error("future layer scratch reservation overflows size_t");
+            }
+            future_context_bytes += cap;
+        }
+        for (const auto cap : state_caps) {
+            if (cap > std::numeric_limits<std::size_t>::max() - future_context_bytes) {
+                throw std::overflow_error("future layer state reservation overflows size_t");
+            }
+            future_context_bytes += cap;
+        }
+        if (inter_layer_bytes > std::numeric_limits<std::size_t>::max() - future_context_bytes) {
+            throw std::overflow_error("future inter-layer reservation overflows size_t");
+        }
+        future_context_bytes += inter_layer_bytes;
+    };
+    for (int layer = config.start_layer; layer < config.start_layer + config.num_layers; ++layer) {
+        if (config.layer_kind(layer) == LayerKind::Gdn) {
+            Layer0Config c;
+            c.checkpoint_dir = config.checkpoint_dir;
+            c.shard_files = config.shard_files;
+            c.checkpoint_store = config.checkpoint_store;
+            c.precision_mode = config.precision_mode;
+            c.device_id = config.device_id;
+            c.max_batch_size = config.max_batch_size;
+            c.max_seq_len = config.max_seq_len;
+            c.max_forward_seq_len = config.effective_max_forward_seq_len();
+            c.max_state_slots = config.max_state_slots;
+            c.tp_rank = config.tp_rank;
+            c.tp_size = config.tp_size;
+            c.layer_idx = layer;
+            c.hidden_size = config.hidden_size;
+            c.hc_count = config.hc_count;
+            c.hc_lowrank = config.hc_lowrank;
+            c.rms_norm_eps = config.rms_norm_eps;
+            c.linear_conv_kernel_dim = config.linear_conv_kernel_dim;
+            c.linear_num_key_heads = config.linear_num_key_heads;
+            c.linear_key_head_dim = config.linear_key_head_dim;
+            c.linear_num_value_heads = config.linear_num_value_heads;
+            c.linear_value_head_dim = config.linear_value_head_dim;
+            c.num_experts = config.num_experts;
+            c.num_experts_per_tok = config.num_experts_per_tok;
+            c.norm_topk_prob = config.norm_topk_prob;
+            c.moe_intermediate_size = config.moe_intermediate_size;
+            c.shared_expert_intermediate_size = config.shared_expert_intermediate_size;
+            if (auto it = config.cpu_exl3_expert_ids_by_layer.find(layer); it != config.cpu_exl3_expert_ids_by_layer.end()) c.cpu_exl3_expert_ids = it->second;
+            if (auto it = config.cpu_exl3_experts_by_layer.find(layer); it != config.cpu_exl3_experts_by_layer.end()) c.cpu_exl3_experts = it->second;
+            per_layer.push_back(build_weight_pool_capacities(c));
+            reserve_future_context_bytes(build_scratch_pool_capacities(c), build_state_pool_capacities(c));
+        } else {
+            FullAttentionConfig c;
+            c.checkpoint_dir = config.checkpoint_dir;
+            c.shard_files = config.shard_files;
+            c.checkpoint_store = config.checkpoint_store;
+            c.precision_mode = config.precision_mode;
+            c.device_id = config.device_id;
+            c.max_batch_size = config.max_batch_size;
+            c.max_seq_len = config.max_seq_len;
+            c.max_forward_seq_len = config.effective_max_forward_seq_len();
+            c.max_state_slots = config.max_state_slots;
+            c.tp_rank = config.tp_rank;
+            c.tp_size = config.tp_size;
+            c.layer_idx = layer;
+            c.hidden_size = config.hidden_size;
+            c.hc_count = config.hc_count;
+            c.hc_lowrank = config.hc_lowrank;
+            c.rms_norm_eps = config.rms_norm_eps;
+            c.attn = config.attn;
+            c.attn.hidden_size = config.hidden_size;
+            c.num_experts = config.num_experts;
+            c.num_experts_per_tok = config.num_experts_per_tok;
+            c.norm_topk_prob = config.norm_topk_prob;
+            c.moe_intermediate_size = config.moe_intermediate_size;
+            c.shared_expert_intermediate_size = config.shared_expert_intermediate_size;
+            if (auto it = config.cpu_exl3_expert_ids_by_layer.find(layer); it != config.cpu_exl3_expert_ids_by_layer.end()) c.cpu_exl3_expert_ids = it->second;
+            if (auto it = config.cpu_exl3_experts_by_layer.find(layer); it != config.cpu_exl3_experts_by_layer.end()) c.cpu_exl3_experts = it->second;
+            per_layer.push_back(build_full_attn_weight_pool_capacities(c));
+            reserve_future_context_bytes(build_full_attn_scratch_pool_capacities(c),
+                                         build_full_attn_state_pool_capacities(c));
+        }
+    }
+    std::size_t max_count = 0;
+    for (auto& caps : per_layer) {
+        std::sort(caps.begin(), caps.end(), [](std::size_t a, std::size_t b) { return a > b; });
+        max_count = std::max(max_count, caps.size());
+    }
+    std::vector<std::size_t> active_caps(max_count, 0);
+    const bool consider_layer0_resident = config.start_layer == 0 && config.num_layers == 48;
+    for (std::size_t layer = consider_layer0_resident ? 1u : 0u; layer < per_layer.size(); ++layer) {
+        for (std::size_t i = 0; i < per_layer[layer].size(); ++i) {
+            active_caps[i] = std::max(active_caps[i], per_layer[layer][i]);
+        }
+    }
+    std::vector<std::size_t> shared_caps = active_caps;
+    std::vector<std::size_t> max_all_caps = active_caps;
+    if (consider_layer0_resident) {
+        max_all_caps.resize(std::max(max_all_caps.size(), per_layer.front().size()), 0);
+        for (std::size_t i = 0; i < per_layer.front().size(); ++i) {
+            max_all_caps[i] = std::max(max_all_caps[i], per_layer.front()[i]);
+        }
+    }
+    constexpr std::size_t kResidentSafetyMarginBytes = 1536ull * 1024ull * 1024ull;
+    if (kResidentSafetyMarginBytes > std::numeric_limits<std::size_t>::max() - future_context_bytes) {
+        throw std::overflow_error("resident VRAM safety margin overflows size_t");
+    }
+    const std::size_t future_context_reserve = future_context_bytes + kResidentSafetyMarginBytes;
+    bool layer0_resident = false;
+    if (consider_layer0_resident) {
+        shared_caps.insert(shared_caps.end(), per_layer.front().begin(), per_layer.front().end());
+        std::size_t requested_bytes = 0;
+        for (const auto bytes : shared_caps) {
+            if (bytes > std::numeric_limits<std::size_t>::max() - requested_bytes) {
+                throw std::overflow_error("shared layer pool size overflows size_t");
+            }
+            requested_bytes += bytes;
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        cuda::cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "read VRAM before layer pool allocation");
+        if (requested_bytes <= free_bytes && free_bytes - requested_bytes >= future_context_reserve) {
+            layer0_resident = true;
+        } else {
+            shared_caps = std::move(max_all_caps);
+        }
+    }
+    Qwen38FlashNextTextLayerPools pools;
+    std::size_t shared_bytes = 0;
+    for (const auto bytes : shared_caps) shared_bytes += bytes;
+    try {
+        pools.weight_pool = std::make_shared<cuda::DeviceBufferPool>(config.device_id, shared_caps);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("transient EXL3 pool allocation on device " + std::to_string(config.device_id) +
+            " for layer range " + std::to_string(config.start_layer) + "-" +
+            std::to_string(config.start_layer + config.num_layers - 1) + " (" +
+            std::to_string(shared_bytes) + " bytes): " + e.what());
+    }
+    pools.layer0_resident = layer0_resident;
+    pools.resident_layer_pools.resize(static_cast<std::size_t>(config.start_layer + config.num_layers));
+
+    // The transient pool keeps one nonresident layer at a time. Reserve the
+    // exact scratch/state/inter-layer capacity that the 48 contexts will
+    // allocate after this factory returns, plus a fixed safety margin.
+    std::vector<std::pair<std::size_t, std::size_t>> candidates;
+    candidates.reserve(per_layer.size());
+    for (std::size_t local = 0; local < per_layer.size(); ++local) {
+        const int layer_idx = config.start_layer + static_cast<int>(local);
+        if (layer_idx == 0 && layer0_resident) continue;
+        std::size_t bytes = 0;
+        for (const auto cap : per_layer[local]) {
+            if (cap > std::numeric_limits<std::size_t>::max() - bytes) {
+                throw std::overflow_error("resident layer pool size overflows size_t");
+            }
+            bytes += cap;
+        }
+        candidates.emplace_back(bytes, local);
+    }
+    // The complete text runtime assigns contiguous transformer ranges. Keep resident
+    // layers contiguous from the execution edge of each range; layers beyond the
+    // available budget use the bounded transient pool on their assigned device.
+    if (config.start_layer == 0 && config.num_layers == 48) {
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+    } else if (config.start_layer + config.num_layers == 48) {
+        std::reverse(candidates.begin(), candidates.end());
+    }
+    std::size_t free_after_transient = 0, total_after_transient = 0;
+    cuda::cuda_check(cudaMemGetInfo(&free_after_transient, &total_after_transient),
+                     "read VRAM after transient layer pool allocation");
+    std::size_t resident_budget = free_after_transient > future_context_reserve
+        ? free_after_transient - future_context_reserve : 0;
+    for (const auto [bytes, local] : candidates) {
+        if (bytes == 0) continue;
+        if (bytes > resident_budget) break;
+        std::size_t free_now = 0, total_now = 0;
+        cuda::cuda_check(cudaMemGetInfo(&free_now, &total_now), "recheck live VRAM before resident layer pool");
+        if (free_now < bytes || free_now - bytes < future_context_reserve) break;
+        const int layer_idx = config.start_layer + static_cast<int>(local);
+        try {
+            pools.resident_layer_pools[static_cast<std::size_t>(layer_idx)] =
+                std::make_shared<cuda::DeviceBufferPool>(config.device_id, per_layer[local]);
+        } catch (const std::exception& e) {
+            std::size_t free_now = 0, total_now = 0;
+            cuda::cuda_check(cudaMemGetInfo(&free_now, &total_now), "query VRAM after resident allocation failure");
+            throw std::runtime_error("resident EXL3 pool allocation on device " + std::to_string(config.device_id) +
+                " for layer " + std::to_string(layer_idx) + " (" + std::to_string(bytes) +
+                " bytes, remaining budget " + std::to_string(resident_budget) + ", actual free " +
+                std::to_string(free_now) + "): " + e.what());
+        }
+        resident_budget -= bytes;
+    }
+    return pools;
+}
+
 Qwen38FlashNextFullAttentionLayer::Qwen38FlashNextFullAttentionLayer(FullAttentionConfig config)
     : Qwen38FlashNextFullAttentionLayer(std::move(config), nullptr) {}
 
@@ -1950,9 +2379,13 @@ Qwen38FlashNextFullAttentionLayer::Qwen38FlashNextFullAttentionLayer(
     FullAttentionConfig config,
     std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm)
     : config_(std::move(config)),
-      weight_pool_(config_.device_id, build_full_attn_weight_pool_capacities(config_)),
-      scratch_pool_(config_.device_id, build_full_attn_scratch_pool_capacities(config_)),
-      state_pool_(config_.device_id, build_full_attn_state_pool_capacities(config_)) {
+      weight_pool_(config_.shared_weight_pool ? *config_.shared_weight_pool
+                                             : cuda::DeviceBufferPool(config_.device_id, build_full_attn_weight_pool_capacities(config_))),
+      scratch_pool_(config_.shared_scratch_pool ? *config_.shared_scratch_pool
+                                                : cuda::DeviceBufferPool(config_.device_id, build_full_attn_scratch_pool_capacities(config_))),
+      state_pool_(config_.device_id, build_full_attn_state_pool_capacities(config_)),
+      shared_gemm_(shared_gemm ? std::move(shared_gemm)
+                               : std::make_shared<cuda::CublasBf16Gemm>(config_.device_id, 0ull)) {
     if (config_.tp_size != 1 || config_.tp_rank != 0) {
         throw std::invalid_argument(
             "Current single-layer milestone validates tp_size == 1 (TP=2 cross-device collectives are reserved)");
@@ -1964,16 +2397,20 @@ Qwen38FlashNextFullAttentionLayer::Qwen38FlashNextFullAttentionLayer(
     if (config_.attn.hidden_size != config_.hidden_size) {
         config_.attn.hidden_size = config_.hidden_size;
     }
-    impl_ = std::make_unique<Impl>(config_, weight_pool_, scratch_pool_, std::move(shared_gemm));
+    impl_ = std::make_unique<Impl>(config_, weight_pool_, scratch_pool_, shared_gemm_);
 }
 
 Qwen38FlashNextFullAttentionLayer::~Qwen38FlashNextFullAttentionLayer() = default;
 
 void Qwen38FlashNextFullAttentionLayer::load() {
     cuda::DeviceGuard guard(config_.device_id);
+    if (!impl_) impl_ = std::make_unique<Impl>(config_, weight_pool_, scratch_pool_, shared_gemm_);
+    if (impl_->loaded) return;
     cuda::CudaStream load_stream(config_.device_id);
 
-    const CheckpointStore store(config_.checkpoint_dir, config_.shard_files);
+    std::unique_ptr<CheckpointStore> owned_store;
+    if (!config_.checkpoint_store) owned_store = std::make_unique<CheckpointStore>(config_.checkpoint_dir, config_.shard_files);
+    const CheckpointStore& store = config_.checkpoint_store ? *config_.checkpoint_store : *owned_store;
     const int L = config_.layer_idx;
     const int H = config_.hidden_size;
     const int q_dim = config_.attn.num_attention_heads * config_.attn.head_dim;
@@ -2041,6 +2478,7 @@ void Qwen38FlashNextFullAttentionLayer::load() {
     const int max_blocks = std::max(1, S / config_.attn.indexer_block_size);
     const int max_selected = config_.attn.max_selected_tokens();
 
+    if (!impl_->q_proj_out) {
     allocate_common_hc_moe_scratch(
         scratch_pool_, impl_->hc_s, impl_->moe_s,
         M, H, config_.hc_count, config_.hc_lowrank,
@@ -2075,9 +2513,29 @@ void Qwen38FlashNextFullAttentionLayer::load() {
         impl_->exl3_lin_split_c_f32 = cuda::DeviceTensor::allocate(
             scratch_pool_, safetensors::DType::F32, {static_cast<std::int64_t>(split_c_elems)});
     }
+    }
 
     cuda::cuda_check(cudaStreamSynchronize(load_stream.get()), "finish Full Attention layer load");
     impl_->loaded = true;
+}
+
+void Qwen38FlashNextFullAttentionLayer::release_execution_buffers() {
+    if (!impl_ || !impl_->loaded) return;
+    impl_->attn_hc = {};
+    impl_->mlp_hc = {};
+    impl_->q_proj = {};
+    impl_->k_proj = {};
+    impl_->v_proj = {};
+    impl_->o_proj = {};
+    impl_->q_norm_w = {};
+    impl_->k_norm_w = {};
+    impl_->idx_qk_proj = {};
+    impl_->idx_q_norm_w = {};
+    impl_->idx_k_norm_w = {};
+    impl_->moe_weights = {};
+    impl_->moe.begin_layer_reload();
+    impl_->gpu_routed_expert_bytes = 0;
+    impl_->loaded = false;
 }
 
 QsaLayerState Qwen38FlashNextFullAttentionLayer::create_state(int batch_size) const {
@@ -2403,6 +2861,10 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 Layer0Config lcfg;
                 lcfg.checkpoint_dir = cfg.checkpoint_dir;
                 lcfg.shard_files = cfg.shard_files;
+                lcfg.checkpoint_store = cfg.checkpoint_store;
+                lcfg.shared_weight_pool = cfg.shared_weight_pool;
+                lcfg.shared_scratch_pool = cfg.shared_scratch_pool;
+                lcfg.shared_cpu_moe_workspace = cfg.shared_cpu_moe_workspace;
                 lcfg.precision_mode = cfg.precision_mode;
                 lcfg.cpu_exl3_experts = std::move(cpu_files);
                 lcfg.cpu_exl3_expert_ids = std::move(cpu_ids);
@@ -2433,6 +2895,10 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 FullAttentionConfig acfg;
                 acfg.checkpoint_dir = cfg.checkpoint_dir;
                 acfg.shard_files = cfg.shard_files;
+                acfg.checkpoint_store = cfg.checkpoint_store;
+                acfg.shared_weight_pool = cfg.shared_weight_pool;
+                acfg.shared_scratch_pool = cfg.shared_scratch_pool;
+                acfg.shared_cpu_moe_workspace = cfg.shared_cpu_moe_workspace;
                 acfg.precision_mode = cfg.precision_mode;
                 acfg.cpu_exl3_experts = std::move(cpu_files);
                 acfg.cpu_exl3_expert_ids = std::move(cpu_ids);
@@ -2510,6 +2976,15 @@ void Qwen38FlashNextMultiLayer::load() {
     impl_->loaded = true;
 }
 
+void Qwen38FlashNextMultiLayer::release_execution_buffers() {
+    cuda::DeviceGuard guard(config_.device_id);
+    for (auto& slot : impl_->layers) {
+        if (slot.kind == LayerKind::Gdn) slot.gdn->release_execution_buffers();
+        else slot.qsa->release_execution_buffers();
+    }
+    impl_->loaded = false;
+}
+
 MultiLayerState Qwen38FlashNextMultiLayer::create_state(int batch_size) const {
     if (batch_size <= 0 || batch_size > config_.max_batch_size) {
         throw std::invalid_argument("MultiLayerState::create_state: batch_size exceeds max_batch_size");
@@ -2540,7 +3015,8 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
                                         const std::uint8_t* valid_mask_u8,
                                         const std::int64_t* position_ids_3bt,
                                         cudaStream_t stream,
-                                        void* const* layer_outputs_dev) {
+                                        void* const* layer_outputs_dev,
+                                        Qwen38FlashNextLayer0Captures* layer0_captures) {
     if (!impl_->loaded) {
         throw std::logic_error("Qwen38FlashNextMultiLayer::forward called before load()");
     }
@@ -2573,7 +3049,8 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
         }
 
         if (slot.kind == LayerKind::Gdn) {
-            slot.gdn->forward(cur_in, cur_out, batch_size, seq_len, st.gdn, valid_mask_u8, stream);
+            slot.gdn->forward(cur_in, cur_out, batch_size, seq_len, st.gdn, valid_mask_u8, stream,
+                              slot.layer_idx == 0 ? layer0_captures : nullptr);
         } else {
             slot.qsa->forward(
                 cur_in, cur_out, batch_size, seq_len, st.qsa, valid_mask_u8, position_ids_3bt, stream);

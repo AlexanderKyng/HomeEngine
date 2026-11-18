@@ -47,6 +47,10 @@ struct Layer0Config {
     std::filesystem::path checkpoint_dir;
     // Optional explicit shard list (useful when a checkpoint directory has no index.json).
     std::vector<std::string> shard_files;
+    std::shared_ptr<const CheckpointStore> checkpoint_store;
+    std::shared_ptr<cuda::DeviceBufferPool> shared_weight_pool;
+    std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
+    std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
 
     // Optional per-expert CPU EXL3 overrides (expert_id -> EXL3 binary triplet files).
@@ -119,6 +123,20 @@ struct LayerMemoryReport {
     std::size_t cuda_vram_total_bytes = 0;
 };
 
+// Optional caller-owned BF16/F32/INT32 device buffers for Layer 0 parity diagnosis.
+// BF16 stage buffers hold M*hidden_size values except stream buffers, which hold
+// M*hc_count*hidden_size values; route buffers hold M*top_k values.
+struct Qwen38FlashNextLayer0Captures {
+    void* attn_hc_input_bf16 = nullptr;
+    void* gdn_output_bf16 = nullptr;
+    void* post_attn_streams_bf16 = nullptr;
+    void* mlp_hc_input_bf16 = nullptr;
+    void* router_logits_f32 = nullptr;
+    void* topk_ids_i32 = nullptr;
+    void* topk_weights_f32 = nullptr;
+    void* moe_output_bf16 = nullptr;
+};
+
 // Complete native runtime for Qwen3.8-Flash-Next Gated DeltaNet Transformer Layers (Layers 0, 1, 2, 4, ...)
 // (4-stream Hyper-Connections + Gated DeltaNet + Top-10 Routed MoE + Gated Shared Expert).
 class Qwen38FlashNextLayer0 {
@@ -131,6 +149,7 @@ public:
     Qwen38FlashNextLayer0& operator=(const Qwen38FlashNextLayer0&) = delete;
 
     void load();
+    void release_execution_buffers();
 
     [[nodiscard]] GdnLayerState create_state(int batch_size) const;
 
@@ -144,7 +163,8 @@ public:
                  int seq_len,
                  GdnLayerState& state,
                  const std::uint8_t* conv_mask_u8 = nullptr,
-                 cudaStream_t stream = nullptr);
+                 cudaStream_t stream = nullptr,
+                 Qwen38FlashNextLayer0Captures* captures = nullptr);
 
     [[nodiscard]] const Layer0Config& config() const noexcept { return config_; }
     [[nodiscard]] const MoeExecutionStats& moe_stats() const noexcept;
@@ -157,6 +177,7 @@ private:
     mutable cuda::DeviceBufferPool weight_pool_;
     mutable cuda::DeviceBufferPool scratch_pool_;
     mutable cuda::DeviceBufferPool state_pool_;
+    std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm_;
     std::unique_ptr<Impl> impl_;
 };
 
@@ -165,6 +186,10 @@ using Qwen38FlashNextGdnLayer = Qwen38FlashNextLayer0;
 struct FullAttentionConfig {
     std::filesystem::path checkpoint_dir;
     std::vector<std::string> shard_files;
+    std::shared_ptr<const CheckpointStore> checkpoint_store;
+    std::shared_ptr<cuda::DeviceBufferPool> shared_weight_pool;
+    std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
+    std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
 
     std::unordered_map<int, Exl3ExpertFiles> cpu_exl3_experts;
@@ -215,6 +240,7 @@ public:
     Qwen38FlashNextFullAttentionLayer& operator=(const Qwen38FlashNextFullAttentionLayer&) = delete;
 
     void load();
+    void release_execution_buffers();
 
     [[nodiscard]] QsaLayerState create_state(int batch_size) const;
 
@@ -243,6 +269,7 @@ private:
     mutable cuda::DeviceBufferPool weight_pool_;
     mutable cuda::DeviceBufferPool scratch_pool_;
     mutable cuda::DeviceBufferPool state_pool_;
+    std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm_;
     std::unique_ptr<Impl> impl_;
 };
 
@@ -254,6 +281,10 @@ enum class LayerKind : std::uint8_t {
 struct MultiLayerConfig {
     std::filesystem::path checkpoint_dir;
     std::vector<std::string> shard_files;
+    std::shared_ptr<const CheckpointStore> checkpoint_store;
+    std::shared_ptr<cuda::DeviceBufferPool> shared_weight_pool;
+    std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
+    std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
 
     int start_layer = 0;
@@ -350,6 +381,10 @@ public:
 
     void load();
 
+    // Release the active layer's leases so a bounded shared pool can be reused
+    // by the next layer context. The context, config, and persistent state live on.
+    void release_execution_buffers();
+
     [[nodiscard]] MultiLayerState create_state(int batch_size) const;
 
     void forward(const void* input_hyper_bf16,
@@ -360,7 +395,8 @@ public:
                  const std::uint8_t* valid_mask_u8 = nullptr,
                  const std::int64_t* position_ids_3bt = nullptr,
                  cudaStream_t stream = nullptr,
-                 void* const* layer_outputs_dev = nullptr);
+                 void* const* layer_outputs_dev = nullptr,
+                 Qwen38FlashNextLayer0Captures* layer0_captures = nullptr);
 
     [[nodiscard]] const MultiLayerConfig& config() const noexcept { return config_; }
     [[nodiscard]] LayerKind layer_kind(int offset) const;
@@ -373,6 +409,28 @@ private:
     MultiLayerConfig config_;
     std::unique_ptr<Impl> impl_;
 };
+
+struct Qwen38FlashNextTextLayerPools {
+    std::shared_ptr<cuda::DeviceBufferPool> weight_pool;
+    std::shared_ptr<cuda::DeviceBufferPool> scratch_pool;
+    std::vector<std::shared_ptr<cuda::DeviceBufferPool>> resident_layer_pools;
+    bool layer0_resident = false;
+};
+
+struct Qwen38FlashNextTextLayerFootprints {
+    std::vector<std::size_t> weight_bytes;
+    std::vector<std::size_t> context_bytes;
+    std::vector<std::vector<std::size_t>> weight_pool_capacities;
+};
+
+// Exact EXL3 pool and persistent scratch/state capacity estimates from checkpoint metadata.
+Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footprints(
+    const MultiLayerConfig& config);
+
+// Build one bounded set of weight/scratch buffers sized for the largest single
+// layer among the complete 48-layer text model.
+Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
+    const MultiLayerConfig& config);
 
 // Helper to load a single binary tensor file produced for EXL3 fixtures.
 std::vector<std::uint16_t> load_u16_binary_file(const std::filesystem::path& path);

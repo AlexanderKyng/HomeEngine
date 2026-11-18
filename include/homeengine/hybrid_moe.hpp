@@ -30,9 +30,10 @@ struct OwnedExl3Projection {
     int k = 0;
     int n = 0;
     int bpw = 0;
+    bool half_bpw = false;
 
     [[nodiscard]] cpu::Exl3ProjectionView view() const noexcept {
-        return cpu::Exl3ProjectionView{trellis.data(), suh.data(), svh.data(), k, n, bpw};
+        return cpu::Exl3ProjectionView{trellis.data(), suh.data(), svh.data(), k, n, bpw, half_bpw};
     }
 };
 
@@ -130,6 +131,21 @@ struct MoeExecutionStats {
     std::size_t cpu_compressed_bytes = 0;
     std::size_t gpu_compressed_bytes = 0;
     std::size_t cpu_workspace_bytes = 0;
+    std::size_t cpu_pinned_workspace_bytes = 0;
+};
+
+// CPU MoE scratch is shared by text-model layer contexts that execute serially.
+// Standalone layer users keep a private instance by default.
+struct HybridMoeWorkspace {
+    HybridMoeWorkspace(int max_tokens, int topk, int num_experts, int hidden_dim, int inter_dim);
+
+    cpu::Exl3CpuWorkspace cpu;
+    cuda::PinnedHostBuffer input_bf16;
+    cuda::PinnedHostBuffer cpu_topk_ids;
+    cuda::PinnedHostBuffer topk_weights_f32;
+    cuda::PinnedHostBuffer cpu_output_bf16;
+
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 };
 
 // Coordinates GPU routed experts (W4A16 or BF16), CPU EXL3->U8A8 AVX-512 VNNI
@@ -143,13 +159,17 @@ public:
                       int inter_dim,
                       int max_tokens,
                       cuda::DeviceBufferPool& weight_pool,
-                      cuda::DeviceBufferPool& scratch_pool);
+                      cuda::DeviceBufferPool& scratch_pool,
+                      std::shared_ptr<HybridMoeWorkspace> shared_workspace = {});
 
     void set_w4a16_expert(int expert_id, OwnedW4A16Expert expert);
     void set_bf16_expert(int expert_id, OwnedBf16Expert expert);
     void set_gpu_exl3_expert(int expert_id, OwnedGpuExl3Expert expert);
     void set_cpu_exl3_expert(int expert_id, OwnedExl3Expert expert);
     void enable_exl3_shared_expert();
+    [[nodiscard]] bool has_cpu_exl3_expert(int expert_id) const noexcept;
+    // Start reloading one layer's GPU-resident weights while retaining prepared CPU experts.
+    void begin_layer_reload();
 
     // Upload placement mask and expert pointer tables to GPU before forward().
     void finalize();
@@ -250,11 +270,7 @@ private:
     cuda::CudaEvent compute_ready_event_;
     cuda::CudaEvent d2h_done_event_;
     cuda::CudaEvent h2d_done_event_;
-    cuda::PinnedHostBuffer h_input_bf16_;
-    cuda::PinnedHostBuffer h_cpu_topk_ids_;
-    cuda::PinnedHostBuffer h_topk_weights_f32_;
-    cuda::PinnedHostBuffer h_cpu_output_bf16_;
-    cpu::Exl3CpuWorkspace cpu_workspace_;
+    std::shared_ptr<HybridMoeWorkspace> workspace_;
 
     MoeExecutionStats stats_{};
 };

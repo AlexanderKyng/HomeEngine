@@ -1,7 +1,9 @@
 #include "homeengine/hybrid_moe.hpp"
+#include "homeengine/runtime_profile.hpp"
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -90,6 +92,21 @@ void run_shared_expert(cuda::CublasBf16Gemm& bf16_gemm,
 
 }  // namespace
 
+HybridMoeWorkspace::HybridMoeWorkspace(
+    int max_tokens, int topk, int num_experts, int hidden_dim, int inter_dim)
+    : cpu(max_tokens, max_tokens * topk, num_experts, hidden_dim, inter_dim) {
+    const auto pairs = static_cast<std::size_t>(max_tokens) * topk;
+    input_bf16.reserve(static_cast<std::size_t>(max_tokens) * hidden_dim * sizeof(std::uint16_t));
+    cpu_topk_ids.reserve(pairs * sizeof(std::int32_t));
+    topk_weights_f32.reserve(pairs * sizeof(float));
+    cpu_output_bf16.reserve(static_cast<std::size_t>(max_tokens) * hidden_dim * sizeof(std::uint16_t));
+}
+
+std::size_t HybridMoeWorkspace::pinned_bytes() const noexcept {
+    return input_bf16.capacity_bytes() + cpu_topk_ids.capacity_bytes() +
+           topk_weights_f32.capacity_bytes() + cpu_output_bf16.capacity_bytes();
+}
+
 HybridMoeExecutor::HybridMoeExecutor(int device,
                                      int num_experts,
                                      int topk,
@@ -97,7 +114,8 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
                                      int inter_dim,
                                      int max_tokens,
                                      cuda::DeviceBufferPool& weight_pool,
-                                     cuda::DeviceBufferPool& scratch_pool)
+                                     cuda::DeviceBufferPool& scratch_pool,
+                                     std::shared_ptr<HybridMoeWorkspace> shared_workspace)
     : device_(device),
       num_experts_(num_experts),
       topk_(topk),
@@ -115,17 +133,19 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
       compute_ready_event_(device),
       d2h_done_event_(device),
       h2d_done_event_(device),
-      cpu_workspace_(max_tokens, max_tokens * topk, num_experts, hidden_dim, inter_dim) {
+      workspace_(shared_workspace ? std::move(shared_workspace)
+                                  : std::make_shared<HybridMoeWorkspace>(
+                                        max_tokens, topk, num_experts, hidden_dim, inter_dim)) {
     if (num_experts <= 0 || topk <= 0 || max_tokens <= 0) {
         throw std::invalid_argument("HybridMoeExecutor requires positive dimensions");
     }
-    d_residency_ = cuda::DeviceTensor::allocate(weight_pool, safetensors::DType::U8, {num_experts});
-    d_global_to_cpu_id_ = cuda::DeviceTensor::allocate(weight_pool, safetensors::DType::I32, {num_experts});
+    d_residency_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::U8, {num_experts});
+    d_global_to_cpu_id_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::I32, {num_experts});
     d_w4a16_table_ = cuda::DeviceTensor::allocate(
-        weight_pool, safetensors::DType::U8,
+        scratch_pool, safetensors::DType::U8,
         {static_cast<std::int64_t>(num_experts) * static_cast<std::int64_t>(sizeof(cuda::W4A16ExpertPtrs))});
     d_bf16_table_ = cuda::DeviceTensor::allocate(
-        weight_pool, safetensors::DType::U8,
+        scratch_pool, safetensors::DType::U8,
         {static_cast<std::int64_t>(num_experts) * static_cast<std::int64_t>(sizeof(cuda::Bf16ExpertPtrs))});
 
     const std::size_t pairs = static_cast<std::size_t>(max_tokens) * topk;
@@ -142,10 +162,8 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
     d_shared_out_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
     d_shared_gate_logit_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, 1});
 
-    h_input_bf16_.reserve(static_cast<std::size_t>(max_tokens) * hidden_dim * sizeof(std::uint16_t));
-    h_cpu_topk_ids_.reserve(pairs * sizeof(std::int32_t));
-    h_topk_weights_f32_.reserve(pairs * sizeof(float));
-    h_cpu_output_bf16_.reserve(static_cast<std::size_t>(max_tokens) * hidden_dim * sizeof(std::uint16_t));
+    stats_.cpu_workspace_bytes = workspace_->cpu.transient_bytes();
+    stats_.cpu_pinned_workspace_bytes = workspace_->pinned_bytes();
 }
 
 void HybridMoeExecutor::set_w4a16_expert(int expert_id, OwnedW4A16Expert expert) {
@@ -183,6 +201,30 @@ void HybridMoeExecutor::set_gpu_exl3_expert(int expert_id, OwnedGpuExl3Expert ex
 void HybridMoeExecutor::enable_exl3_shared_expert() {
     exl3_shared_expert_enabled_ = true;
     finalized_ = false;
+}
+
+bool HybridMoeExecutor::has_cpu_exl3_expert(int expert_id) const noexcept {
+    return expert_id >= 0 && expert_id < num_experts_ &&
+           residencies_[static_cast<std::size_t>(expert_id)] == ExpertResidency::CpuExl3;
+}
+
+void HybridMoeExecutor::begin_layer_reload() {
+    finalized_ = false;
+    has_w4a16_experts_ = false;
+    has_bf16_experts_ = false;
+    has_gpu_exl3_experts_ = false;
+    exl3_shared_expert_enabled_ = false;
+    uniform_gpu_exl3_gate_k2_ = 0;
+    uniform_gpu_exl3_up_k2_ = 0;
+    uniform_gpu_exl3_down_k2_ = 0;
+    stats_.gpu_compressed_bytes = 0;
+
+    for (auto& expert : w4a16_experts_) expert = OwnedW4A16Expert{};
+    for (auto& expert : bf16_experts_) expert = OwnedBf16Expert{};
+    for (auto& expert : gpu_exl3_experts_) expert = OwnedGpuExl3Expert{};
+    for (std::size_t i = 0; i < residencies_.size(); ++i) {
+        if (residencies_[i] != ExpertResidency::CpuExl3) residencies_[i] = ExpertResidency::Unassigned;
+    }
 }
 
 void HybridMoeExecutor::set_cpu_exl3_expert(int expert_id, OwnedExl3Expert expert) {
@@ -306,7 +348,7 @@ void HybridMoeExecutor::finalize() {
     if (has_gpu_exl3_experts_) {
         if (!d_gpu_exl3_table_) {
             d_gpu_exl3_table_ = cuda::DeviceTensor::allocate(
-                *weight_pool_, safetensors::DType::U8,
+                *scratch_pool_, safetensors::DType::U8,
                 {static_cast<std::int64_t>(num_experts_) * static_cast<std::int64_t>(sizeof(cuda::Exl3GpuExpertPtrs))});
         }
         cuda::cuda_check(cudaMemcpy(d_gpu_exl3_table_.data(), h_gpu_exl3.data(),
@@ -351,7 +393,8 @@ void HybridMoeExecutor::finalize() {
 
     stats_.cpu_compressed_bytes = cpu_bytes;
     stats_.gpu_compressed_bytes = gpu_bytes;
-    stats_.cpu_workspace_bytes = cpu_workspace_.transient_bytes();
+    stats_.cpu_workspace_bytes = workspace_->cpu.transient_bytes();
+    stats_.cpu_pinned_workspace_bytes = workspace_->pinned_bytes();
     finalized_ = true;
 }
 
@@ -487,7 +530,8 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
 
         stats_.forward_calls += 1;
         stats_.gpu_routed_slots += static_cast<std::uint64_t>(total_pairs);
-        stats_.cpu_workspace_bytes = cpu_workspace_.transient_bytes();
+        stats_.cpu_workspace_bytes = workspace_->cpu.transient_bytes();
+        stats_.cpu_pinned_workspace_bytes = workspace_->pinned_bytes();
         return;
     }
 
@@ -511,13 +555,13 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
     const std::size_t ids_bytes = static_cast<std::size_t>(total_pairs) * sizeof(std::int32_t);
     const std::size_t weights_bytes = static_cast<std::size_t>(total_pairs) * sizeof(float);
 
-    cuda::cuda_check(cudaMemcpyAsync(h_input_bf16_.data(), input_bf16, hidden_bytes,
+    cuda::cuda_check(cudaMemcpyAsync(workspace_->input_bf16.data(), input_bf16, hidden_bytes,
                                      cudaMemcpyDeviceToHost, transfer_stream_.get()),
                      "D2H MoE hidden input");
-    cuda::cuda_check(cudaMemcpyAsync(h_cpu_topk_ids_.data(), d_cpu_topk_ids_.data(), ids_bytes,
+    cuda::cuda_check(cudaMemcpyAsync(workspace_->cpu_topk_ids.data(), d_cpu_topk_ids_.data(), ids_bytes,
                                      cudaMemcpyDeviceToHost, transfer_stream_.get()),
                      "D2H MoE cpu_topk_ids");
-    cuda::cuda_check(cudaMemcpyAsync(h_topk_weights_f32_.data(), d_topk_weights_f32, weights_bytes,
+    cuda::cuda_check(cudaMemcpyAsync(workspace_->topk_weights_f32.data(), d_topk_weights_f32, weights_bytes,
                                      cudaMemcpyDeviceToHost, transfer_stream_.get()),
                      "D2H MoE topk_weights");
     d2h_done_event_.record(transfer_stream_.get());
@@ -534,7 +578,7 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
 
     d2h_done_event_.synchronize();
 
-    const auto* cpu_ids_host = h_cpu_topk_ids_.as<const std::int32_t>();
+    const auto* cpu_ids_host = workspace_->cpu_topk_ids.as<const std::int32_t>();
     std::uint64_t cpu_slots = 0;
     for (int i = 0; i < total_pairs; ++i) {
         if (cpu_ids_host[i] >= 0) {
@@ -543,26 +587,32 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
     }
 
     bool has_cpu_routed = false;
+    std::chrono::steady_clock::duration cpu_moe_duration{};
+    std::size_t cpu_moe_h2d_bytes = 0;
     if (cpu_slots > 0) {
+        const auto cpu_moe_start = std::chrono::steady_clock::now();
         cpu::exl3_u8a8_moe_forward_cpu(
-            h_input_bf16_.as<const std::uint16_t>(),
+            workspace_->input_bf16.as<const std::uint16_t>(),
             cpu_ids_host,
-            h_topk_weights_f32_.as<const float>(),
+            workspace_->topk_weights_f32.as<const float>(),
             num_tokens,
             topk_,
             cpu_exl3_views_,
-            cpu_workspace_,
-            h_cpu_output_bf16_.as<std::uint16_t>(),
+            workspace_->cpu,
+            workspace_->cpu_output_bf16.as<std::uint16_t>(),
             /*shared_gate_up_suh=*/false);
+        cpu_moe_duration = std::chrono::steady_clock::now() - cpu_moe_start;
 
-        cuda::cuda_check(cudaMemcpyAsync(d_routed_cpu_out_.data(), h_cpu_output_bf16_.data(),
+        cuda::cuda_check(cudaMemcpyAsync(d_routed_cpu_out_.data(), workspace_->cpu_output_bf16.data(),
                                          hidden_bytes, cudaMemcpyHostToDevice, transfer_stream_.get()),
                          "H2D MoE cpu output");
+        cpu_moe_h2d_bytes = hidden_bytes;
         h2d_done_event_.record(transfer_stream_.get());
         cuda::cuda_check(cudaStreamWaitEvent(compute_stream, h2d_done_event_.get(), 0),
                          "wait H2D MoE cpu output");
         has_cpu_routed = true;
     }
+    profile::record_cpu_moe(cpu_slots, cpu_moe_duration, cpu_moe_h2d_bytes);
 
     cuda::combine_moe_outputs_bf16(
         d_routed_gpu_out_.data(),
@@ -578,7 +628,8 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
     stats_.forward_calls += 1;
     stats_.cpu_routed_slots += cpu_slots;
     stats_.gpu_routed_slots += static_cast<std::uint64_t>(total_pairs) - cpu_slots;
-    stats_.cpu_workspace_bytes = cpu_workspace_.transient_bytes();
+    stats_.cpu_workspace_bytes = workspace_->cpu.transient_bytes();
+    stats_.cpu_pinned_workspace_bytes = workspace_->pinned_bytes();
 }
 
 }  // namespace homeengine::runtime

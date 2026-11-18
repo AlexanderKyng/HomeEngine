@@ -2,6 +2,7 @@
 
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/ops.hpp"
+#include "homeengine/runtime_profile.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -13,8 +14,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -36,6 +39,22 @@ constexpr int kNgramK = 6;
 constexpr int kPleConvHistory = 9;
 constexpr int kExpertCount = 512;
 constexpr std::uint32_t kMul1 = 0x83DCD12Du;
+
+void write_profile_sample(std::uint64_t call, int seq_len, int layer, const char* phase,
+                           std::chrono::steady_clock::duration duration) {
+    const char* path = std::getenv("HOMEENGINE_DECODE_PROFILE_CSV");
+    if (path == nullptr || *path == '\0') return;
+    static std::ofstream out(path, std::ios::out | std::ios::trunc);
+    static bool header = false;
+    if (!out) return;
+    if (!header) {
+        out << "call,seq_len,layer,phase,host_us\n";
+        header = true;
+    }
+    const auto us = std::chrono::duration<double, std::micro>(duration).count();
+    out << call << ',' << seq_len << ',' << layer << ',' << phase << ',' << us << '\n';
+    out.flush();
+}
 
 std::string text_key(const char* suffix) {
     return std::string("model.language_model.") + suffix;
@@ -64,6 +83,16 @@ std::uint64_t read_peak_rss_bytes() {
     rusage ru{};
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
     return static_cast<std::uint64_t>(ru.ru_maxrss) * 1024ull;
+}
+
+std::uint64_t read_mem_available_bytes() {
+    std::ifstream in("/proc/meminfo");
+    std::string key, unit;
+    std::uint64_t value = 0;
+    while (in >> key >> value >> unit) {
+        if (key == "MemAvailable:") return value * 1024ull;
+    }
+    throw std::runtime_error("cannot read MemAvailable from /proc/meminfo for CPU MoE memory preflight");
 }
 
 __global__ void embedding_lookup_bf16_kernel(const __nv_bfloat16* weight,
@@ -346,25 +375,48 @@ LoadedExl3Projection load_exl3_projection(const CheckpointStore& store,
 }
 
 bool cpu_exl3_compatible(const safetensors::TensorInfo& info) {
-    return info.dtype == safetensors::DType::I16 && info.shape.size() == 3 &&
-           info.shape[2] >= 32 && info.shape[2] <= 64 && (info.shape[2] % 16) == 0;
+    if (info.dtype != safetensors::DType::I16 || info.shape.size() != 3) return false;
+    const auto tile_u16 = info.shape[2];
+    return tile_u16 == 32 || tile_u16 == 48 || tile_u16 == 56 || tile_u16 == 64 || tile_u16 == 80;
 }
 
-std::vector<int> compatible_cpu_experts(const CheckpointStore& store, int layer) {
+std::vector<int> cpu_expert_ids_for_layer(const CheckpointStore& store, int layer, int n_cpu_moe) {
     std::vector<int> ids;
+    if (layer >= n_cpu_moe) return ids;
     ids.reserve(kExpertCount);
     for (int e = 0; e < kExpertCount; ++e) {
         const std::string prefix = "mlp.experts." + std::to_string(e) + ".";
-        bool supported = true;
         for (const auto& projection : {std::string("gate_proj"), std::string("up_proj"), std::string("down_proj")}) {
-            const auto& info = store.info(layer_key(layer, prefix + projection + ".trellis"));
-            supported = supported && cpu_exl3_compatible(info);
+            const std::string key = layer_key(layer, prefix + projection + ".trellis");
+            const auto& info = store.info(key);
+            if (!cpu_exl3_compatible(info)) {
+                const auto tile_u16 = info.shape.size() == 3 ? info.shape[2] : 0;
+                throw std::runtime_error("--n-cpu-moe " + std::to_string(n_cpu_moe) +
+                    " requires CPU EXL3 for layer " + std::to_string(layer) + ", expert " +
+                    std::to_string(e) + ", projection " + projection +
+                    "; unsupported trellis dtype/width (tile_u16=" + std::to_string(tile_u16) + ")");
+            }
         }
-        // Use the validated CPU VNNI executor for every compatible expert. Unsupported widths
-        // remain compressed and routed through the GPU EXL3 executor.
-        if (supported) ids.push_back(e);
+        ids.push_back(e);
     }
     return ids;
+}
+
+std::size_t cpu_expert_layer_payload_bytes(const CheckpointStore& store, int layer) {
+    std::size_t bytes = 0;
+    for (int e = 0; e < kExpertCount; ++e) {
+        const std::string prefix = "mlp.experts." + std::to_string(e) + ".";
+        for (const auto& projection : {std::string("gate_proj"), std::string("up_proj"), std::string("down_proj")}) {
+            const std::string base = layer_key(layer, prefix + projection);
+            for (const char* suffix : {".trellis", ".suh", ".svh"}) {
+                const auto tensor_bytes = store.info(base + suffix).byte_size;
+                if (tensor_bytes > std::numeric_limits<std::size_t>::max() - bytes)
+                    throw std::overflow_error("CPU MoE checkpoint payload size overflows size_t");
+                bytes += static_cast<std::size_t>(tensor_bytes);
+            }
+        }
+    }
+    return bytes;
 }
 
 std::vector<std::size_t> model_pool_caps(int max_m, int vocab, std::size_t head_trellis_bytes) {
@@ -406,9 +458,7 @@ std::vector<std::size_t> model_pool_caps(int max_m, int vocab, std::size_t head_
     };
 }
 
-void read_model_config(const Qwen38FlashNextTextModelConfig& cfg) {
-    const auto dir = resolve_checkpoint_dir(cfg.layers.checkpoint_dir);
-    CheckpointStore store(dir, cfg.layers.shard_files);
+void read_model_config(const Qwen38FlashNextTextModelConfig& cfg, const CheckpointStore& store) {
     store.validate_tensor(text_key("embed_tokens.weight"), safetensors::DType::BF16,
                           {static_cast<std::uint64_t>(cfg.vocab_size), kHidden});
     store.validate_tensor("lm_head.trellis", safetensors::DType::I16,
@@ -515,12 +565,24 @@ struct Qwen38FlashNextTextModel::Impl {
 
     Qwen38FlashNextTextModelConfig config;
     int device;
+    int secondary_device = -1;
+    int split_layer = 48;
     bool loaded = false;
     int max_m = 1;
     std::optional<cuda::DeviceBufferPool> model_pool;
     std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm;
-    std::unique_ptr<CheckpointStore> model_store;
+    std::shared_ptr<CheckpointStore> model_store;
     std::unique_ptr<CheckpointStore> ngram_store;
+    std::array<Qwen38FlashNextTextLayerPools, 2> layer_pools;
+    std::vector<std::unique_ptr<Qwen38FlashNextMultiLayer>> layer_contexts;
+    std::shared_ptr<HybridMoeWorkspace> cpu_moe_workspace;
+    std::vector<int> layer_devices;
+    std::array<std::unique_ptr<cuda::DeviceBufferPool>, 2> activation_pools;
+    cuda::DeviceTensor remote_ping;
+    cuda::DeviceTensor remote_pong;
+    std::unique_ptr<cuda::CudaStream> secondary_stream;
+    std::array<std::unique_ptr<cuda::CudaEvent>, 2> layer_events;
+    std::size_t inter_gpu_activation_bytes = 0;
     NgramHashMetadata ngram_meta;
     cuda::DeviceTensor embedding;
     cuda::DeviceTensor final_norm;
@@ -559,13 +621,24 @@ struct Qwen38FlashNextTextModel::Impl {
     cuda::DeviceTensor head_split_c;
     cuda::PinnedHostBuffer ngram_staging;
     std::vector<std::vector<int>> cpu_ids_by_layer;
+    std::vector<std::size_t> cpu_layer_payload_bytes;
+    std::vector<bool> cpu_layer_loaded;
     std::chrono::microseconds last_latency{0};
+    std::uint64_t profile_call = 0;
     std::size_t active_layer_peak_bytes = 0;
     std::size_t resident_bytes = 0;
 
     MultiLayerConfig one_layer_config(int layer) const {
         MultiLayerConfig c = config.layers;
         c.checkpoint_dir = resolve_checkpoint_dir(c.checkpoint_dir);
+        c.checkpoint_store = model_store;
+        const int device_slot = layer < split_layer ? 0 : 1;
+        c.device_id = device_slot == 0 ? device : secondary_device;
+        const auto& pools = layer_pools[static_cast<std::size_t>(device_slot)];
+        const auto& resident_pool = pools.resident_layer_pools.at(static_cast<std::size_t>(layer));
+        c.shared_weight_pool = resident_pool ? resident_pool : pools.weight_pool;
+        c.shared_scratch_pool.reset();
+        c.shared_cpu_moe_workspace = cpu_moe_workspace;
         c.start_layer = layer;
         c.num_layers = 1;
         c.max_forward_seq_len = max_m;
@@ -574,6 +647,8 @@ struct Qwen38FlashNextTextModel::Impl {
         c.max_state_slots = 1;
         c.tp_rank = 0;
         c.tp_size = 1;
+        c.cpu_exl3_expert_ids_by_layer.clear();
+        c.cpu_exl3_experts_by_layer.clear();
         c.cpu_exl3_expert_ids_by_layer[layer] = cpu_ids_by_layer.at(static_cast<std::size_t>(layer));
         return c;
     }
@@ -651,6 +726,9 @@ Qwen38FlashNextTextModel::Qwen38FlashNextTextModel(Qwen38FlashNextTextModelConfi
     if (config_.layers.precision_mode != LayerPrecisionMode::Exl3) {
         throw std::invalid_argument("full text model path requires the EXL3 checkpoint");
     }
+    if (config_.n_cpu_moe < 0 || config_.n_cpu_moe > 48) {
+        throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(config_.n_cpu_moe));
+    }
     config_.layers.checkpoint_dir = resolve_checkpoint_dir(config_.layers.checkpoint_dir);
     if (config_.ngram_file.empty()) config_.ngram_file = config_.layers.checkpoint_dir / "ngram_embedding.safetensors";
     if (!std::filesystem::exists(config_.ngram_file)) throw std::runtime_error("missing PLE table: " + config_.ngram_file.string());
@@ -661,11 +739,40 @@ Qwen38FlashNextTextModel::~Qwen38FlashNextTextModel() = default;
 void Qwen38FlashNextTextModel::load() {
     auto& p = *impl_;
     if (p.loaded) return;
+    const auto load_start = std::chrono::steady_clock::now();
     cuda::DeviceGuard guard(p.device);
     p.max_m = config_.layers.effective_max_forward_seq_len();
     if (p.max_m <= 0) throw std::invalid_argument("max forward length must be positive");
-    read_model_config(config_);
-    p.model_store = std::make_unique<CheckpointStore>(config_.layers.checkpoint_dir, config_.layers.shard_files);
+    p.model_store = std::make_shared<CheckpointStore>(config_.layers.checkpoint_dir, config_.layers.shard_files);
+    read_model_config(config_, *p.model_store);
+    if (config_.n_cpu_moe > 0) {
+        p.cpu_moe_workspace = std::make_shared<HybridMoeWorkspace>(
+            p.max_m, config_.layers.num_experts_per_tok, config_.layers.num_experts,
+            config_.layers.hidden_size, config_.layers.moe_intermediate_size);
+    }
+    p.cpu_layer_payload_bytes.assign(48, 0);
+    p.cpu_layer_loaded.assign(48, false);
+    p.cpu_ids_by_layer.resize(48);
+    std::size_t required_cpu_bytes = 0;
+    for (int l = 0; l < config_.n_cpu_moe; ++l) {
+        p.cpu_ids_by_layer[static_cast<std::size_t>(l)] =
+            cpu_expert_ids_for_layer(*p.model_store, l, config_.n_cpu_moe);
+        p.cpu_layer_payload_bytes[static_cast<std::size_t>(l)] = cpu_expert_layer_payload_bytes(*p.model_store, l);
+        const auto layer_bytes = p.cpu_layer_payload_bytes[static_cast<std::size_t>(l)];
+        if (layer_bytes > std::numeric_limits<std::size_t>::max() - required_cpu_bytes)
+            throw std::overflow_error("CPU MoE checkpoint payload size overflows size_t");
+        required_cpu_bytes += layer_bytes;
+    }
+    if (required_cpu_bytes != 0) {
+        constexpr std::size_t kHostMemoryReserve = 2ull * 1024ull * 1024ull * 1024ull;
+        const auto available = read_mem_available_bytes();
+        if (required_cpu_bytes > available || kHostMemoryReserve > available - required_cpu_bytes) {
+            throw std::runtime_error("--n-cpu-moe " + std::to_string(config_.n_cpu_moe) +
+                " requires " + std::to_string(required_cpu_bytes) +
+                " bytes of persistent compressed CPU expert weights plus a 2147483648-byte runtime reserve; " +
+                "MemAvailable is " + std::to_string(available) + " bytes. Refusing CPU MoE placement to avoid swapping.");
+        }
+    }
     p.ngram_store = std::make_unique<CheckpointStore>(config_.ngram_file.parent_path(),
                                                        std::vector<std::string>{config_.ngram_file.filename().string()});
     p.ngram_meta = load_ngram_metadata(*p.ngram_store);
@@ -729,14 +836,146 @@ void Qwen38FlashNextTextModel::load() {
     p.head_split_c = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::F32,
                                                    {static_cast<std::int64_t>(split_elems)});
 
-    p.cpu_ids_by_layer.resize(48);
-    for (int l = 0; l < 48; ++l) p.cpu_ids_by_layer[static_cast<std::size_t>(l)] = compatible_cpu_experts(*p.model_store, l);
+    MultiLayerConfig pool_cfg = config_.layers;
+    pool_cfg.checkpoint_dir = resolve_checkpoint_dir(pool_cfg.checkpoint_dir);
+    pool_cfg.checkpoint_store = p.model_store;
+    pool_cfg.shared_cpu_moe_workspace = p.cpu_moe_workspace;
+    pool_cfg.max_forward_seq_len = p.max_m;
+    pool_cfg.max_seq_len = std::max(pool_cfg.max_seq_len, 2);
+    pool_cfg.max_batch_size = 1;
+    pool_cfg.max_state_slots = 1;
+    pool_cfg.tp_rank = 0;
+    pool_cfg.tp_size = 1;
+    pool_cfg.start_layer = 0;
+    pool_cfg.num_layers = 48;
+    pool_cfg.cpu_exl3_expert_ids_by_layer.clear();
+    pool_cfg.cpu_exl3_experts_by_layer.clear();
+    for (int l = 0; l < 48; ++l) {
+        pool_cfg.cpu_exl3_expert_ids_by_layer[l] = p.cpu_ids_by_layer[static_cast<std::size_t>(l)];
+    }
+
+    int device_count = 0;
+    cuda::cuda_check(cudaGetDeviceCount(&device_count), "query CUDA devices for layer residency");
+    bool use_second_device = false;
+    if (config_.layer_device_count >= 2 && device_count > 1) {
+        p.secondary_device = (p.device == 0) ? 1 : 0;
+        int can_read_peer = 0, can_write_peer = 0;
+        cuda::cuda_check(cudaDeviceCanAccessPeer(&can_read_peer, p.device, p.secondary_device),
+                         "query forward peer access");
+        cuda::cuda_check(cudaDeviceCanAccessPeer(&can_write_peer, p.secondary_device, p.device),
+                         "query reverse peer access");
+        use_second_device = can_read_peer != 0 && can_write_peer != 0;
+        if (use_second_device) {
+            for (const auto [owner, peer] : {std::pair{p.device, p.secondary_device},
+                                             std::pair{p.secondary_device, p.device}}) {
+                cuda::DeviceGuard peer_guard(owner);
+                const cudaError_t enabled = cudaDeviceEnablePeerAccess(peer, 0);
+                if (enabled == cudaErrorPeerAccessAlreadyEnabled) {
+                    cudaGetLastError();
+                } else {
+                    cuda::cuda_check(enabled, "enable bidirectional CUDA peer access");
+                }
+            }
+            p.secondary_stream = std::make_unique<cuda::CudaStream>(p.secondary_device);
+            p.layer_events[0] = std::make_unique<cuda::CudaEvent>(p.device);
+            p.layer_events[1] = std::make_unique<cuda::CudaEvent>(p.secondary_device);
+            const std::size_t activation_bytes = static_cast<std::size_t>(p.max_m) * kHcDim * sizeof(std::uint16_t);
+            p.activation_pools[1] = std::make_unique<cuda::DeviceBufferPool>(
+                p.secondary_device, std::vector<std::size_t>{activation_bytes, activation_bytes});
+            p.remote_ping = cuda::DeviceTensor::allocate(*p.activation_pools[1], safetensors::DType::BF16,
+                {p.max_m, kHcDim});
+            p.remote_pong = cuda::DeviceTensor::allocate(*p.activation_pools[1], safetensors::DType::BF16,
+                {p.max_m, kHcDim});
+        } else {
+            p.secondary_device = -1;
+        }
+    }
+    p.split_layer = 48;
+    if (use_second_device) {
+        std::size_t free_bytes[2]{}, total_bytes[2]{};
+        for (int slot = 0; slot < 2; ++slot) {
+            const int dev = slot == 0 ? p.device : p.secondary_device;
+            cuda::DeviceGuard device_guard(dev);
+            cuda::cuda_check(cudaMemGetInfo(&free_bytes[slot], &total_bytes[slot]),
+                             "read per-device free VRAM for placement");
+        }
+        const auto footprints = estimate_qwen38_flash_next_text_layer_footprints(pool_cfg);
+        auto sum_range = [](const std::vector<std::size_t>& values, int begin, int end) {
+            std::size_t total = 0;
+            for (int i = begin; i < end; ++i) total += values[static_cast<std::size_t>(i)];
+            return total;
+        };
+        auto transient_range = [&](int begin, int end) {
+            std::size_t max_count = 0;
+            for (int i = begin; i < end; ++i)
+                max_count = std::max(max_count, footprints.weight_pool_capacities[static_cast<std::size_t>(i)].size());
+            std::vector<std::size_t> maxima(max_count, 0);
+            for (int i = begin; i < end; ++i) {
+                const auto& caps = footprints.weight_pool_capacities[static_cast<std::size_t>(i)];
+                for (std::size_t j = 0; j < caps.size(); ++j) maxima[j] = std::max(maxima[j], caps[j]);
+            }
+            return sum_range(maxima, 0, static_cast<int>(maxima.size()));
+        };
+        constexpr std::size_t safety = 1536ull * 1024ull * 1024ull;
+        std::size_t best_resident = 0;
+        int best_split = 24;
+        for (int split = 1; split < 48; ++split) {
+            const std::size_t reserve0 = sum_range(footprints.context_bytes, 0, split) +
+                transient_range(0, split) + safety;
+            const std::size_t reserve1 = sum_range(footprints.context_bytes, split, 48) +
+                transient_range(split, 48) + safety;
+            const std::size_t budget0 = free_bytes[0] > reserve0 ? free_bytes[0] - reserve0 : 0;
+            const std::size_t budget1 = free_bytes[1] > reserve1 ? free_bytes[1] - reserve1 : 0;
+            std::size_t fit0 = 0, fit1 = 0;
+            for (int i = 0; i < split; ++i) {
+                const std::size_t bytes = footprints.weight_bytes[static_cast<std::size_t>(i)];
+                if (bytes > budget0 - std::min(budget0, fit0)) break;
+                fit0 += bytes;
+            }
+            for (int i = 47; i >= split; --i) {
+                const std::size_t bytes = footprints.weight_bytes[static_cast<std::size_t>(i)];
+                if (bytes > budget1 - std::min(budget1, fit1)) break;
+                fit1 += bytes;
+            }
+            if (fit0 + fit1 > best_resident) {
+                best_resident = fit0 + fit1;
+                best_split = split;
+            }
+        }
+        p.split_layer = best_split;
+        p.layer_pools[0] = [&] {
+            auto cfg = pool_cfg; cfg.device_id = p.device; cfg.start_layer = 0; cfg.num_layers = p.split_layer;
+            return make_qwen38_flash_next_text_layer_pools(cfg);
+        }();
+        p.layer_pools[1] = [&] {
+            auto cfg = pool_cfg; cfg.device_id = p.secondary_device; cfg.start_layer = p.split_layer;
+            cfg.num_layers = 48 - p.split_layer;
+            return make_qwen38_flash_next_text_layer_pools(cfg);
+        }();
+        std::cout << "dual_gpu_layer_assignment=gpu" << p.device << ":0-" << p.split_layer - 1
+                  << ",gpu" << p.secondary_device << ':' << p.split_layer << "-47 p2p=enabled\n";
+    } else {
+        p.layer_pools[0] = make_qwen38_flash_next_text_layer_pools(pool_cfg);
+        std::cout << "dual_gpu_layer_assignment=single_gpu:" << p.device << ":0-47 p2p=unavailable_or_disabled\n";
+    }
+    p.layer_devices.resize(48, p.device);
+    if (use_second_device) {
+        for (int l = p.split_layer; l < 48; ++l) p.layer_devices[static_cast<std::size_t>(l)] = p.secondary_device;
+    }
+    p.inter_gpu_activation_bytes = use_second_device
+        ? 2 * static_cast<std::size_t>(p.max_m) * kHcDim * sizeof(std::uint16_t) : 0;
+    p.layer_contexts.reserve(48);
+    for (int l = 0; l < 48; ++l) {
+        auto layer_cfg = p.one_layer_config(l);
+        p.layer_contexts.push_back(std::make_unique<Qwen38FlashNextMultiLayer>(std::move(layer_cfg)));
+    }
     p.resident_bytes = p.embedding.byte_size() + p.final_norm.byte_size() + p.final_down.byte_size() +
         p.final_up.byte_size() + p.ple_key_proj.byte_size() + p.ple_value_proj.byte_size() +
         p.ple_norm_key.byte_size() + p.ple_norm_query.byte_size() + p.ple_norm_conv.byte_size() +
         p.ple_conv_weight.byte_size() + p.ple_head_bias.byte_size() + p.lm_head.trellis.byte_size() +
         p.lm_head.suh.byte_size() + p.lm_head.svh.byte_size();
     p.loaded = true;
+    write_profile_sample(0, 0, -1, "model_load", std::chrono::steady_clock::now() - load_start);
 }
 
 Qwen38FlashNextTextState Qwen38FlashNextTextModel::create_state(int batch_size) const {
@@ -746,9 +985,7 @@ Qwen38FlashNextTextState Qwen38FlashNextTextModel::create_state(int batch_size) 
     state.batch_size = batch_size;
     state.layers.reserve(48);
     for (int l = 0; l < 48; ++l) {
-        auto cfg = impl_->one_layer_config(l);
-        Qwen38FlashNextMultiLayer layer(cfg);
-        auto one = layer.create_state(batch_size);
+        auto one = impl_->layer_contexts[static_cast<std::size_t>(l)]->create_state(batch_size);
         state.layers.push_back(std::move(one.layers.front()));
     }
     cuda::DeviceBufferPool ple_state_pool(impl_->device,
@@ -777,6 +1014,9 @@ void Qwen38FlashNextTextModel::forward(std::span<const std::int32_t> token_ids,
     if (!logits_bf16) throw std::invalid_argument("logits output pointer is null");
     for (const auto id : token_ids) if (id < 0 || id >= config_.vocab_size) throw std::out_of_range("token ID outside vocabulary");
     const auto start = std::chrono::steady_clock::now();
+    const std::uint64_t profile_call = ++p.profile_call;
+    p.inter_gpu_activation_bytes = 0;
+    const auto input_start = std::chrono::steady_clock::now();
     cuda::DeviceGuard guard(p.device);
     cuda::cuda_check(cudaMemcpyAsync(p.token_ids.data(), token_ids.data(),
                                      token_ids.size_bytes(), cudaMemcpyHostToDevice, stream), "copy input token IDs");
@@ -795,47 +1035,147 @@ void Qwen38FlashNextTextModel::forward(std::span<const std::int32_t> token_ids,
             cudaMemcpyDeviceToDevice, stream), "capture expanded token streams");
     }
     void* current = p.ping.data();
+    int current_device = p.device;
+    int current_slot = 0;
+    auto layer_stream = [&](int device_id) {
+        return device_id == p.device ? stream : p.secondary_stream->get();
+    };
+    auto io_buffer = [&](int device_id, int slot) -> void* {
+        if (device_id == p.device) return slot == 0 ? p.ping.data() : p.pong.data();
+        return slot == 0 ? p.remote_ping.data() : p.remote_pong.data();
+    };
+    write_profile_sample(profile_call, seq_len, -1, "input_embedding", std::chrono::steady_clock::now() - input_start);
 
     for (int l = 0; l < 48; ++l) {
+        const int target_device = p.layer_devices[static_cast<std::size_t>(l)];
+        const cudaStream_t target_stream = layer_stream(target_device);
         std::size_t free_before = 0, total = 0;
-        cuda::cuda_check(cudaMemGetInfo(&free_before, &total), "read pre-layer VRAM");
+        {
+            cuda::DeviceGuard layer_guard(target_device);
+            cuda::cuda_check(cudaMemGetInfo(&free_before, &total), "read pre-layer VRAM");
+        }
         if (l == 1) {
+            // PLE updates its input streams in place. When callers requested per-layer
+            // boundaries, preserve Layer 0's output buffer and run PLE on the reusable
+            // model scratch buffer instead; otherwise the later boundary read would
+            // include PLE and would not represent the Layer 0 output.
+            if (layer_outputs_dev && layer_outputs_dev[0] && current_slot != 0) {
+                cuda::cuda_check(cudaMemcpyAsync(p.ping.data(), current,
+                    static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t),
+                    cudaMemcpyDeviceToDevice, stream), "preserve Layer 0 boundary before PLE");
+                current = p.ping.data();
+                current_slot = 0;
+            }
             if (captures && captures->ple_input_bf16) {
                 cuda::cuda_check(cudaMemcpyAsync(captures->ple_input_bf16, current,
                     static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t),
                     cudaMemcpyDeviceToDevice, stream), "capture PLE input");
             }
+            const auto ple_start = std::chrono::steady_clock::now();
             p.apply_ple(current, seq_len, state, stream);
+            write_profile_sample(profile_call, seq_len, l, "ple_host_enqueue_and_sync", std::chrono::steady_clock::now() - ple_start);
             if (captures && captures->ple_output_bf16) {
                 cuda::cuda_check(cudaMemcpyAsync(captures->ple_output_bf16, current,
                     static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t),
                     cudaMemcpyDeviceToDevice, stream), "capture PLE output");
             }
         }
-        auto layer_cfg = p.one_layer_config(l);
-        Qwen38FlashNextMultiLayer layer(std::move(layer_cfg));
+        if (target_device != current_device) {
+            const int source_slot = current_device == p.device ? 0 : 1;
+            p.layer_events[static_cast<std::size_t>(source_slot)]->record(layer_stream(current_device));
+            p.layer_events[static_cast<std::size_t>(source_slot)]->wait_on(target_stream);
+            cuda::DeviceGuard destination_guard(target_device);
+            void* destination = io_buffer(target_device, 0);
+            const std::size_t bytes = static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t);
+            cuda::cuda_check(cudaMemcpyPeerAsync(destination, target_device, current, current_device,
+                                                 bytes, target_stream),
+                             "transfer layer-boundary activation over peer link");
+            p.inter_gpu_activation_bytes += bytes;
+            current = destination;
+            current_device = target_device;
+            current_slot = 0;
+        }
+        auto& layer = *p.layer_contexts[static_cast<std::size_t>(l)];
+        write_profile_sample(profile_call, seq_len, l, "layer_context_reuse", std::chrono::steady_clock::duration::zero());
         MultiLayerState one_state;
         one_state.start_layer = l;
         one_state.batch_size = 1;
         one_state.layers.push_back(std::move(state.layers[static_cast<std::size_t>(l)]));
-        layer.load();
-        std::size_t free_loaded = 0;
-        cuda::cuda_check(cudaMemGetInfo(&free_loaded, &total), "read active-layer VRAM");
-        p.active_layer_peak_bytes = std::max(p.active_layer_peak_bytes, free_before - free_loaded);
+        const auto layer_load_start = std::chrono::steady_clock::now();
         void* out = nullptr;
-        if (layer_outputs_dev && layer_outputs_dev[l]) out = layer_outputs_dev[l];
-        else out = current == p.ping.data() ? p.pong.data() : p.ping.data();
-        if (l == 0 && captures && captures->layer0_input_bf16) {
-            cuda::cuda_check(cudaMemcpyAsync(captures->layer0_input_bf16, current,
-                static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t),
-                cudaMemcpyDeviceToDevice, stream), "capture Layer 0 input");
+        try {
+            profile::set_context(profile_call, l);
+            layer.load();
+            profile::flush_safetensors_profile();
+            profile::clear_context();
+            write_profile_sample(profile_call, seq_len, l, "layer_weight_load_and_reconstruction", std::chrono::steady_clock::now() - layer_load_start);
+            std::size_t free_loaded = 0;
+            {
+                cuda::DeviceGuard layer_guard(target_device);
+                cuda::cuda_check(cudaMemGetInfo(&free_loaded, &total), "read active-layer VRAM");
+            }
+            p.active_layer_peak_bytes = std::max(p.active_layer_peak_bytes, free_before - free_loaded);
+            out = io_buffer(target_device, current_slot == 0 ? 1 : 0);
+            if (l == 0 && captures && captures->layer0_input_bf16) {
+                cuda::cuda_check(cudaMemcpyAsync(captures->layer0_input_bf16, current,
+                    static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t),
+                    cudaMemcpyDeviceToDevice, stream), "capture Layer 0 input");
+            }
+            const auto compute_start = std::chrono::steady_clock::now();
+            profile::set_context(profile_call, l);
+            layer.forward(current, out, 1, seq_len, one_state, nullptr, nullptr, target_stream, nullptr,
+                          (l == 0 && captures) ? &captures->layer0 : nullptr);
+            {
+                cuda::DeviceGuard layer_guard(target_device);
+                cuda::cuda_check(cudaStreamSynchronize(target_stream), "complete streamed transformer layer");
+            }
+            profile::clear_context();
+            write_profile_sample(profile_call, seq_len, l, "layer_forward_and_stream_sync", std::chrono::steady_clock::now() - compute_start);
+        } catch (...) {
+            profile::clear_context();
+            // Keep the caller's device-buffer handles intact on load/forward failure.
+            // A failed in-flight forward may have partially mutated their contents.
+            state.layers[static_cast<std::size_t>(l)] = std::move(one_state.layers.front());
+            throw;
         }
-        layer.forward(current, out, 1, seq_len, one_state, nullptr, nullptr, stream);
-        cuda::cuda_check(cudaStreamSynchronize(stream), "complete streamed transformer layer");
         state.layers[static_cast<std::size_t>(l)] = std::move(one_state.layers.front());
+        if (l < config_.n_cpu_moe) p.cpu_layer_loaded[static_cast<std::size_t>(l)] = true;
+        const int pool_slot = target_device == p.device ? 0 : 1;
+        const bool resident = l == 0 && p.layer_pools[0].layer0_resident;
+        const bool dedicated_resident = p.layer_pools[static_cast<std::size_t>(pool_slot)]
+            .resident_layer_pools.at(static_cast<std::size_t>(l)) != nullptr;
+        if (!resident && !dedicated_resident) layer.release_execution_buffers();
+        if (layer_outputs_dev && layer_outputs_dev[l]) {
+            const std::size_t bytes = static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t);
+            if (target_device == p.device) {
+                cuda::cuda_check(cudaMemcpyAsync(layer_outputs_dev[l], out, bytes, cudaMemcpyDeviceToDevice, stream),
+                                 "capture transformer layer output");
+            } else {
+                cuda::DeviceGuard source_guard(target_device);
+                cuda::cuda_check(cudaMemcpyPeer(static_cast<void*>(layer_outputs_dev[l]), p.device,
+                                                out, target_device, bytes),
+                                 "copy captured layer output to model device");
+            }
+        }
         current = out;
+        current_device = target_device;
+        current_slot = current_slot == 0 ? 1 : 0;
     }
 
+    if (current_device != p.device) {
+        const int source_slot = 1;
+        p.layer_events[static_cast<std::size_t>(source_slot)]->record(layer_stream(current_device));
+        p.layer_events[static_cast<std::size_t>(source_slot)]->wait_on(stream);
+        void* destination = p.pong.data();
+        const std::size_t bytes = static_cast<std::size_t>(seq_len) * kHcDim * sizeof(std::uint16_t);
+        cuda::cuda_check(cudaMemcpyPeerAsync(destination, p.device, current, current_device, bytes, stream),
+                         "return final layer activation to model device");
+        p.inter_gpu_activation_bytes += bytes;
+        current = destination;
+        current_device = p.device;
+    }
+
+    const auto readout_start = std::chrono::steady_clock::now();
     cuda::grouped_rms_norm_zero_centered_f16w_bf16(
         current, p.final_norm.data(), p.final_normed.data(), seq_len, kHcDim, kHidden, 1e-6f, stream);
     cuda::bf16_to_f16(p.final_normed.data(), p.ple_proj_in.data(), static_cast<std::size_t>(seq_len) * kHcDim, stream);
@@ -857,6 +1197,8 @@ void Qwen38FlashNextTextModel::forward(std::span<const std::int32_t> token_ids,
         static_cast<std::size_t>(seq_len) * config_.vocab_size * sizeof(std::uint16_t),
         cudaMemcpyDeviceToDevice, stream), "copy text logits to caller output");
     cuda::cuda_check(cudaStreamSynchronize(stream), "complete full text-model forward");
+    write_profile_sample(profile_call, seq_len, -1, "final_readout_and_logits", std::chrono::steady_clock::now() - readout_start);
+    write_profile_sample(profile_call, seq_len, -1, "forward_total", std::chrono::steady_clock::now() - start);
     p.last_latency = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
 }
 
@@ -866,9 +1208,50 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
     const Qwen38FlashNextTextState* state) const {
     Qwen38FlashNextTextMemoryReport report{};
     report.model_resident_bytes = impl_->resident_bytes;
+    if (impl_->cpu_moe_workspace) {
+        report.cpu_moe_workspace_bytes = impl_->cpu_moe_workspace->cpu.transient_bytes();
+        report.cpu_moe_pinned_workspace_bytes = impl_->cpu_moe_workspace->pinned_bytes();
+    }
+    report.layer_weight_pool_bytes = 0;
+    for (int slot = 0; slot < 2; ++slot) {
+        const int dev = slot == 0 ? impl_->device : impl_->secondary_device;
+        if (dev < 0) continue;
+        report.gpu_device_ids[static_cast<std::size_t>(slot)] = dev;
+        report.gpu_layer_weight_pool_bytes[static_cast<std::size_t>(slot)] =
+            impl_->layer_pools[static_cast<std::size_t>(slot)].weight_pool
+                ? impl_->layer_pools[static_cast<std::size_t>(slot)].weight_pool->reserved_bytes() : 0;
+        for (const auto& pool : impl_->layer_pools[static_cast<std::size_t>(slot)].resident_layer_pools) {
+            if (pool) {
+                ++report.gpu_resident_layer_counts[static_cast<std::size_t>(slot)];
+                report.gpu_layer_weight_pool_bytes[static_cast<std::size_t>(slot)] += pool->reserved_bytes();
+            }
+        }
+        if (slot == 0 && impl_->layer_pools[0].layer0_resident)
+            ++report.gpu_resident_layer_counts[0];
+        report.layer_weight_pool_bytes += report.gpu_layer_weight_pool_bytes[static_cast<std::size_t>(slot)];
+        for (const int layer_dev : impl_->layer_devices) {
+            if (layer_dev == dev) ++report.gpu_layer_counts[static_cast<std::size_t>(slot)];
+        }
+        cuda::DeviceGuard guard(dev);
+        std::size_t free = 0, total = 0;
+        cuda::cuda_check(cudaMemGetInfo(&free, &total), "read per-device text-model VRAM use");
+        report.gpu_used_bytes[static_cast<std::size_t>(slot)] = total - free;
+        report.gpu_total_bytes[static_cast<std::size_t>(slot)] = total;
+        report.cuda_used_bytes += total - free;
+        report.cuda_total_bytes += total;
+    }
+    report.persistent_layer_contexts = impl_->layer_contexts.size();
+    report.gpu_resident_layers = report.gpu_resident_layer_counts[0] + report.gpu_resident_layer_counts[1];
     report.active_layer_bytes = impl_->active_layer_peak_bytes;
     report.host_rss_bytes = read_rss_bytes();
     report.host_peak_rss_bytes = read_peak_rss_bytes();
+    report.n_cpu_moe = config_.n_cpu_moe;
+    for (int l = 0; l < config_.n_cpu_moe; ++l) {
+        if (impl_->cpu_layer_loaded[static_cast<std::size_t>(l)])
+            report.cpu_moe_expert_bytes += impl_->cpu_layer_payload_bytes[static_cast<std::size_t>(l)];
+    }
+    report.inter_gpu_activation_bytes = impl_->inter_gpu_activation_bytes;
+    report.layer_device_ids = impl_->layer_devices;
     if (state) {
         report.ple_state_bytes = state->ple_conv_state.byte_size();
         for (const auto& layer : state->layers) {
@@ -882,11 +1265,6 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
             }
         }
     }
-    cuda::DeviceGuard guard(impl_->device);
-    std::size_t free = 0, total = 0;
-    cuda::cuda_check(cudaMemGetInfo(&free, &total), "read text-model VRAM use");
-    report.cuda_used_bytes = total - free;
-    report.cuda_total_bytes = total;
     return report;
 }
 
