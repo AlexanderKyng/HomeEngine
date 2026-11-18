@@ -858,13 +858,19 @@ void Qwen38FlashNextTextModel::load() {
     cuda::cuda_check(cudaGetDeviceCount(&device_count), "query CUDA devices for layer residency");
     bool use_second_device = false;
     if (config_.layer_device_count >= 2 && device_count > 1) {
-        p.secondary_device = (p.device == 0) ? 1 : 0;
-        int can_read_peer = 0, can_write_peer = 0;
-        cuda::cuda_check(cudaDeviceCanAccessPeer(&can_read_peer, p.device, p.secondary_device),
-                         "query forward peer access");
-        cuda::cuda_check(cudaDeviceCanAccessPeer(&can_write_peer, p.secondary_device, p.device),
-                         "query reverse peer access");
-        use_second_device = can_read_peer != 0 && can_write_peer != 0;
+        for (int candidate = 0; candidate < device_count; ++candidate) {
+            if (candidate == p.device) continue;
+            int can_read_peer = 0, can_write_peer = 0;
+            cuda::cuda_check(cudaDeviceCanAccessPeer(&can_read_peer, p.device, candidate),
+                             "query forward peer access");
+            cuda::cuda_check(cudaDeviceCanAccessPeer(&can_write_peer, candidate, p.device),
+                             "query reverse peer access");
+            if (can_read_peer != 0 && can_write_peer != 0) {
+                p.secondary_device = candidate;
+                use_second_device = true;
+                break;
+            }
+        }
         if (use_second_device) {
             for (const auto [owner, peer] : {std::pair{p.device, p.secondary_device},
                                              std::pair{p.secondary_device, p.device}}) {

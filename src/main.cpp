@@ -375,11 +375,14 @@ int greedy_argmax(const std::vector<std::uint16_t>& bf16, std::size_t offset, st
     return best_id;
 }
 
-std::array<std::size_t, 2> cuda_used_by_device() {
+std::vector<std::size_t> cuda_used_by_device() {
+    int device_count = 0;
+    cuda_check(cudaGetDeviceCount(&device_count), "query visible CUDA devices for memory sample");
+    if (device_count < 1) throw std::runtime_error("no visible CUDA devices for memory sample");
     int original = 0;
     cuda_check(cudaGetDevice(&original), "get CUDA device for memory sample");
-    std::array<std::size_t, 2> used{};
-    for (int device = 0; device < static_cast<int>(used.size()); ++device) {
+    std::vector<std::size_t> used(static_cast<std::size_t>(device_count));
+    for (int device = 0; device < device_count; ++device) {
         cuda_check(cudaSetDevice(device), "select CUDA device for memory sample");
         std::size_t free_bytes = 0, total_bytes = 0;
         cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "sample CUDA memory");
