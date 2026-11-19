@@ -382,6 +382,9 @@ void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
                           int m,
                           int k,
                           int n,
+                          int full_n,
+                          int k_tile_offset,
+                          int n_tile_offset,
                           int split_k) {
     constexpr int tile_u16 = 16 * bits + (half_k ? 8 : 0);
     constexpr int tile_u32 = tile_u16 / 2;
@@ -398,7 +401,7 @@ void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
     const int k_tiles = k / 16;
     const int tk_start = has_split_k ? (k_tiles * split_idx) / split_k : 0;
     const int tk_end = has_split_k ? (k_tiles * (split_idx + 1)) / split_k : k_tiles;
-    const int n_tiles = n / 16;
+    const int n_tiles = full_n / 16;
 
     __shared__ __half sh_a[16][24];
     __shared__ std::uint32_t sh_b[8][64];
@@ -428,8 +431,10 @@ void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
             *reinterpret_cast<std::uint32_t*>(&sh_a[r][c2]) = val;
         }
 
+        const int global_tk = tk + k_tile_offset;
+        const int global_nb = nb + n_tile_offset / 128;
         const std::uint32_t* b_row_ptr =
-            trellis_u32 + (static_cast<std::size_t>(tk) * n_tiles + static_cast<std::size_t>(nb) * 8) * tile_u32;
+            trellis_u32 + (static_cast<std::size_t>(global_tk) * n_tiles + static_cast<std::size_t>(global_nb) * 8) * tile_u32;
         for (int u = tid; u < 8 * tile_u32; u += 256) {
             const int sub_n = u / tile_u32;
             const int w = u - sub_n * tile_u32;
@@ -559,6 +564,9 @@ void launch_exl3_gemm_typed(const __half* a_had_f16,
             m,
             proj.k,
             proj.n,
+            proj.full_n > 0 ? proj.full_n : proj.n,
+            proj.k_tile_offset,
+            proj.n_tile_offset,
             1);
         cuda_check(cudaGetLastError(), "exl3_gemm_had_kernel(split_k=1)");
     } else {
@@ -570,6 +578,9 @@ void launch_exl3_gemm_typed(const __half* a_had_f16,
             m,
             proj.k,
             proj.n,
+            proj.full_n > 0 ? proj.full_n : proj.n,
+            proj.k_tile_offset,
+            proj.n_tile_offset,
             split_k);
         cuda_check(cudaGetLastError(), "exl3_gemm_had_kernel(split_k>1)");
 
@@ -1027,6 +1038,31 @@ void launch_moe_down(int uniform_k2,
 }
 
 }  // namespace
+
+Exl3GpuPtrs exl3_projection_shard(const Exl3GpuPtrs& full,
+                                 Exl3ShardAxis axis,
+                                 int rank,
+                                 int tp_size) {
+    if (!full.trellis || !full.suh_f16 || !full.svh_f16 || full.k <= 0 || full.n <= 0 ||
+        full.k2 <= 0 || tp_size < 2 || rank < 0 || rank >= tp_size ||
+        full.k % (128 * tp_size) != 0 || full.n % (128 * tp_size) != 0 ||
+        full.full_k != 0 || full.full_n != 0) {
+        throw std::invalid_argument("EXL3 TP sharding requires an unsliced, valid projection and aligned dimensions");
+    }
+    Exl3GpuPtrs shard = full;
+    shard.full_k = full.k;
+    shard.full_n = full.n;
+    if (axis == Exl3ShardAxis::InputK) {
+        shard.k = full.k / tp_size;
+        shard.k_tile_offset = rank * shard.k / 16;
+        shard.suh_f16 = static_cast<const __half*>(full.suh_f16) + rank * shard.k;
+    } else {
+        shard.n = full.n / tp_size;
+        shard.n_tile_offset = rank * shard.n;
+        shard.svh_f16 = static_cast<const __half*>(full.svh_f16) + rank * shard.n;
+    }
+    return shard;
+}
 
 int exl3_k2_from_tile_width(int tile_u16) {
     const int bits = tile_u16 / 16;

@@ -49,6 +49,7 @@ __global__ void all_reduce_kernel(const __nv_bfloat16* input,
                                   __nv_bfloat16* output,
                                   const __nv_bfloat16* residual,
                                   const __nv_bfloat16* norm_weight,
+                                  __nv_bfloat16* pre_norm_output,
                                   Packet* peer_mailbox,
                                   const Packet* local_mailbox,
                                   std::uint32_t* token_sequences,
@@ -128,6 +129,7 @@ __global__ void all_reduce_kernel(const __nv_bfloat16* input,
         const float rank1 = rank == 0 ? peer : own;
         float value = rank0 + rank1;
         if (residual) value += __bfloat162float(residual[token * hidden_size + column]);
+        if (pre_norm_output) pre_norm_output[token * hidden_size + column] = __float2bfloat16_rn(value);
         if (norm_weight) {
             const float gain = 1.0f + __bfloat162float(norm_weight[column]);
             value *= inv_rms * gain;
@@ -268,7 +270,8 @@ void NvlinkAllReduceBf16::all_reduce(const std::array<const void*, 2>& inputs,
                                     const std::array<cudaStream_t, 2>& streams,
                                     const std::array<const void*, 2>& residuals,
                                     const std::array<const void*, 2>& norm_weights,
-                                    float rms_norm_eps) {
+                                    float rms_norm_eps,
+                                    const std::array<void*, 2>& pre_norm_outputs) {
     if (tokens <= 0 || tokens > config_.max_tokens || rms_norm_eps <= 0.0f) {
         throw std::invalid_argument("AllReduce token count or RMSNorm epsilon is invalid");
     }
@@ -292,6 +295,7 @@ void NvlinkAllReduceBf16::all_reduce(const std::array<const void*, 2>& inputs,
             static_cast<__nv_bfloat16*>(outputs[static_cast<std::size_t>(rank)]),
             static_cast<const __nv_bfloat16*>(residuals[static_cast<std::size_t>(rank)]),
             static_cast<const __nv_bfloat16*>(norm_weights[static_cast<std::size_t>(rank)]),
+            static_cast<__nv_bfloat16*>(pre_norm_outputs[static_cast<std::size_t>(rank)]),
             peer_mailbox, local_mailbox,
             static_cast<std::uint32_t*>(impl_->sequences[static_cast<std::size_t>(rank)].data()),
             config_.hidden_size, tokens, rank, rms_norm_eps);

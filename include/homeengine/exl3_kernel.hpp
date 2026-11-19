@@ -22,7 +22,21 @@ struct Exl3GpuPtrs {
     int k = 0;
     int n = 0;
     int k2 = 0;  // 2 * bits + (half_k ? 1 : 0), e.g. 7 for 3.5 bpw, 8 for 4 bpw, 12 for 6 bpw
+    int full_k = 0;
+    int full_n = 0;
+    int k_tile_offset = 0;
+    int n_tile_offset = 0;
 };
+
+enum class Exl3ShardAxis { InputK, OutputN };
+
+// Returns a non-owning rank-local view over a full EXL3 projection.
+// InputK requires a rank-local input vector and returns full output width;
+// OutputN keeps the full input vector and returns one contiguous output shard.
+[[nodiscard]] Exl3GpuPtrs exl3_projection_shard(const Exl3GpuPtrs& full,
+                                                Exl3ShardAxis axis,
+                                                int rank,
+                                                int tp_size = 2);
 
 struct Exl3GpuExpertPtrs {
     Exl3GpuPtrs gate;

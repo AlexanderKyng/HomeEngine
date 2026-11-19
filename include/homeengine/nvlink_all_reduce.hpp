@@ -39,7 +39,8 @@ public:
                     const std::array<cudaStream_t, 2>& streams,
                     const std::array<const void*, 2>& residuals = {},
                     const std::array<const void*, 2>& norm_weights = {},
-                    float rms_norm_eps = 1e-6f);
+                    float rms_norm_eps = 1e-6f,
+                    const std::array<void*, 2>& pre_norm_outputs = {});
 
     // Gathers equal-width vocab shards to contiguous [tokens, 2 * shard_width]
     // BF16 logits on both ranks. Shard order follows communicator rank order.

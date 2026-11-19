@@ -379,6 +379,16 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "NVLINK_ALL_REDUCE_TEST_STATUS: PASS"
         TIMEOUT 120
     )
+
+    add_executable(exl3_tp_shard_test
+        tests/exl3_tp_shard_test.cu
+    )
+    target_link_libraries(exl3_tp_shard_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME exl3_tp_shard COMMAND exl3_tp_shard_test)
+    set_tests_properties(exl3_tp_shard PROPERTIES
+        PASS_REGULAR_EXPRESSION "EXL3_TP_SHARD_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
     set_tests_properties(qwen38_flash_next_layer3 PROPERTIES
         PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER3_TEST_STATUS: PASS"
         TIMEOUT 600
