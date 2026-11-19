@@ -1,6 +1,7 @@
 #include "homeengine/qwen38_text_runtime.hpp"
 
 #include <stdexcept>
+#include <limits>
 #include <utility>
 
 namespace homeengine::runtime {
@@ -20,6 +21,10 @@ Qwen38AdaptiveTextRuntime::Qwen38AdaptiveTextRuntime(Qwen38AdaptiveRuntimeConfig
         config_.flash_next_n_cpu_moe > 48) {
         throw std::invalid_argument("invalid adaptive Qwen3.8 runtime limits");
     }
+    if (checkpoint_info_.family == Qwen38ModelFamily::Qwen38_27B &&
+        config_.flash_next_n_cpu_moe != 0) {
+        throw std::invalid_argument("Qwen3.8-27B is dense and does not support --n-cpu-moe");
+    }
 }
 
 Qwen38AdaptiveTextRuntime::~Qwen38AdaptiveTextRuntime() = default;
@@ -32,9 +37,6 @@ void Qwen38AdaptiveTextRuntime::load() {
     if (impl_->flash_next || impl_->dense_27b) return;
 
     if (checkpoint_info_.family == Qwen38ModelFamily::Qwen38_27B) {
-        if (config_.flash_next_n_cpu_moe != 0) {
-            throw std::invalid_argument("Qwen3.8-27B is dense and does not support CPU MoE placement");
-        }
         if (config_.flash_next_gpu_memory_limit_mib != 0) {
             throw std::invalid_argument("Qwen3.8-27B does not support --gpu-memory-limit-mib yet");
         }
@@ -72,7 +74,13 @@ void Qwen38AdaptiveTextRuntime::load() {
     model_config.layer_device_count = config_.flash_next_layer_device_count;
     model_config.n_cpu_moe = config_.flash_next_n_cpu_moe;
     model_config.gpu_memory_limit_mib = config_.flash_next_gpu_memory_limit_mib;
-    model_config.caller_logits_buffer_bytes = config_.flash_next_caller_logits_buffer_bytes;
+    if (config_.flash_next_caller_logits_tokens >
+        std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(checkpoint_info_.vocab_size) /
+            sizeof(std::uint16_t)) {
+        throw std::overflow_error("caller logits buffer size overflows size_t");
+    }
+    model_config.caller_logits_buffer_bytes = config_.flash_next_caller_logits_tokens *
+        static_cast<std::size_t>(checkpoint_info_.vocab_size) * sizeof(std::uint16_t);
     auto model = std::make_unique<Qwen38FlashNextTextModel>(std::move(model_config));
     model->load();
     impl_->flash_next = std::move(model);

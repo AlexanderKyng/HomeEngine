@@ -20,7 +20,7 @@ struct Qwen38AdaptiveRuntimeConfig {
     int flash_next_layer_device_count = 2;
     int flash_next_n_cpu_moe = 0;
     std::size_t flash_next_gpu_memory_limit_mib = 0;
-    std::size_t flash_next_caller_logits_buffer_bytes = 0;
+    std::size_t flash_next_caller_logits_tokens = 0;
 };
 
 using Qwen38AdaptiveTextState = std::variant<Qwen38FlashNextTextState, Qwen35DenseTextState>;

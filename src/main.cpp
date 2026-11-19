@@ -47,7 +47,7 @@ void print_usage(std::ostream& out) {
         << "Qwen3.8-Flash-Next EXL3 inference options:\n"
         << "  --checkpoint PATH     EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --token-ids CSV       Prompt token IDs produced by an external tokenizer\n"
-        << "  --n-cpu-moe N         Put routed MoE experts from initial layers [0,N) on CPU (0..48; default 0)\n"
+        << "  --n-cpu-moe N         Flash-Next only: place routed MoE layers [0,N) on CPU (0..48; default 0)\n"
         << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N    Greedy decode steps (default 1)\n"
         << "  --help                Show this help\n";
@@ -58,7 +58,7 @@ void print_generate_usage(std::ostream& out) {
         << "  --checkpoint PATH     EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
         << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
-        << "  --n-cpu-moe N         CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --n-cpu-moe N         Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
         << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --logits-output PATH  Optional row-major BF16 prediction logits for fidelity analysis\n"
         << "  --help                Show this help\n";
@@ -68,7 +68,7 @@ void print_chat_usage(std::ostream& out) {
     out << "Usage: homeengine chat --checkpoint PATH [options]\n"
         << "  --checkpoint PATH      EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --system TEXT          Optional initial system message\n"
-        << "  --n-cpu-moe N          CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --n-cpu-moe N          Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
         << "  --gpu-memory-limit-mib N Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N     Maximum assistant tokens per turn (default 128)\n"
         << "  --no-thinking          Use the checkpoint's no-thinking template variant\n"
@@ -93,14 +93,6 @@ std::size_t parse_gpu_memory_limit_mib(std::string_view value) {
     if (used != value.size() || parsed == 0 || parsed > std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument("--gpu-memory-limit-mib expects a positive integer");
     return static_cast<std::size_t>(parsed);
-}
-
-std::size_t bytes_for_logits(std::size_t tokens) {
-    constexpr std::size_t vocab_size = 248320;
-    constexpr std::size_t bytes_per_logit = sizeof(std::uint16_t);
-    if (tokens > std::numeric_limits<std::size_t>::max() / (vocab_size * bytes_per_logit))
-        throw std::overflow_error("logits buffer size overflows size_t");
-    return tokens * vocab_size * bytes_per_logit;
 }
 
 std::string base64_encode(std::string_view input) {
@@ -381,7 +373,7 @@ std::vector<std::int32_t> parse_token_ids(std::string_view csv) {
         const auto part = csv.substr(begin, end == std::string_view::npos ? csv.size() - begin : end - begin);
         if (part.empty()) throw std::invalid_argument("--token-ids contains an empty token ID");
         const int id = parse_int(part, "--token-ids");
-        if (id < 0 || id >= 248320) throw std::invalid_argument("--token-ids values must be in [0, 248319]");
+        if (id < 0) throw std::invalid_argument("--token-ids values must be non-negative");
         ids.push_back(id);
         if (end == std::string_view::npos) break;
         begin = end + 1;
@@ -510,13 +502,17 @@ int run_qwen38_exl3(int argc, char** argv) {
     config.max_forward_tokens = static_cast<int>(prompt_ids.size());
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.flash_next_caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
+    config.flash_next_caller_logits_tokens = prompt_ids.size();
     Qwen38AdaptiveTextRuntime model(std::move(config));
+    const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
+    for (const auto id : prompt_ids) {
+        if (static_cast<std::size_t>(id) >= vocab_size)
+            throw std::invalid_argument("--token-ids contains an ID outside the checkpoint vocabulary");
+    }
     const auto load_start = std::chrono::steady_clock::now();
     model.load();
     const auto load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
     auto state = model.create_state();
-    constexpr std::size_t vocab_size = 248320;
     std::uint16_t* logits_device = nullptr;
     const std::size_t prefill_logit_count = prompt_ids.size() * vocab_size;
     cuda_check(cudaMalloc(&logits_device, prefill_logit_count * sizeof(std::uint16_t)), "allocate logits output");
@@ -627,9 +623,10 @@ int run_generate(int argc, char** argv) {
     config.max_forward_tokens = static_cast<int>(prompt_ids.size());
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.flash_next_caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
+    config.flash_next_caller_logits_tokens = prompt_ids.size();
 
     Qwen38AdaptiveTextRuntime model(std::move(config));
+    const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
     const auto load_start = std::chrono::steady_clock::now();
     auto* standard_output = std::cout.rdbuf(std::cerr.rdbuf());
     model.load();
@@ -637,7 +634,6 @@ int run_generate(int argc, char** argv) {
     const double load_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - load_start).count();
     auto state = model.create_state();
-    constexpr std::size_t vocab_size = 248320;
     std::uint16_t* logits_device = nullptr;
     cuda_check(cudaMalloc(&logits_device, prompt_ids.size() * vocab_size * sizeof(std::uint16_t)),
                "allocate generation logits");
@@ -837,8 +833,9 @@ int run_chat(int argc, char** argv) {
     config.max_forward_tokens = max_forward_tokens;
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.flash_next_caller_logits_buffer_bytes = bytes_for_logits(static_cast<std::size_t>(max_forward_tokens));
+    config.flash_next_caller_logits_tokens = static_cast<std::size_t>(max_forward_tokens);
     Qwen38AdaptiveTextRuntime model(std::move(config));
+    const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
     if (verify_reference && model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B)
         throw std::invalid_argument("--verify-reference is currently available only for Flash-Next");
 
@@ -849,7 +846,6 @@ int run_chat(int argc, char** argv) {
     const double load_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - load_start).count();
     auto state = model.create_state();
-    constexpr std::size_t vocab_size = 248320;
     std::uint16_t* logits_device = nullptr;
     cuda_check(cudaMalloc(&logits_device, static_cast<std::size_t>(max_forward_tokens) * vocab_size * sizeof(std::uint16_t)),
                "allocate chat logits");
