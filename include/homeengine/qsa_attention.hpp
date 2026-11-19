@@ -187,4 +187,25 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    int head_dim,
                                    cudaStream_t stream);
 
+// Executes dense causal GQA over the KV cache up to past_len + seq_len. q_bf16,
+// gate_bf16, and the cache are expected to come from launch_qsa_prep_qkv_rope_cache,
+// which applies zero-centered Q/K norm and partial RoPE. The cache layout is
+// [B, max_seq_len, num_kv_heads, head_dim], and valid_mask may be null to treat
+// every cached position as valid. Fuses BF16 sigmoid(gate) into the BF16 attention
+// output before the caller applies o_proj. Supports head_dim=256.
+void launch_dense_causal_gqa_forward(const void* q_bf16,
+                                     const void* gate_bf16,
+                                     const void* k_cache_bf16,
+                                     const void* v_cache_bf16,
+                                     const std::uint8_t* valid_mask_u8,
+                                     void* attn_out_bf16,
+                                     int batch_size,
+                                     int seq_len,
+                                     int past_len,
+                                     int max_seq_len,
+                                     int num_q_heads,
+                                     int num_kv_heads,
+                                     int head_dim,
+                                     cudaStream_t stream);
+
 }  // namespace homeengine::runtime

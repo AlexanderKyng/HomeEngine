@@ -343,6 +343,17 @@ if(BUILD_TESTING)
     )
     target_link_libraries(qwen38_flash_next_layer3_test PRIVATE homeengine_runtime)
     add_test(NAME qwen38_flash_next_layer3 COMMAND qwen38_flash_next_layer3_test)
+
+    add_executable(qsa_dense_attention_test
+        tests/qsa_dense_attention_test.cu
+    )
+    target_include_directories(qsa_dense_attention_test PRIVATE include)
+    target_link_libraries(qsa_dense_attention_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME qsa_dense_attention COMMAND qsa_dense_attention_test)
+    set_tests_properties(qsa_dense_attention PROPERTIES
+        PASS_REGULAR_EXPRESSION "QSA_DENSE_ATTENTION_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
     set_tests_properties(qwen38_flash_next_layer3 PROPERTIES
         PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER3_TEST_STATUS: PASS"
         TIMEOUT 600

@@ -700,6 +700,123 @@ void qsa_sparse_gqa_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
     }
 }
 
+__global__ __launch_bounds__(256)
+void dense_causal_gqa_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
+                                     const __nv_bfloat16* __restrict__ gate_states,
+                                     const __nv_bfloat16* __restrict__ k_cache,
+                                     const __nv_bfloat16* __restrict__ v_cache,
+                                     const std::uint8_t* __restrict__ valid_mask,
+                                     __nv_bfloat16* __restrict__ attn_out,
+                                     int batch_size,
+                                     int seq_len,
+                                     int past_len,
+                                     int max_seq_len,
+                                     int num_q_heads,
+                                     int num_kv_heads,
+                                     int head_dim) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int flat = static_cast<int>(blockIdx.x);
+    const int q_head = flat % num_q_heads;
+    const int row = flat / num_q_heads;
+    const int t = row % seq_len;
+    const int b = row / seq_len;
+    if (b >= batch_size) return;
+
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int kv_head = q_head / gqa_ratio;
+    const std::size_t q_off = (static_cast<std::size_t>(row) * num_q_heads + q_head) * head_dim;
+    const std::size_t kv_batch_head_base =
+        (static_cast<std::size_t>(b) * max_seq_len * num_kv_heads + kv_head) * head_dim;
+    const std::size_t kv_step_stride = static_cast<std::size_t>(num_kv_heads) * head_dim;
+    const int visible_len = past_len + t + 1;
+
+    constexpr int kKeysPerTile = 8;
+    __shared__ float sh_q[256];
+    __shared__ float sh_scores[kKeysPerTile];
+    __shared__ float sh_weights[kKeysPerTile];
+    __shared__ float sh_running_max;
+    __shared__ float sh_running_sum;
+    __shared__ float sh_old_scale;
+    sh_q[tid] = __bfloat162float(q_states[q_off + tid]);
+    __syncthreads();
+
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float value_acc = 0.0f;
+
+    // Eight warps score separate keys; the online softmax working set stays
+    // fixed-size even when the cached context is longer than the QSA budget.
+    for (int key_base = 0; key_base < visible_len; key_base += kKeysPerTile) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int key_pos = key_base + warp;
+        const bool key_valid = key_pos < visible_len &&
+            (valid_mask == nullptr || valid_mask[static_cast<std::size_t>(b) * max_seq_len + key_pos] != 0);
+        if (key_valid) {
+            const std::size_t kv_off = kv_batch_head_base +
+                static_cast<std::size_t>(key_pos) * kv_step_stride;
+            float partial = 0.0f;
+            for (int d = lane; d < head_dim; d += 32) {
+                partial += sh_q[d] * __bfloat162float(k_cache[kv_off + d]);
+            }
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                partial += __shfl_xor_sync(0xffffffffu, partial, offset);
+            }
+            if (lane == 0) {
+                sh_scores[warp] = partial * scale;
+            }
+        } else if (lane == 0) {
+            sh_scores[warp] = -INFINITY;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float tile_max = -INFINITY;
+            for (int i = 0; i < kKeysPerTile; ++i) {
+                tile_max = fmaxf(tile_max, sh_scores[i]);
+            }
+            if (!isfinite(tile_max)) {
+                sh_old_scale = 1.0f;
+                for (int i = 0; i < kKeysPerTile; ++i) sh_weights[i] = 0.0f;
+            } else {
+                const float next_max = fmaxf(running_max, tile_max);
+                sh_old_scale = isfinite(running_max) ? expf(running_max - next_max) : 0.0f;
+                float tile_sum = 0.0f;
+                for (int i = 0; i < kKeysPerTile; ++i) {
+                    const float weight = isfinite(sh_scores[i]) ? expf(sh_scores[i] - next_max) : 0.0f;
+                    sh_weights[i] = weight;
+                    tile_sum += weight;
+                }
+                running_sum = running_sum * sh_old_scale + tile_sum;
+                running_max = next_max;
+            }
+            sh_running_max = running_max;
+            sh_running_sum = running_sum;
+        }
+        __syncthreads();
+
+        value_acc *= sh_old_scale;
+        for (int i = 0; i < kKeysPerTile; ++i) {
+            const int key_pos = key_base + i;
+            if (key_pos < visible_len && sh_weights[i] != 0.0f) {
+                const std::size_t kv_off = kv_batch_head_base +
+                    static_cast<std::size_t>(key_pos) * kv_step_stride;
+                value_acc += sh_weights[i] * __bfloat162float(v_cache[kv_off + tid]);
+            }
+        }
+        running_max = sh_running_max;
+        running_sum = sh_running_sum;
+        __syncthreads();
+    }
+
+    const float attention = (running_sum > 0.0f) ? value_acc / running_sum : 0.0f;
+    const float attention_bf16 = __bfloat162float(__float2bfloat16(attention));
+    const float gate = __bfloat162float(gate_states[q_off + tid]);
+    const float sigmoid_bf16 = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-gate))));
+    attn_out[q_off + tid] = __float2bfloat16(attention_bf16 * sigmoid_bf16);
+}
+
 }  // namespace
 
 void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
@@ -1028,6 +1145,52 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
         num_kv_heads,
         head_dim);
     cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_forward_kernel");
+}
+
+void launch_dense_causal_gqa_forward(const void* q_bf16,
+                                     const void* gate_bf16,
+                                     const void* k_cache_bf16,
+                                     const void* v_cache_bf16,
+                                     const std::uint8_t* valid_mask_u8,
+                                     void* attn_out_bf16,
+                                     int batch_size,
+                                     int seq_len,
+                                     int past_len,
+                                     int max_seq_len,
+                                     int num_q_heads,
+                                     int num_kv_heads,
+                                     int head_dim,
+                                     cudaStream_t stream) {
+    if (batch_size <= 0 || seq_len <= 0 || past_len < 0 || max_seq_len <= 0 ||
+        static_cast<std::int64_t>(past_len) + seq_len > max_seq_len ||
+        num_q_heads <= 0 || num_kv_heads <= 0 ||
+        num_q_heads % num_kv_heads != 0 || head_dim != 256 || q_bf16 == nullptr ||
+        gate_bf16 == nullptr || k_cache_bf16 == nullptr || v_cache_bf16 == nullptr ||
+        attn_out_bf16 == nullptr) {
+        throw std::invalid_argument("dense causal GQA requires valid buffers, divisible head counts, and head_dim=256");
+    }
+
+    const std::int64_t rows = static_cast<std::int64_t>(batch_size) * seq_len;
+    if (rows > 2147483647LL / num_q_heads) {
+        throw std::invalid_argument("dense causal GQA grid exceeds the one-dimensional CUDA grid limit");
+    }
+    const std::int64_t num_blocks = rows * num_q_heads;
+
+    dense_causal_gqa_forward_kernel<<<static_cast<unsigned int>(num_blocks), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q_bf16),
+        static_cast<const __nv_bfloat16*>(gate_bf16),
+        static_cast<const __nv_bfloat16*>(k_cache_bf16),
+        static_cast<const __nv_bfloat16*>(v_cache_bf16),
+        valid_mask_u8,
+        static_cast<__nv_bfloat16*>(attn_out_bf16),
+        batch_size,
+        seq_len,
+        past_len,
+        max_seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim);
+    cuda::cuda_check(cudaGetLastError(), "dense_causal_gqa_forward_kernel");
 }
 
 }  // namespace homeengine::runtime
