@@ -484,13 +484,21 @@ int main() {
             "layer0_output_decode_gpu_matched", layer_outputs[0],
             layer0_refs / "decode_layer_00.bf16", 4 * 2560);
         require_layer0_boundary_parity("stateful decode", layer0_decode_metrics);
+        int missing_decode_layer_references = 0;
         for (int layer = 1; layer < 48; ++layer) {
             const auto number = (layer < 10 ? "0" : "") + std::to_string(layer);
             const auto name = "decode_step_0_layer_" + number + "_boundary";
             const auto filename = "decode_step_0_layer_" + number + ".bf16";
-            print_boundary_file(name.c_str(), layer_outputs[static_cast<std::size_t>(layer)],
-                                refs / filename, 4 * 2560);
+            const auto reference = refs / filename;
+            if (std::filesystem::exists(reference)) {
+                print_boundary_file(name.c_str(), layer_outputs[static_cast<std::size_t>(layer)],
+                                    reference, 4 * 2560);
+            } else {
+                ++missing_decode_layer_references;
+            }
         }
+        std::cout << "decode_layer_boundary_references_missing="
+                  << missing_decode_layer_references << "/47" << '\n';
         print_boundary_file("ple_input_decode", debug_buffers[3], layer0_refs / "decode_ple_input.bf16", 4 * 2560);
         print_metrics("layer0_output_vs_pre_ple_input_decode",
                       compare(copy_bf16(layer_outputs[0], 4 * 2560),

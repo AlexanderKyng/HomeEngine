@@ -1,8 +1,11 @@
 #include "homeengine/qwen38_flash_next_model.hpp"
 
+#include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/runtime_profile.hpp"
+#include "homeengine/w8a8_gemm.hpp"
+#include "homeengine/w8a8_linear.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -39,6 +42,7 @@ constexpr int kNgramK = 6;
 constexpr int kPleConvHistory = 9;
 constexpr int kExpertCount = 512;
 constexpr std::uint32_t kMul1 = 0x83DCD12Du;
+constexpr std::size_t kW8A8WorkspaceBytes = 32u * 1024u * 1024u;
 
 void write_profile_sample(std::uint64_t call, int seq_len, int layer, const char* phase,
                            std::chrono::steady_clock::duration duration) {
@@ -336,9 +340,10 @@ void ple_update_conv_state_kernel(const __half* old_state,
 }
 
 struct LoadedExl3Projection {
-    cuda::DeviceTensor trellis;
     cuda::DeviceTensor suh;
     cuda::DeviceTensor svh;
+    cuda::DeviceTensor w8a8_prepared_i8;
+    cuda::DeviceTensor w8a8_scale_f32;
     cuda::Exl3GpuPtrs ptrs;
 };
 
@@ -361,16 +366,40 @@ LoadedExl3Projection load_exl3_projection(const CheckpointStore& store,
         ti.shape[1] != static_cast<std::uint64_t>(n / 16)) {
         throw std::runtime_error("invalid EXL3 trellis geometry for " + tkey);
     }
-    const int k2 = cuda::exl3_k2_from_tile_width(static_cast<int>(ti.shape[2]));
+    const int tile_u16 = static_cast<int>(ti.shape[2]);
+    const int k2 = cuda::exl3_k2_from_tile_width(tile_u16);
     const std::string skey = base + ".suh";
     const std::string vkey = base + ".svh";
     store.validate_tensor(skey, safetensors::DType::F16, {static_cast<std::uint64_t>(k)});
     store.validate_tensor(vkey, safetensors::DType::F16, {static_cast<std::uint64_t>(n)});
+
+    const auto trellis = store.load_cpu(tkey);
+    if ((trellis.size() % sizeof(std::uint16_t)) != 0) {
+        throw std::runtime_error("invalid EXL3 trellis byte size for " + tkey);
+    }
+    const bool half_bpw = tile_u16 == 56;
+    const int bpw = half_bpw ? 3 : (k2 / 2);
+    std::vector<std::int8_t> prepared_host(static_cast<std::size_t>(n) * k);
+    std::vector<float> scales_host(static_cast<std::size_t>(n));
+    const cpu::Exl3ProjectionView cpu_proj{
+        reinterpret_cast<const std::uint16_t*>(trellis.data()), nullptr, nullptr,
+        k, n, bpw, half_bpw};
+    cpu::exl3_prepare_w8a8_prepared(cpu_proj, prepared_host.data(), scales_host.data());
+
     LoadedExl3Projection p;
-    p.trellis = store.load_device(tkey, pool);
     p.suh = store.load_device(skey, pool);
     p.svh = store.load_device(vkey, pool);
-    p.ptrs = {p.trellis.data_as<const std::uint16_t>(), p.suh.data(), p.svh.data(), k, n, k2};
+    p.w8a8_prepared_i8 = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::I8, {n, k});
+    p.w8a8_scale_f32 = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::F32, {n});
+    cuda::cuda_check(cudaMemcpy(p.w8a8_prepared_i8.data(), prepared_host.data(),
+                                prepared_host.size(), cudaMemcpyHostToDevice),
+                     "copy prepared INT8 lm_head weights");
+    cuda::cuda_check(cudaMemcpy(p.w8a8_scale_f32.data(), scales_host.data(),
+                                scales_host.size() * sizeof(float), cudaMemcpyHostToDevice),
+                     "copy INT8 lm_head scales");
+    p.ptrs = {nullptr, p.suh.data(), p.svh.data(), k, n, k2};
     return p;
 }
 
@@ -419,7 +448,7 @@ std::size_t cpu_expert_layer_payload_bytes(const CheckpointStore& store, int lay
     return bytes;
 }
 
-std::vector<std::size_t> model_pool_caps(int max_m, int vocab, std::size_t head_trellis_bytes) {
+std::vector<std::size_t> model_pool_caps(int max_m, int vocab) {
     const std::size_t M = static_cast<std::size_t>(max_m);
     const std::size_t H = kHidden;
     const std::size_t HC = kHcDim;
@@ -449,9 +478,14 @@ std::vector<std::size_t> model_pool_caps(int max_m, int vocab, std::size_t head_
         M * HC * 2,                                     // final mixer up logits
         M * H * 2,                                      // collapsed output
         M * V * 2,                                      // logits
-        M * H * 2,                                      // EXL3 head Hadamard input scratch
-        cuda::exl3_max_split_c_elements(max_m, {{H, static_cast<int>(V)}}, 16) * sizeof(float),
-        head_trellis_bytes,                             // head trellis
+        M * H * 2,                                      // W8A8 head Hadamard input scratch
+        M * H,                                          // INT8 head activation
+        M * sizeof(float),                              // head activation scales
+        M * V * sizeof(std::int32_t),                   // INT32 head accumulators
+        V * 2,                                          // last-token BF16 logits for greedy argmax
+        V * H,                                          // prepared INT8 head weights [N,K]
+        V * sizeof(float),                              // head per-column scales
+        kW8A8WorkspaceBytes,                            // cuBLASLt IMMA workspace
         H * 2,                                          // head SUH
         V * 2,                                          // head SVH
         HC * kPleConvHistory * 2,                       // PLE conv-state update scratch
@@ -629,6 +663,13 @@ struct Qwen38FlashNextTextModel::Impl {
     cuda::DeviceTensor ple_conv_weight;
     cuda::DeviceTensor ple_head_bias;
     LoadedExl3Projection lm_head;
+    cuda::DeviceTensor head_a_had_bf16;
+    cuda::DeviceTensor head_act_i8;
+    cuda::DeviceTensor head_act_scales_f32;
+    cuda::DeviceTensor head_accum_i32;
+    cuda::DeviceTensor head_w8a8_workspace;
+    cuda::DeviceTensor greedy_logits;
+    std::unique_ptr<cuda::W8A8Gemm> head_w8a8_gemm;
     cuda::DeviceTensor token_ids;
     cuda::DeviceTensor embed_out;
     cuda::DeviceTensor ping;
@@ -650,8 +691,6 @@ struct Qwen38FlashNextTextModel::Impl {
     cuda::DeviceTensor final_up_out;
     cuda::DeviceTensor collapsed;
     cuda::DeviceTensor logits;
-    cuda::DeviceTensor head_a_had;
-    cuda::DeviceTensor head_split_c;
     cuda::PinnedHostBuffer ngram_staging;
     std::vector<std::vector<int>> cpu_ids_by_layer;
     std::vector<std::size_t> cpu_layer_payload_bytes;
@@ -815,8 +854,7 @@ void Qwen38FlashNextTextModel::load() {
     p.ngram_meta = load_ngram_metadata(*p.ngram_store);
     const std::size_t raw_cap = static_cast<std::size_t>(p.max_m) * kNgramHeads * kNgramWords * sizeof(std::uint16_t);
     p.ngram_staging = cuda::PinnedHostBuffer(raw_cap);
-    const std::size_t head_trellis_bytes = p.model_store->info("lm_head.trellis").byte_size;
-    const auto model_caps = model_pool_caps(p.max_m, config_.vocab_size, head_trellis_bytes);
+    const auto model_caps = model_pool_caps(p.max_m, config_.vocab_size);
     if (config_.gpu_memory_limit_mib != 0) {
         constexpr std::size_t mib = 1024ull * 1024ull;
         if (config_.gpu_memory_limit_mib > std::numeric_limits<std::size_t>::max() / mib)
@@ -890,11 +928,16 @@ void Qwen38FlashNextTextModel::load() {
     p.final_up_out = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::F16, {M, kHcDim});
     p.collapsed = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::BF16, {M, kHidden});
     p.logits = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::BF16, {M, config_.vocab_size});
-    p.head_a_had = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::F16, {M, kHidden});
-    const std::size_t split_elems = cuda::exl3_max_split_c_elements(
-        p.max_m, {{kHidden, config_.vocab_size}}, 16);
-    p.head_split_c = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::F32,
-                                                   {static_cast<std::int64_t>(split_elems)});
+    p.greedy_logits = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::BF16,
+                                                    {config_.vocab_size});
+    p.head_a_had_bf16 = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::BF16, {M, kHidden});
+    p.head_act_i8 = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::I8, {M, kHidden});
+    p.head_act_scales_f32 = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::F32, {M});
+    p.head_accum_i32 = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::I32,
+                                                     {M, config_.vocab_size});
+    p.head_w8a8_workspace = cuda::DeviceTensor::allocate(*p.model_pool, safetensors::DType::U8,
+                                                         {static_cast<std::int64_t>(kW8A8WorkspaceBytes)});
+    p.head_w8a8_gemm = std::make_unique<cuda::W8A8Gemm>(p.head_w8a8_workspace.lease());
 
     MultiLayerConfig pool_cfg = config_.layers;
     pool_cfg.checkpoint_dir = resolve_checkpoint_dir(pool_cfg.checkpoint_dir);
@@ -1074,7 +1117,8 @@ void Qwen38FlashNextTextModel::load() {
     p.resident_bytes = p.embedding.byte_size() + p.final_norm.byte_size() + p.final_down.byte_size() +
         p.final_up.byte_size() + p.ple_key_proj.byte_size() + p.ple_value_proj.byte_size() +
         p.ple_norm_key.byte_size() + p.ple_norm_query.byte_size() + p.ple_norm_conv.byte_size() +
-        p.ple_conv_weight.byte_size() + p.ple_head_bias.byte_size() + p.lm_head.trellis.byte_size() +
+        p.ple_conv_weight.byte_size() + p.ple_head_bias.byte_size() +
+        p.lm_head.w8a8_prepared_i8.byte_size() + p.lm_head.w8a8_scale_f32.byte_size() +
         p.lm_head.suh.byte_size() + p.lm_head.svh.byte_size();
     p.loaded = true;
     write_profile_sample(0, 0, -1, "model_load", std::chrono::steady_clock::now() - load_start);
@@ -1322,20 +1366,39 @@ void Qwen38FlashNextTextModel::forward_impl(std::span<const std::int32_t> token_
     cuda::f16_to_bf16(p.final_up_out.data(), p.ple_normed_f16.data(), static_cast<std::size_t>(readout_m) * kHcDim, stream);
     cuda::hc_mix_streams_bf16(p.ple_normed_f16.data(), p.final_normed.data(), p.collapsed.data(),
                               readout_m, kHcCount, kHidden, stream);
-    cuda::Exl3LinearScratch scratch{p.head_a_had.data(), p.head_split_c.data_as<float>(), 16};
-    cuda::exl3_linear_bf16(p.collapsed.data(), p.lm_head.ptrs, scratch,
-                           p.logits.data(), readout_m, stream);
+    cuda::exl3_w8a8_input_transform_bf16(
+        p.collapsed.data(), p.lm_head.suh.data(), p.head_a_had_bf16.data(),
+        readout_m, kHidden, stream);
+    p.collapsed.lease().record_use(stream);
+    p.lm_head.suh.lease().record_use(stream);
+    p.head_a_had_bf16.lease().record_use(stream);
+    cuda::w8a8_linear_prepared(
+        *p.head_w8a8_gemm,
+        p.head_a_had_bf16.lease(),
+        p.head_act_i8.lease(),
+        p.head_act_scales_f32.lease(),
+        p.lm_head.w8a8_prepared_i8.lease(),
+        p.lm_head.w8a8_scale_f32.lease(),
+        p.head_accum_i32.lease(),
+        p.logits.lease(),
+        readout_m,
+        config_.vocab_size,
+        kHidden,
+        stream);
+    void* final_logits = last_token_only ? p.greedy_logits.data() : logits_bf16;
+    cuda::exl3_w8a8_output_transform_bf16(
+        p.logits.data(), p.lm_head.svh.data(), final_logits,
+        readout_m, config_.vocab_size, stream);
+    p.logits.lease().record_use(stream);
+    p.lm_head.svh.lease().record_use(stream);
+    if (last_token_only) p.greedy_logits.lease().record_use(stream);
     if (last_token_only) {
         bf16_greedy_argmax_kernel<<<1, 1024, 0, stream>>>(
-            p.logits.data_as<const __nv_bfloat16>(), config_.vocab_size,
+            p.greedy_logits.data_as<const __nv_bfloat16>(), config_.vocab_size,
             p.token_ids.data_as<int>());
         cuda::cuda_check(cudaGetLastError(), "bf16_greedy_argmax_kernel");
         cuda::cuda_check(cudaMemcpyAsync(greedy_token, p.token_ids.data(), sizeof(int),
                                          cudaMemcpyDeviceToHost, stream), "copy greedy token ID");
-    } else {
-        cuda::cuda_check(cudaMemcpyAsync(logits_bf16, p.logits.data(),
-            static_cast<std::size_t>(seq_len) * config_.vocab_size * sizeof(std::uint16_t),
-            cudaMemcpyDeviceToDevice, stream), "copy text logits to caller output");
     }
     cuda::cuda_check(cudaStreamSynchronize(stream), "complete full text-model forward");
     write_profile_sample(profile_call, seq_len, -1, "final_readout_and_logits", std::chrono::steady_clock::now() - readout_start);

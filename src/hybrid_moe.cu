@@ -37,6 +37,15 @@ void split_topk_ids_by_residency_kernel(const std::int32_t* __restrict__ topk_id
     }
 }
 
+__global__ __launch_bounds__(256)
+void fill_shared_expert_routes_kernel(std::int32_t* ids, float* weights, int count) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        ids[idx] = 0;
+        weights[idx] = 1.0f;
+    }
+}
+
 void run_shared_expert(cuda::CublasBf16Gemm& bf16_gemm,
                        const void* input_bf16,
                        const SharedExpertExecParams& shared_params,
@@ -90,6 +99,28 @@ void run_shared_expert(cuda::CublasBf16Gemm& bf16_gemm,
                       static_cast<std::size_t>(num_tokens), stream);
 }
 
+void run_shared_expert_gate(cuda::CublasBf16Gemm& bf16_gemm,
+                            const void* input_bf16,
+                            const SharedExpertExecParams& shared_params,
+                            cuda::DeviceTensor& d_shared_gate_logit,
+                            cuda::DeviceTensor& d_shared_in_f16,
+                            cuda::DeviceTensor& d_shared_gate_logit_f16,
+                            int num_tokens,
+                            int hidden_dim,
+                            cudaStream_t stream) {
+    if (shared_params.use_exl3) {
+        cuda::bf16_to_f16(input_bf16, d_shared_in_f16.data(),
+                          static_cast<std::size_t>(num_tokens) * hidden_dim, stream);
+        bf16_gemm.linear_f16(d_shared_in_f16.data(), shared_params.f16_expert_gate_w,
+                             d_shared_gate_logit_f16.data(), num_tokens, 1, hidden_dim, stream);
+        cuda::f16_to_bf16(d_shared_gate_logit_f16.data(), d_shared_gate_logit.data(),
+                          static_cast<std::size_t>(num_tokens), stream);
+    } else {
+        bf16_gemm.linear(input_bf16, shared_params.bf16_expert_gate_w,
+                         d_shared_gate_logit.data(), num_tokens, 1, hidden_dim, stream);
+    }
+}
+
 }  // namespace
 
 HybridMoeWorkspace::HybridMoeWorkspace(
@@ -128,6 +159,7 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
       w4a16_experts_(static_cast<std::size_t>(num_experts)),
       bf16_experts_(static_cast<std::size_t>(num_experts)),
       gpu_exl3_experts_(static_cast<std::size_t>(num_experts)),
+      gpu_w8a8_experts_(static_cast<std::size_t>(num_experts)),
       cpu_exl3_storage_(static_cast<std::size_t>(num_experts)),
       transfer_stream_(device),
       compute_ready_event_(device),
@@ -198,8 +230,51 @@ void HybridMoeExecutor::set_gpu_exl3_expert(int expert_id, OwnedGpuExl3Expert ex
     finalized_ = false;
 }
 
+void HybridMoeExecutor::set_gpu_w8a8_expert(int expert_id, OwnedGpuW8A8Expert expert) {
+    if (expert_id < 0 || expert_id >= num_experts_) {
+        throw std::out_of_range("set_gpu_w8a8_expert: expert_id out of range");
+    }
+    if (expert.gate.k != hidden_dim_ || expert.gate.n != inter_dim_ ||
+        expert.up.k != hidden_dim_ || expert.up.n != inter_dim_ ||
+        expert.down.k != inter_dim_ || expert.down.n != hidden_dim_) {
+        throw std::invalid_argument("set_gpu_w8a8_expert: expert dimensions mismatch MoE config");
+    }
+    if (!expert.gate.weights_nk_i8 || !expert.gate.weight_scales_n_f32 ||
+        !expert.gate.suh_f16 || !expert.gate.svh_f16 ||
+        !expert.up.weights_nk_i8 || !expert.up.weight_scales_n_f32 ||
+        !expert.up.suh_f16 || !expert.up.svh_f16 ||
+        !expert.down.weights_nk_i8 || !expert.down.weight_scales_n_f32 ||
+        !expert.down.suh_f16 || !expert.down.svh_f16) {
+        throw std::invalid_argument("set_gpu_w8a8_expert: projection buffers are incomplete");
+    }
+    residencies_[expert_id] = ExpertResidency::GpuW8A8;
+    gpu_w8a8_experts_[expert_id] = std::move(expert);
+    finalized_ = false;
+}
+
 void HybridMoeExecutor::enable_exl3_shared_expert() {
     exl3_shared_expert_enabled_ = true;
+    w8a8_shared_expert_enabled_ = false;
+    finalized_ = false;
+}
+
+void HybridMoeExecutor::set_shared_w8a8_expert(OwnedGpuW8A8Expert expert) {
+    if (expert.gate.k != hidden_dim_ || expert.gate.n != inter_dim_ ||
+        expert.up.k != hidden_dim_ || expert.up.n != inter_dim_ ||
+        expert.down.k != inter_dim_ || expert.down.n != hidden_dim_) {
+        throw std::invalid_argument("set_shared_w8a8_expert: expert dimensions mismatch MoE config");
+    }
+    if (!expert.gate.weights_nk_i8 || !expert.gate.weight_scales_n_f32 ||
+        !expert.gate.suh_f16 || !expert.gate.svh_f16 ||
+        !expert.up.weights_nk_i8 || !expert.up.weight_scales_n_f32 ||
+        !expert.up.suh_f16 || !expert.up.svh_f16 ||
+        !expert.down.weights_nk_i8 || !expert.down.weight_scales_n_f32 ||
+        !expert.down.suh_f16 || !expert.down.svh_f16) {
+        throw std::invalid_argument("set_shared_w8a8_expert: projection buffers are incomplete");
+    }
+    shared_w8a8_expert_ = std::move(expert);
+    w8a8_shared_expert_enabled_ = true;
+    exl3_shared_expert_enabled_ = false;
     finalized_ = false;
 }
 
@@ -213,7 +288,9 @@ void HybridMoeExecutor::begin_layer_reload() {
     has_w4a16_experts_ = false;
     has_bf16_experts_ = false;
     has_gpu_exl3_experts_ = false;
+    has_gpu_w8a8_experts_ = false;
     exl3_shared_expert_enabled_ = false;
+    w8a8_shared_expert_enabled_ = false;
     uniform_gpu_exl3_gate_k2_ = 0;
     uniform_gpu_exl3_up_k2_ = 0;
     uniform_gpu_exl3_down_k2_ = 0;
@@ -222,6 +299,8 @@ void HybridMoeExecutor::begin_layer_reload() {
     for (auto& expert : w4a16_experts_) expert = OwnedW4A16Expert{};
     for (auto& expert : bf16_experts_) expert = OwnedBf16Expert{};
     for (auto& expert : gpu_exl3_experts_) expert = OwnedGpuExl3Expert{};
+    for (auto& expert : gpu_w8a8_experts_) expert = OwnedGpuW8A8Expert{};
+    shared_w8a8_expert_ = OwnedGpuW8A8Expert{};
     for (std::size_t i = 0; i < residencies_.size(); ++i) {
         if (residencies_[i] != ExpertResidency::CpuExl3) residencies_[i] = ExpertResidency::Unassigned;
     }
@@ -267,6 +346,7 @@ void HybridMoeExecutor::finalize() {
     std::vector<cuda::W4A16ExpertPtrs> h_w4a16(static_cast<std::size_t>(num_experts_));
     std::vector<cuda::Bf16ExpertPtrs> h_bf16(static_cast<std::size_t>(num_experts_));
     std::vector<cuda::Exl3GpuExpertPtrs> h_gpu_exl3(static_cast<std::size_t>(num_experts_));
+    std::vector<cuda::Exl3W8A8GpuExpertPtrs> h_gpu_w8a8(static_cast<std::size_t>(num_experts_));
 
     int first_gate_k2 = -1;
     int first_up_k2 = -1;
@@ -312,13 +392,18 @@ void HybridMoeExecutor::finalize() {
                 same_up_k2 = same_up_k2 && (ex.up.k2 == first_up_k2);
                 same_down_k2 = same_down_k2 && (ex.down.k2 == first_down_k2);
             }
+        } else if (r == ExpertResidency::GpuW8A8) {
+            has_gpu_w8a8_experts_ = true;
+            h_gpu_w8a8[e] = gpu_w8a8_experts_[e].ptrs();
+            gpu_bytes += gpu_w8a8_experts_[e].bytes();
         }
     }
 
     const int gpu_backend_count =
-        (has_w4a16_experts_ ? 1 : 0) + (has_bf16_experts_ ? 1 : 0) + (has_gpu_exl3_experts_ ? 1 : 0);
+        (has_w4a16_experts_ ? 1 : 0) + (has_bf16_experts_ ? 1 : 0) +
+        (has_gpu_exl3_experts_ ? 1 : 0) + (has_gpu_w8a8_experts_ ? 1 : 0);
     if (gpu_backend_count > 1) {
-        throw std::runtime_error("HybridMoeExecutor cannot mix GPU W4A16, BF16, and EXL3 expert backends in one layer");
+        throw std::runtime_error("HybridMoeExecutor cannot mix GPU W4A16, BF16, EXL3, and W8A8 expert backends in one layer");
     }
 
     if (has_gpu_exl3_experts_) {
@@ -375,7 +460,70 @@ void HybridMoeExecutor::finalize() {
                 *scratch_pool_, safetensors::DType::BF16, {static_cast<std::int64_t>(pairs), hidden_dim_});
         }
     }
-    if (exl3_shared_expert_enabled_) {
+    if (has_gpu_w8a8_experts_) {
+        if (!d_gpu_w8a8_table_) {
+            d_gpu_w8a8_table_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::U8,
+                {static_cast<std::int64_t>(num_experts_) *
+                 static_cast<std::int64_t>(sizeof(cuda::Exl3W8A8GpuExpertPtrs))});
+        }
+        cuda::cuda_check(cudaMemcpy(d_gpu_w8a8_table_.data(), h_gpu_w8a8.data(),
+                                    h_gpu_w8a8.size() * sizeof(cuda::Exl3W8A8GpuExpertPtrs),
+                                    cudaMemcpyHostToDevice),
+                         "upload GPU W8A8 expert pointer table");
+
+    }
+    if (w8a8_shared_expert_enabled_) {
+        const auto shared_ptrs = shared_w8a8_expert_.ptrs();
+        if (!d_shared_w8a8_table_) {
+            d_shared_w8a8_table_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::U8, {sizeof(cuda::Exl3W8A8GpuExpertPtrs)});
+        }
+        cuda::cuda_check(cudaMemcpy(d_shared_w8a8_table_.data(), &shared_ptrs,
+                                    sizeof(shared_ptrs), cudaMemcpyHostToDevice),
+                         "upload shared W8A8 expert pointer table");
+        gpu_bytes += shared_w8a8_expert_.bytes();
+    }
+    if (has_gpu_w8a8_experts_ || w8a8_shared_expert_enabled_) {
+        const std::size_t pairs = static_cast<std::size_t>(max_tokens_) * topk_;
+        if (!d_exl3_exp_counts_) {
+            d_exl3_exp_counts_ = cuda::DeviceTensor::allocate(*scratch_pool_, safetensors::DType::I32, {num_experts_});
+            d_exl3_exp_offsets_ = cuda::DeviceTensor::allocate(*scratch_pool_, safetensors::DType::I32, {num_experts_});
+            d_exl3_sorted_pairs_ = cuda::DeviceTensor::allocate(*scratch_pool_, safetensors::DType::I32, {static_cast<std::int64_t>(pairs)});
+            d_exl3_tiles_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::U8,
+                {static_cast<std::int64_t>(pairs) * static_cast<std::int64_t>(sizeof(cuda::Exl3MoeTile))});
+            d_exl3_num_tiles_ = cuda::DeviceTensor::allocate(*scratch_pool_, safetensors::DType::I32, {1});
+        }
+        const int max_k = std::max(hidden_dim_, inter_dim_);
+        if (!d_exl3_w8a8_transformed_bf16_) {
+            d_exl3_w8a8_transformed_bf16_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::BF16,
+                {static_cast<std::int64_t>(pairs), max_k});
+            d_exl3_w8a8_activation_i8_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::I8,
+                {static_cast<std::int64_t>(pairs), max_k});
+            d_exl3_w8a8_activation_scales_f32_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::F32, {static_cast<std::int64_t>(pairs)});
+        }
+        if (!d_exl3_gate_bf16_) {
+            d_exl3_gate_bf16_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::BF16, {static_cast<std::int64_t>(pairs), inter_dim_});
+            d_exl3_up_bf16_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::BF16, {static_cast<std::int64_t>(pairs), inter_dim_});
+            d_exl3_pair_out_bf16_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::BF16, {static_cast<std::int64_t>(pairs), hidden_dim_});
+            d_mid_bf16_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::BF16, {static_cast<std::int64_t>(pairs), inter_dim_});
+        }
+        if (w8a8_shared_expert_enabled_ && !d_exl3_w8a8_shared_ids_i32_) {
+            d_exl3_w8a8_shared_ids_i32_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::I32, {max_tokens_});
+            d_exl3_w8a8_shared_weights_f32_ = cuda::DeviceTensor::allocate(
+                *scratch_pool_, safetensors::DType::F32, {max_tokens_});
+        }
+    }
+    if (exl3_shared_expert_enabled_ || w8a8_shared_expert_enabled_) {
         if (!d_exl3_lin_a_had_f16_) {
             const int k_max = std::max(hidden_dim_, inter_dim_);
             const std::size_t split_c_elems = cuda::exl3_max_split_c_elements(
@@ -440,6 +588,20 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
     cuda::DeviceGuard guard(device_);
     const int total_pairs = num_tokens * topk_;
     const std::size_t hidden_bytes = static_cast<std::size_t>(num_tokens) * hidden_dim_ * sizeof(std::uint16_t);
+    const cuda::Exl3W8A8MoeScratch w8a8_scratch{
+        d_exl3_exp_counts_.data_as<int>(),
+        d_exl3_exp_offsets_.data_as<int>(),
+        d_exl3_sorted_pairs_.data_as<int>(),
+        static_cast<cuda::Exl3MoeTile*>(d_exl3_tiles_.data()),
+        d_exl3_num_tiles_.data_as<int>(),
+        d_exl3_w8a8_transformed_bf16_.data(),
+        d_exl3_w8a8_activation_i8_.data_as<std::int8_t>(),
+        d_exl3_w8a8_activation_scales_f32_.data_as<float>(),
+        d_exl3_gate_bf16_.data(),
+        d_exl3_up_bf16_.data(),
+        d_mid_bf16_.data(),
+        d_exl3_pair_out_bf16_.data(),
+    };
 
     auto run_gpu_routed = [&](const std::int32_t* active_topk_ids) {
         if (has_w4a16_experts_) {
@@ -501,21 +663,62 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                 uniform_gpu_exl3_up_k2_,
                 uniform_gpu_exl3_down_k2_,
                 compute_stream);
+        } else if (has_gpu_w8a8_experts_) {
+            cuda::exl3_w8a8_moe_forward(
+                input_bf16,
+                d_gpu_w8a8_table_.data_as<cuda::Exl3W8A8GpuExpertPtrs>(),
+                active_topk_ids,
+                d_topk_weights_f32,
+                w8a8_scratch,
+                d_routed_gpu_out_.data(),
+                num_tokens,
+                topk_,
+                num_experts_,
+                hidden_dim_,
+                inter_dim_,
+                compute_stream);
         } else {
             cuda::cuda_check(cudaMemsetAsync(d_routed_gpu_out_.data(), 0, hidden_bytes, compute_stream),
                              "zero routed gpu output");
         }
     };
 
+    auto run_shared = [&]() {
+        if (!w8a8_shared_expert_enabled_) {
+            run_shared_expert(bf16_gemm, input_bf16, shared_params,
+                              d_shared_gate_, d_shared_up_, d_shared_mid_,
+                              d_shared_out_, d_shared_gate_logit_,
+                              d_shared_in_f16_, d_shared_gate_logit_f16_,
+                              d_exl3_lin_a_had_f16_, d_exl3_lin_split_c_f32_, 16,
+                              num_tokens, hidden_dim_, inter_dim_, compute_stream);
+            return;
+        }
+        fill_shared_expert_routes_kernel<<<(num_tokens + 255) / 256, 256, 0, compute_stream>>>(
+            d_exl3_w8a8_shared_ids_i32_.data_as<std::int32_t>(),
+            d_exl3_w8a8_shared_weights_f32_.data_as<float>(), num_tokens);
+        cuda::cuda_check(cudaGetLastError(), "fill_shared_expert_routes_kernel");
+        cuda::exl3_w8a8_moe_forward(
+            input_bf16,
+            d_shared_w8a8_table_.data_as<cuda::Exl3W8A8GpuExpertPtrs>(),
+            d_exl3_w8a8_shared_ids_i32_.data_as<std::int32_t>(),
+            d_exl3_w8a8_shared_weights_f32_.data_as<float>(),
+            w8a8_scratch,
+            d_shared_out_.data(),
+            num_tokens,
+            1,
+            1,
+            hidden_dim_,
+            inter_dim_,
+            compute_stream);
+        run_shared_expert_gate(bf16_gemm, input_bf16, shared_params,
+                               d_shared_gate_logit_, d_shared_in_f16_,
+                               d_shared_gate_logit_f16_, num_tokens, hidden_dim_, compute_stream);
+    };
+
     if (!has_cpu_experts_) {
         run_gpu_routed(d_topk_ids);
 
-        run_shared_expert(bf16_gemm, input_bf16, shared_params,
-                          d_shared_gate_, d_shared_up_, d_shared_mid_,
-                          d_shared_out_, d_shared_gate_logit_,
-                          d_shared_in_f16_, d_shared_gate_logit_f16_,
-                          d_exl3_lin_a_had_f16_, d_exl3_lin_split_c_f32_, 16,
-                          num_tokens, hidden_dim_, inter_dim_, compute_stream);
+        run_shared();
 
         cuda::combine_moe_outputs_bf16(
             d_routed_gpu_out_.data(),
@@ -569,12 +772,7 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
     // Execute GPU experts and shared expert concurrently while D2H finishes.
     run_gpu_routed(d_gpu_topk_ids_.data_as<std::int32_t>());
 
-    run_shared_expert(bf16_gemm, input_bf16, shared_params,
-                      d_shared_gate_, d_shared_up_, d_shared_mid_,
-                      d_shared_out_, d_shared_gate_logit_,
-                      d_shared_in_f16_, d_shared_gate_logit_f16_,
-                      d_exl3_lin_a_had_f16_, d_exl3_lin_split_c_f32_, 16,
-                      num_tokens, hidden_dim_, inter_dim_, compute_stream);
+    run_shared();
 
     d2h_done_event_.synchronize();
 

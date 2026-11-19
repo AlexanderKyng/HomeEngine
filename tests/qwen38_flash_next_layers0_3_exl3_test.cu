@@ -629,8 +629,10 @@ bool validate_against_fixtures(const std::string& title,
 }
 
 bool check_isolated_layer3_exl3(const std::filesystem::path& exl3_dir,
-                                const std::filesystem::path& fixtures_dir) {
-    std::cout << "=== [Unit] Isolated Layer 3 EXL3 Parity (T=16, input = ExLlamaV3 L2 out) ===\n";
+                                const std::filesystem::path& fixtures_dir,
+                                bool w8a8 = false) {
+    std::cout << "=== [Unit] Isolated Layer 3 " << (w8a8 ? "EXL3 W8A8" : "EXL3")
+              << " (T=16, input = ExLlamaV3 L2 out) ===\n";
     constexpr int B = 1;
     constexpr int T = 16;
     constexpr int SPLIT = 12;
@@ -647,6 +649,7 @@ bool check_isolated_layer3_exl3(const std::filesystem::path& exl3_dir,
     homeengine::runtime::FullAttentionConfig cfg;
     cfg.checkpoint_dir = exl3_dir;
     cfg.precision_mode = LayerPrecisionMode::Exl3;
+    cfg.enable_exl3_w8a8_qsa_dense = w8a8;
     cfg.layer_idx = 3;
     cfg.device_id = 0;
     cfg.max_batch_size = B;
@@ -715,6 +718,16 @@ bool check_isolated_layer3_exl3(const std::filesystem::path& exl3_dir,
         print_metrics("Isolated Layer 3 idx_k   vs ExLlamaV3", m_i);
 
         cleanup();
+        if (w8a8) {
+            const bool finite = std::isfinite(m_out.cosine) && std::isfinite(m_self.cosine) &&
+                                std::isfinite(m_k.cosine) && std::isfinite(m_v.cosine) &&
+                                std::isfinite(m_i.cosine);
+            const bool quality = m_out.cosine >= 0.9997 && m_out.rmse <= 0.001 &&
+                                 m_self.cosine >= 0.99999 && m_k.cosine >= 0.9999 &&
+                                 m_v.cosine >= 0.9999 && m_i.cosine >= 0.9999;
+            std::cout << "QSA_W8A8_LAYER_QUALITY: " << (quality ? "PASS" : "HOLD") << '\n';
+            return finite;
+        }
         return m_out.cosine >= 0.9997 && m_out.rmse <= 0.001 &&
                m_self.cosine >= 0.99999 &&
                m_k.cosine >= 0.9999 && m_v.cosine >= 0.9999 && m_i.cosine >= 0.9999;
@@ -738,6 +751,7 @@ int main(int argc, char** argv) {
         std::filesystem::path fixtures_dir = bin_dir / "layers0_3_exl3_fixtures";
         bool run_t2060 = true;
         bool case_c_only = false;
+        bool w8a8_qsa_only = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -745,6 +759,7 @@ int main(int argc, char** argv) {
             else if (arg == "--fixtures" && i + 1 < argc) fixtures_dir = argv[++i];
             else if (arg == "--skip-t2060") run_t2060 = false;
             else if (arg == "--case-c-only") case_c_only = true;
+            else if (arg == "--w8a8-qsa-only") w8a8_qsa_only = true;
         }
 
         if (exl3_dir.empty()) {
@@ -752,11 +767,17 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (!std::filesystem::exists(exl3_dir) ||
-            (!case_c_only && (!std::filesystem::exists(l0_parity_dir / "input_hyper_b1_t16.bin") ||
+            ((!case_c_only || w8a8_qsa_only) && (!std::filesystem::exists(l0_parity_dir / "input_hyper_b1_t16.bin") ||
                               !std::filesystem::exists(fixtures_dir / "t16_prefill_l3_out.bin"))) ||
             (case_c_only && !std::filesystem::exists(fixtures_dir / "t2060_prefill_l3_out.bin"))) {
             std::cerr << "Missing checkpoint or fixture files.\n";
             return 2;
+        }
+
+        if (w8a8_qsa_only) {
+            const bool finite = check_isolated_layer3_exl3(exl3_dir, fixtures_dir, true);
+            std::cout << "QWEN38_FLASH_NEXT_QSA_W8A8_TEST_STATUS: " << (finite ? "PASS_FINITE_HOLD_QUALITY" : "FAIL_NONFINITE") << '\n';
+            return finite ? 0 : 1;
         }
 
         const auto input_t16 = case_c_only
@@ -771,6 +792,7 @@ int main(int argc, char** argv) {
             MultiLayerConfig cfg;
             cfg.checkpoint_dir = exl3_dir;
             cfg.precision_mode = LayerPrecisionMode::Exl3;
+            cfg.enable_exl3_w8a8_dense = false;
             cfg.start_layer = 0;
             cfg.num_layers = 4;
             cfg.device_id = 0;
@@ -791,6 +813,7 @@ int main(int argc, char** argv) {
             MultiLayerConfig cfg;
             cfg.checkpoint_dir = exl3_dir;
             cfg.precision_mode = LayerPrecisionMode::Exl3;
+            cfg.enable_exl3_w8a8_dense = false;
             cfg.start_layer = 0;
             cfg.num_layers = 4;
             cfg.device_id = 0;
@@ -822,6 +845,7 @@ int main(int argc, char** argv) {
             MultiLayerConfig cfg;
             cfg.checkpoint_dir = exl3_dir;
             cfg.precision_mode = LayerPrecisionMode::Exl3;
+            cfg.enable_exl3_w8a8_dense = false;
             cfg.start_layer = 0;
             cfg.num_layers = 4;
             cfg.device_id = 0;

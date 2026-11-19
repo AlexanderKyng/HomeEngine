@@ -21,6 +21,7 @@ enum class ExpertResidency : std::uint8_t {
     CpuExl3    = 2,
     GpuBf16    = 3,
     GpuExl3    = 4,
+    GpuW8A8    = 5,
 };
 
 struct OwnedExl3Projection {
@@ -111,6 +112,45 @@ struct OwnedGpuExl3Expert {
     }
 };
 
+struct OwnedGpuW8A8Projection {
+    cuda::DeviceTensor weights_nk_i8;  // raw signed INT8 [N,K]
+    cuda::DeviceTensor weight_scales_n_f32; // [N]
+    cuda::DeviceTensor suh_f16;        // [K]
+    cuda::DeviceTensor svh_f16;        // [N]
+    int k = 0;
+    int n = 0;
+
+    [[nodiscard]] cuda::Exl3W8A8GpuPtrs ptrs() const noexcept {
+        return cuda::Exl3W8A8GpuPtrs{
+            weights_nk_i8.data_as<const std::int8_t>(),
+            weight_scales_n_f32.data_as<const float>(),
+            suh_f16.data(),
+            svh_f16.data(),
+            k,
+            n,
+        };
+    }
+
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return weights_nk_i8.byte_size() + weight_scales_n_f32.byte_size() +
+               suh_f16.byte_size() + svh_f16.byte_size();
+    }
+};
+
+struct OwnedGpuW8A8Expert {
+    OwnedGpuW8A8Projection gate;
+    OwnedGpuW8A8Projection up;
+    OwnedGpuW8A8Projection down;
+
+    [[nodiscard]] cuda::Exl3W8A8GpuExpertPtrs ptrs() const noexcept {
+        return cuda::Exl3W8A8GpuExpertPtrs{gate.ptrs(), up.ptrs(), down.ptrs()};
+    }
+
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return gate.bytes() + up.bytes() + down.bytes();
+    }
+};
+
 struct SharedExpertExecParams {
     bool use_exl3 = false;
     const void* bf16_gate_w = nullptr;
@@ -165,8 +205,10 @@ public:
     void set_w4a16_expert(int expert_id, OwnedW4A16Expert expert);
     void set_bf16_expert(int expert_id, OwnedBf16Expert expert);
     void set_gpu_exl3_expert(int expert_id, OwnedGpuExl3Expert expert);
+    void set_gpu_w8a8_expert(int expert_id, OwnedGpuW8A8Expert expert);
     void set_cpu_exl3_expert(int expert_id, OwnedExl3Expert expert);
     void enable_exl3_shared_expert();
+    void set_shared_w8a8_expert(OwnedGpuW8A8Expert expert);
     [[nodiscard]] bool has_cpu_exl3_expert(int expert_id) const noexcept;
     // Start reloading one layer's GPU-resident weights while retaining prepared CPU experts.
     void begin_layer_reload();
@@ -203,6 +245,7 @@ public:
     [[nodiscard]] bool has_gpu_w4a16_experts() const noexcept { return has_w4a16_experts_; }
     [[nodiscard]] bool has_gpu_bf16_experts() const noexcept { return has_bf16_experts_; }
     [[nodiscard]] bool has_gpu_exl3_experts() const noexcept { return has_gpu_exl3_experts_; }
+    [[nodiscard]] bool has_gpu_w8a8_experts() const noexcept { return has_gpu_w8a8_experts_; }
 
 private:
     int device_ = 0;
@@ -216,7 +259,9 @@ private:
     bool has_w4a16_experts_ = false;
     bool has_bf16_experts_ = false;
     bool has_gpu_exl3_experts_ = false;
+    bool has_gpu_w8a8_experts_ = false;
     bool exl3_shared_expert_enabled_ = false;
+    bool w8a8_shared_expert_enabled_ = false;
     int uniform_gpu_exl3_gate_k2_ = 0;
     int uniform_gpu_exl3_up_k2_ = 0;
     int uniform_gpu_exl3_down_k2_ = 0;
@@ -228,6 +273,8 @@ private:
     std::vector<OwnedW4A16Expert> w4a16_experts_;
     std::vector<OwnedBf16Expert> bf16_experts_;
     std::vector<OwnedGpuExl3Expert> gpu_exl3_experts_;
+    std::vector<OwnedGpuW8A8Expert> gpu_w8a8_experts_;
+    OwnedGpuW8A8Expert shared_w8a8_expert_;
     std::vector<OwnedExl3Expert> cpu_exl3_storage_;
     std::vector<cpu::Exl3ExpertView> cpu_exl3_views_;
 
@@ -236,6 +283,8 @@ private:
     cuda::DeviceTensor d_w4a16_table_;
     cuda::DeviceTensor d_bf16_table_;
     cuda::DeviceTensor d_gpu_exl3_table_;
+    cuda::DeviceTensor d_gpu_w8a8_table_;
+    cuda::DeviceTensor d_shared_w8a8_table_;
 
     // Preallocated scratch for MoE execution (bounded by max_tokens_).
     cuda::DeviceTensor d_gpu_topk_ids_;
@@ -260,6 +309,11 @@ private:
     cuda::DeviceTensor d_exl3_gate_bf16_;
     cuda::DeviceTensor d_exl3_up_bf16_;
     cuda::DeviceTensor d_exl3_pair_out_bf16_;
+    cuda::DeviceTensor d_exl3_w8a8_transformed_bf16_;
+    cuda::DeviceTensor d_exl3_w8a8_activation_i8_;
+    cuda::DeviceTensor d_exl3_w8a8_activation_scales_f32_;
+    cuda::DeviceTensor d_exl3_w8a8_shared_ids_i32_;
+    cuda::DeviceTensor d_exl3_w8a8_shared_weights_f32_;
     cuda::DeviceTensor d_exl3_lin_a_had_f16_;
     cuda::DeviceTensor d_exl3_lin_split_c_f32_;
     cuda::DeviceTensor d_shared_in_f16_;

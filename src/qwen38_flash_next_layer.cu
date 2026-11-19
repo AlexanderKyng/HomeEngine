@@ -375,6 +375,14 @@ struct CommonMoeWeights {
     OwnedGpuExl3Projection shared_exl3_down;
 };
 
+OwnedGpuW8A8Projection load_exl3_w8a8_gpu_proj(const CheckpointStore& store,
+                                                int layer_idx,
+                                                const std::string& suffix,
+                                                int k,
+                                                int n,
+                                                cuda::DeviceBufferPool& weight_pool,
+                                                cudaStream_t stream);
+
 OwnedExl3Projection load_exl3_proj(const std::filesystem::path& trellis_path,
                                    const std::filesystem::path& suh_path,
                                    const std::filesystem::path& svh_path,
@@ -573,9 +581,11 @@ CommonMoeWeights load_common_moe_weights(
     int moe_intermediate_size,
     int shared_expert_intermediate_size,
     LayerPrecisionMode precision_mode,
+    bool w8a8_exl3,
     const std::unordered_map<int, Exl3ExpertFiles>& cpu_exl3_experts,
     const std::vector<int>& cpu_exl3_expert_ids,
     cuda::DeviceBufferPool& weight_pool,
+    cudaStream_t load_stream,
     HybridMoeExecutor& moe) {
     const std::uint64_t H = static_cast<std::uint64_t>(hidden_size);
     const std::uint64_t inter = static_cast<std::uint64_t>(moe_intermediate_size);
@@ -593,16 +603,30 @@ CommonMoeWeights load_common_moe_weights(
                                          {static_cast<std::uint64_t>(num_experts), H}, weight_pool);
         mw.shared_expert_gate_w = load_f16_checked(store, layer_idx, "mlp.shared_expert_gate.weight",
                                                    {1, H}, weight_pool);
-        mw.shared_exl3_gate = load_exl3_gpu_proj(
-            store, layer_idx, "mlp.shared_expert.gate_proj",
-            hidden_size, shared_expert_intermediate_size, weight_pool);
-        mw.shared_exl3_up = load_exl3_gpu_proj(
-            store, layer_idx, "mlp.shared_expert.up_proj",
-            hidden_size, shared_expert_intermediate_size, weight_pool);
-        mw.shared_exl3_down = load_exl3_gpu_proj(
-            store, layer_idx, "mlp.shared_expert.down_proj",
-            shared_expert_intermediate_size, hidden_size, weight_pool);
-        moe.enable_exl3_shared_expert();
+        if (w8a8_exl3) {
+            OwnedGpuW8A8Expert shared;
+            shared.gate = load_exl3_w8a8_gpu_proj(
+                store, layer_idx, "mlp.shared_expert.gate_proj",
+                hidden_size, shared_expert_intermediate_size, weight_pool, load_stream);
+            shared.up = load_exl3_w8a8_gpu_proj(
+                store, layer_idx, "mlp.shared_expert.up_proj",
+                hidden_size, shared_expert_intermediate_size, weight_pool, load_stream);
+            shared.down = load_exl3_w8a8_gpu_proj(
+                store, layer_idx, "mlp.shared_expert.down_proj",
+                shared_expert_intermediate_size, hidden_size, weight_pool, load_stream);
+            moe.set_shared_w8a8_expert(std::move(shared));
+        } else {
+            mw.shared_exl3_gate = load_exl3_gpu_proj(
+                store, layer_idx, "mlp.shared_expert.gate_proj",
+                hidden_size, shared_expert_intermediate_size, weight_pool);
+            mw.shared_exl3_up = load_exl3_gpu_proj(
+                store, layer_idx, "mlp.shared_expert.up_proj",
+                hidden_size, shared_expert_intermediate_size, weight_pool);
+            mw.shared_exl3_down = load_exl3_gpu_proj(
+                store, layer_idx, "mlp.shared_expert.down_proj",
+                shared_expert_intermediate_size, hidden_size, weight_pool);
+            moe.enable_exl3_shared_expert();
+        }
 
         for (int e = 0; e < num_experts; ++e) {
             auto exl3_it = cpu_exl3_experts.find(e);
@@ -626,14 +650,28 @@ CommonMoeWeights load_common_moe_weights(
                 }
                 continue;
             }
-            OwnedGpuExl3Expert ex;
-            ex.gate = load_exl3_gpu_proj(
-                store, layer_idx, ep + "gate_proj", hidden_size, moe_intermediate_size, weight_pool);
-            ex.up = load_exl3_gpu_proj(
-                store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size, weight_pool);
-            ex.down = load_exl3_gpu_proj(
-                store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size, weight_pool);
-            moe.set_gpu_exl3_expert(e, std::move(ex));
+            if (w8a8_exl3) {
+                OwnedGpuW8A8Expert ex;
+                ex.gate = load_exl3_w8a8_gpu_proj(
+                    store, layer_idx, ep + "gate_proj", hidden_size, moe_intermediate_size,
+                    weight_pool, load_stream);
+                ex.up = load_exl3_w8a8_gpu_proj(
+                    store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size,
+                    weight_pool, load_stream);
+                ex.down = load_exl3_w8a8_gpu_proj(
+                    store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size,
+                    weight_pool, load_stream);
+                moe.set_gpu_w8a8_expert(e, std::move(ex));
+            } else {
+                OwnedGpuExl3Expert ex;
+                ex.gate = load_exl3_gpu_proj(
+                    store, layer_idx, ep + "gate_proj", hidden_size, moe_intermediate_size, weight_pool);
+                ex.up = load_exl3_gpu_proj(
+                    store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size, weight_pool);
+                ex.down = load_exl3_gpu_proj(
+                    store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size, weight_pool);
+                moe.set_gpu_exl3_expert(e, std::move(ex));
+            }
         }
         moe.finalize();
         return mw;
@@ -949,6 +987,19 @@ void append_exl3_proj_capacities(std::vector<std::size_t>& caps,
     caps.push_back(store.info(base + ".svh").byte_size);
 }
 
+void append_exl3_w8a8_proj_capacities(std::vector<std::size_t>& caps,
+                                     const CheckpointStore& store,
+                                     int layer_idx,
+                                     const std::string& suffix,
+                                     std::size_t k,
+                                     std::size_t n) {
+    const std::string base = layer_key(layer_idx, suffix.c_str());
+    caps.push_back(k * n);  // prepared signed INT8 [N,K]
+    caps.push_back(n * sizeof(float));
+    caps.push_back(store.info(base + ".suh").byte_size);
+    caps.push_back(store.info(base + ".svh").byte_size);
+}
+
 void append_hc_and_moe_weight_capacities(
     std::vector<std::size_t>& caps,
     int hidden_size,
@@ -958,6 +1009,7 @@ void append_hc_and_moe_weight_capacities(
     int moe_intermediate_size,
     int shared_expert_intermediate_size,
     LayerPrecisionMode precision_mode,
+    bool w8a8_exl3,
     const std::unordered_map<int, Exl3ExpertFiles>& cpu_exl3_experts,
     const std::vector<int>& cpu_exl3_expert_ids = {},
     const CheckpointStore* store = nullptr,
@@ -983,9 +1035,18 @@ void append_hc_and_moe_weight_capacities(
         if (store == nullptr) {
             throw std::invalid_argument("LayerPrecisionMode::Exl3 requires CheckpointStore to size EXL3 weight pool");
         }
-        append_exl3_proj_capacities(caps, *store, layer_idx, "mlp.shared_expert.gate_proj");
-        append_exl3_proj_capacities(caps, *store, layer_idx, "mlp.shared_expert.up_proj");
-        append_exl3_proj_capacities(caps, *store, layer_idx, "mlp.shared_expert.down_proj");
+        if (w8a8_exl3) {
+            append_exl3_w8a8_proj_capacities(caps, *store, layer_idx,
+                "mlp.shared_expert.gate_proj", H, shared_inter);
+            append_exl3_w8a8_proj_capacities(caps, *store, layer_idx,
+                "mlp.shared_expert.up_proj", H, shared_inter);
+            append_exl3_w8a8_proj_capacities(caps, *store, layer_idx,
+                "mlp.shared_expert.down_proj", shared_inter, H);
+        } else {
+            append_exl3_proj_capacities(caps, *store, layer_idx, "mlp.shared_expert.gate_proj");
+            append_exl3_proj_capacities(caps, *store, layer_idx, "mlp.shared_expert.up_proj");
+            append_exl3_proj_capacities(caps, *store, layer_idx, "mlp.shared_expert.down_proj");
+        }
         caps.push_back(H * sizeof(std::uint16_t));  // mlp.shared_expert_gate.weight (F16)
     } else {
         caps.push_back(shared_inter * H * sizeof(std::uint16_t));
@@ -1001,9 +1062,18 @@ void append_hc_and_moe_weight_capacities(
         }
         if (use_exl3) {
             const std::string ep = "mlp.experts." + std::to_string(e) + ".";
-            append_exl3_proj_capacities(caps, *store, layer_idx, ep + "gate_proj");
-            append_exl3_proj_capacities(caps, *store, layer_idx, ep + "up_proj");
-            append_exl3_proj_capacities(caps, *store, layer_idx, ep + "down_proj");
+            if (w8a8_exl3) {
+                append_exl3_w8a8_proj_capacities(caps, *store, layer_idx,
+                    ep + "gate_proj", H, inter);
+                append_exl3_w8a8_proj_capacities(caps, *store, layer_idx,
+                    ep + "up_proj", H, inter);
+                append_exl3_w8a8_proj_capacities(caps, *store, layer_idx,
+                    ep + "down_proj", inter, H);
+            } else {
+                append_exl3_proj_capacities(caps, *store, layer_idx, ep + "gate_proj");
+                append_exl3_proj_capacities(caps, *store, layer_idx, ep + "up_proj");
+                append_exl3_proj_capacities(caps, *store, layer_idx, ep + "down_proj");
+            }
         } else if (!use_zankich) {
             caps.push_back(2 * inter * H * sizeof(std::uint16_t));
             caps.push_back(H * inter * sizeof(std::uint16_t));
@@ -1026,7 +1096,8 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
                                           int num_experts,
                                           int num_experts_per_tok,
                                           int moe_intermediate_size,
-                                          bool use_exl3 = false) {
+                                          bool use_exl3 = false,
+                                          bool use_w8a8_exl3 = false) {
     const std::size_t H = static_cast<std::size_t>(hidden_size);
     const std::size_t hc_dim = static_cast<std::size_t>(hc_count) * H;
     const std::size_t inter = static_cast<std::size_t>(moe_intermediate_size);
@@ -1050,6 +1121,19 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(max_tokens * inter * sizeof(std::uint16_t));
     caps.push_back(max_tokens * H * sizeof(std::uint16_t));
     caps.push_back(max_tokens * sizeof(std::uint16_t));
+
+    if (use_exl3 && use_w8a8_exl3) {
+        // W8A8 expert pointer tables and transformed activation buffers.
+        caps.push_back(static_cast<std::size_t>(num_experts) *
+                       sizeof(cuda::Exl3W8A8GpuExpertPtrs));
+        caps.push_back(sizeof(cuda::Exl3W8A8GpuExpertPtrs));
+        const std::size_t max_k = std::max(H, inter);
+        caps.push_back(pairs * max_k * sizeof(std::uint16_t));
+        caps.push_back(pairs * max_k * sizeof(std::int8_t));
+        caps.push_back(pairs * sizeof(float));
+        caps.push_back(max_tokens * sizeof(std::int32_t));
+        caps.push_back(max_tokens * sizeof(float));
+    }
 
     // Common HC + MoE router scratch (13 base tensors).
     caps.push_back(max_tokens * hc_dim * sizeof(std::uint16_t));
@@ -1175,6 +1259,83 @@ LinearWeight load_linear_weight(const CheckpointStore& store,
         stream);
     cuda::cuda_check(cudaStreamSynchronize(stream), "unpack W8A8 linear weights");
     return w;
+}
+
+LinearWeight load_exl3_w8a8_linear(const CheckpointStore& store,
+                                   int layer_idx,
+                                   const std::string& suffix,
+                                   int n,
+                                   int k,
+                                   cuda::DeviceBufferPool& weight_pool,
+                                   cudaStream_t stream) {
+    const std::string base_key = layer_key(layer_idx, suffix.c_str());
+    validate_exl3_mul1_tensor(store, base_key);
+    const std::string trellis_key = base_key + ".trellis";
+    const auto& info = store.info(trellis_key);
+    if (info.dtype != safetensors::DType::I16 || info.shape.size() != 3 ||
+        info.shape[0] != static_cast<std::uint64_t>(k / 16) ||
+        info.shape[1] != static_cast<std::uint64_t>(n / 16)) {
+        throw std::runtime_error("EXL3 W8A8 trellis geometry mismatch for " + trellis_key);
+    }
+    const int tile_u16 = static_cast<int>(info.shape[2]);
+    const int k2 = cuda::exl3_k2_from_tile_width(tile_u16);
+    const bool half_bpw = (k2 & 1) != 0;
+    const int bpw = half_bpw ? (k2 - 1) / 2 : k2 / 2;
+    store.validate_tensor(base_key + ".suh", safetensors::DType::F16,
+                          {static_cast<std::uint64_t>(k)});
+    store.validate_tensor(base_key + ".svh", safetensors::DType::F16,
+                          {static_cast<std::uint64_t>(n)});
+
+    auto trellis = load_u16_vec_from_store(store, trellis_key);
+    const cpu::Exl3ProjectionView cpu_proj{
+        trellis.data(), nullptr, nullptr, k, n, bpw, half_bpw};
+    std::vector<std::int8_t> prepared_host(static_cast<std::size_t>(n) * k);
+    std::vector<float> scales_host(static_cast<std::size_t>(n));
+    cpu::exl3_prepare_w8a8_prepared(cpu_proj, prepared_host.data(), scales_host.data());
+
+    LinearWeight weight;
+    weight.mode = LayerPrecisionMode::Exl3;
+    weight.n = n;
+    weight.k = k;
+    weight.exl3_w.k = k;
+    weight.exl3_w.n = n;
+    weight.exl3_w.k2 = k2;
+    weight.exl3_w.suh = store.load_device(
+        base_key + ".suh", weight_pool);
+    weight.exl3_w.svh = store.load_device(
+        base_key + ".svh", weight_pool);
+    weight.w8a8_prepared_i8 = cuda::DeviceTensor::allocate(
+        weight_pool, safetensors::DType::I8, {n, k});
+    weight.w8a8_scale_f32 = cuda::DeviceTensor::allocate(
+        weight_pool, safetensors::DType::F32, {n});
+    cuda::cuda_check(cudaMemcpyAsync(weight.w8a8_prepared_i8.data(), prepared_host.data(),
+                                     prepared_host.size(), cudaMemcpyHostToDevice, stream),
+                     "upload prepared EXL3 W8A8 weights");
+    weight.w8a8_prepared_i8.lease().record_use(stream);
+    cuda::cuda_check(cudaMemcpyAsync(weight.w8a8_scale_f32.data(), scales_host.data(),
+                                     scales_host.size() * sizeof(float), cudaMemcpyHostToDevice, stream),
+                     "upload EXL3 W8A8 per-column scales");
+    weight.w8a8_scale_f32.lease().record_use(stream);
+    cuda::cuda_check(cudaStreamSynchronize(stream), "upload prepared EXL3 W8A8 projection");
+    return weight;
+}
+
+OwnedGpuW8A8Projection load_exl3_w8a8_gpu_proj(const CheckpointStore& store,
+                                                int layer_idx,
+                                                const std::string& suffix,
+                                                int k,
+                                                int n,
+                                                cuda::DeviceBufferPool& weight_pool,
+                                                cudaStream_t stream) {
+    auto linear = load_exl3_w8a8_linear(store, layer_idx, suffix, n, k, weight_pool, stream);
+    OwnedGpuW8A8Projection projection;
+    projection.weights_nk_i8 = std::move(linear.w8a8_prepared_i8);
+    projection.weight_scales_n_f32 = std::move(linear.w8a8_scale_f32);
+    projection.suh_f16 = std::move(linear.exl3_w.suh);
+    projection.svh_f16 = std::move(linear.exl3_w.svh);
+    projection.k = k;
+    projection.n = n;
+    return projection;
 }
 
 void run_linear_weight(LinearWeight& w,
@@ -1326,7 +1487,7 @@ struct Qwen38FlashNextLayer0::Impl {
                 scratch_pool, safetensors::DType::U8,
                 {static_cast<std::int64_t>(kW8A8WorkspaceBytes)});
             w8a8_gemm = std::make_unique<cuda::W8A8Gemm>(w8a8_ws_tensor.lease());
-        } else if (cfg.enable_exl3_w8a8_in_proj_qkv) {
+        } else if (cfg.enable_exl3_w8a8_gdn_dense) {
             w8a8_ws_tensor = cuda::DeviceTensor::allocate(
                 scratch_pool, safetensors::DType::U8,
                 {static_cast<std::int64_t>(kW8A8WorkspaceBytes)});
@@ -1409,7 +1570,6 @@ std::vector<std::size_t> build_weight_pool_capacities(const Layer0Config& cfg) {
     const std::size_t conv_dim = 2 * key_dim + value_dim;
     const bool use_zankich = (cfg.precision_mode == LayerPrecisionMode::ZankichQuantized);
     const bool use_exl3 = (cfg.precision_mode == LayerPrecisionMode::Exl3);
-
     std::unique_ptr<CheckpointStore> owned_store;
     if (use_exl3 && !cfg.checkpoint_store) {
         owned_store = std::make_unique<CheckpointStore>(cfg.checkpoint_dir, cfg.shard_files);
@@ -1422,19 +1582,24 @@ std::vector<std::size_t> build_weight_pool_capacities(const Layer0Config& cfg) {
     append_hc_and_moe_weight_capacities(
         caps, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
         cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size,
-        cfg.precision_mode, cfg.cpu_exl3_experts, cfg.cpu_exl3_expert_ids,
+        cfg.precision_mode, cfg.enable_exl3_w8a8_gdn_dense,
+        cfg.cpu_exl3_experts, cfg.cpu_exl3_expert_ids,
         store, cfg.layer_idx);
 
     // GDN linear projections.
     if (use_exl3) {
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.in_proj_qkv");
-        if (cfg.enable_exl3_w8a8_in_proj_qkv) {
-            const std::size_t qkv_elements = conv_dim * H;
-            caps.push_back(qkv_elements);  // prepared INT8 [N,K]
-            caps.push_back(conv_dim * sizeof(float));
+        if (cfg.enable_exl3_w8a8_gdn_dense) {
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "linear_attn.in_proj_qkv", H, conv_dim);
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "linear_attn.in_proj_z", H, value_dim);
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "linear_attn.out_proj", value_dim, H);
+        } else {
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.in_proj_qkv");
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.in_proj_z");
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.out_proj");
         }
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.in_proj_z");
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.out_proj");
     } else if (!use_zankich) {
         caps.push_back(conv_dim * H * sizeof(std::uint16_t));
         caps.push_back(value_dim * H * sizeof(std::uint16_t));
@@ -1471,7 +1636,7 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
     std::vector<std::size_t> caps;
     caps.reserve(64);
 
-    if (!use_exl3 || cfg.enable_exl3_w8a8_in_proj_qkv) {
+    if (!use_exl3 || cfg.enable_exl3_w8a8_gdn_dense) {
         // Exact workspace owned by Impl::w8a8_ws_tensor.
         caps.push_back(kW8A8WorkspaceBytes);
     }
@@ -1479,7 +1644,7 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
     append_hc_and_moe_scratch_capacities(
         caps, M, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
         cfg.num_experts, cfg.num_experts_per_tok, cfg.moe_intermediate_size,
-        use_exl3);
+        use_exl3, cfg.enable_exl3_w8a8_gdn_dense);
 
     caps.push_back(M * conv_dim * sizeof(std::uint16_t));
     caps.push_back(M * value_dim * sizeof(std::uint16_t));
@@ -1510,13 +1675,12 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
         caps.push_back(split_c_elems * sizeof(float));                        // exl3_lin_split_c_f32
     }
 
-    if (use_exl3 && cfg.enable_exl3_w8a8_in_proj_qkv) {
-        caps.push_back(M * H);  // signed INT8 activation
+    if (use_exl3 && cfg.enable_exl3_w8a8_gdn_dense) {
+        caps.push_back(M * std::max(H, value_dim));  // signed INT8 activation
         caps.push_back(M * sizeof(float));  // activation scale
         caps.push_back(M * conv_dim * sizeof(std::int32_t));  // INT32 GEMM output
-        caps.push_back(M * H * sizeof(std::uint16_t));  // transformed BF16 activation
+        caps.push_back(M * std::max(H, value_dim) * sizeof(std::uint16_t));  // transformed BF16 activation
         caps.push_back(M * conv_dim * sizeof(std::uint16_t));  // transformed-space BF16 output
-        caps.push_back(H * conv_dim);  // temporary row-major [K,N] upload during load()
     }
 
     // Sequential temporary W8A8 unpack staging during load() (released before runtime scratch allocations).
@@ -1564,15 +1728,14 @@ Qwen38FlashNextLayer0::Qwen38FlashNextLayer0(Layer0Config config,
         throw std::invalid_argument(
             "Current single-layer milestone validates tp_size == 1 (TP=2 cross-device collectives are reserved)");
     }
-    if (config_.enable_exl3_w8a8_in_proj_qkv &&
-        (config_.precision_mode != LayerPrecisionMode::Exl3 || config_.layer_idx != 0)) {
+    if (config_.enable_exl3_w8a8_gdn_dense &&
+        config_.precision_mode != LayerPrecisionMode::Exl3) {
         throw std::invalid_argument(
-            "EXL3 W8A8 in_proj_qkv is opt-in for layer 0 in EXL3 precision mode only");
+            "EXL3 W8A8 dense GDN projections require EXL3 precision mode");
     }
-    if (config_.enable_exl3_w8a8_in_proj_qkv &&
-        (config_.shared_weight_pool || config_.shared_scratch_pool)) {
+    if (config_.enable_exl3_w8a8_gdn_dense && config_.shared_scratch_pool) {
         throw std::invalid_argument(
-            "EXL3 W8A8 in_proj_qkv requires layer-local pools sized for its persistent weights and scratch");
+            "EXL3 W8A8 dense GDN projections require the planned layer scratch pool");
     }
     if (config_.max_batch_size <= 0 || config_.max_seq_len <= 0 ||
         config_.effective_max_forward_seq_len() <= 0 || config_.max_state_slots <= 0) {
@@ -1606,48 +1769,24 @@ void Qwen38FlashNextLayer0::load() {
                                     config_.hc_count, H, config_.hc_lowrank,
                                     use_exl3, weight_pool_);
 
-    impl_->in_proj_qkv = load_linear_weight(store, L, "linear_attn.in_proj_qkv",
-                                            conv_dim, H, config_.precision_mode,
-                                            weight_pool_, scratch_pool_, load_stream.get());
-    if (config_.enable_exl3_w8a8_in_proj_qkv) {
-        auto& qkv = impl_->in_proj_qkv;
-        if (qkv.exl3_w.k2 != 12 || qkv.k != 2560 || qkv.n != 10240) {
-            throw std::runtime_error(
-                "EXL3 W8A8 in_proj_qkv requires the validated 6-bpw K=2560,N=10240 projection");
-        }
-        const std::string trellis_key = layer_key(L, "linear_attn.in_proj_qkv.trellis");
-        const auto packed = store.load_cpu(trellis_key);
-        const cpu::Exl3ProjectionView cpu_proj{
-            reinterpret_cast<const std::uint16_t*>(packed.data()), nullptr, nullptr,
-            qkv.k, qkv.n, 6, false};
-        std::vector<std::int8_t> weights_kn(static_cast<std::size_t>(qkv.k) * qkv.n);
-        std::vector<float> scales_n(qkv.n);
-        cpu::exl3_prepare_w8a8_6bpw(cpu_proj, weights_kn.data(), scales_n.data());
-
-        qkv.w8a8_prepared_i8 = cuda::DeviceTensor::allocate(
-            weight_pool_, safetensors::DType::I8, {qkv.n, qkv.k});
-        qkv.w8a8_scale_f32 = cuda::DeviceTensor::allocate(
-            weight_pool_, safetensors::DType::F32, {qkv.n});
-        auto staging = cuda::DeviceTensor::allocate(
-            scratch_pool_, safetensors::DType::I8, {qkv.k, qkv.n});
-        cuda::cuda_check(cudaMemcpyAsync(staging.data(), weights_kn.data(), weights_kn.size(),
-                                         cudaMemcpyHostToDevice, load_stream.get()),
-                         "upload EXL3-derived INT8 in_proj_qkv weights");
-        staging.lease().record_use(load_stream.get());
-        cuda::cuda_check(cudaMemcpyAsync(qkv.w8a8_scale_f32.data(), scales_n.data(),
-                                         scales_n.size() * sizeof(float),
-                                         cudaMemcpyHostToDevice, load_stream.get()),
-                         "upload EXL3-derived in_proj_qkv scales");
-        qkv.w8a8_scale_f32.lease().record_use(load_stream.get());
-        impl_->w8a8_gemm->prepare_weights(
-            staging.lease(), qkv.w8a8_prepared_i8.lease(), qkv.n, qkv.k, load_stream.get());
+    if (config_.enable_exl3_w8a8_gdn_dense) {
+        impl_->in_proj_qkv = load_exl3_w8a8_linear(
+            store, L, "linear_attn.in_proj_qkv", conv_dim, H, weight_pool_, load_stream.get());
+    } else {
+        impl_->in_proj_qkv = load_linear_weight(store, L, "linear_attn.in_proj_qkv",
+                                                conv_dim, H, config_.precision_mode,
+                                                weight_pool_, scratch_pool_, load_stream.get());
     }
-    impl_->in_proj_z = load_linear_weight(store, L, "linear_attn.in_proj_z",
-                                          value_dim, H, config_.precision_mode,
-                                          weight_pool_, scratch_pool_, load_stream.get());
-    impl_->out_proj = load_linear_weight(store, L, "linear_attn.out_proj",
-                                         H, value_dim, config_.precision_mode,
-                                         weight_pool_, scratch_pool_, load_stream.get());
+    impl_->in_proj_z = config_.enable_exl3_w8a8_gdn_dense
+        ? load_exl3_w8a8_linear(store, L, "linear_attn.in_proj_z", value_dim, H,
+                                weight_pool_, load_stream.get())
+        : load_linear_weight(store, L, "linear_attn.in_proj_z", value_dim, H,
+                             config_.precision_mode, weight_pool_, scratch_pool_, load_stream.get());
+    impl_->out_proj = config_.enable_exl3_w8a8_gdn_dense
+        ? load_exl3_w8a8_linear(store, L, "linear_attn.out_proj", H, value_dim,
+                                weight_pool_, load_stream.get())
+        : load_linear_weight(store, L, "linear_attn.out_proj", H, value_dim,
+                             config_.precision_mode, weight_pool_, scratch_pool_, load_stream.get());
 
     auto load_gdn_ab_fn = use_exl3 ? load_f16_checked : load_bf16_checked;
     impl_->in_proj_b_w = load_gdn_ab_fn(
@@ -1680,9 +1819,11 @@ void Qwen38FlashNextLayer0::load() {
         config_.moe_intermediate_size,
         config_.shared_expert_intermediate_size,
         config_.precision_mode,
+        config_.enable_exl3_w8a8_gdn_dense,
         config_.cpu_exl3_experts,
         config_.cpu_exl3_expert_ids,
         weight_pool_,
+        load_stream.get(),
         impl_->moe);
     impl_->gpu_routed_expert_bytes = impl_->moe.stats().gpu_compressed_bytes;
 
@@ -1722,11 +1863,13 @@ void Qwen38FlashNextLayer0::load() {
         impl_->exl3_lin_split_c_f32 = cuda::DeviceTensor::allocate(
             scratch_pool_, safetensors::DType::F32, {static_cast<std::int64_t>(split_c_elems)});
     }
-    if (config_.enable_exl3_w8a8_in_proj_qkv) {
-        impl_->w8a8_act_i8 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::I8, {M, H});
+    if (config_.enable_exl3_w8a8_gdn_dense) {
+        impl_->w8a8_act_i8 = cuda::DeviceTensor::allocate(
+            scratch_pool_, safetensors::DType::I8, {M, std::max(H, value_dim)});
         impl_->w8a8_act_scales_f32 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::F32, {M});
         impl_->w8a8_accum_i32 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::I32, {M, conv_dim});
-        impl_->exl3_w8a8_in_bf16 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {M, H});
+        impl_->exl3_w8a8_in_bf16 = cuda::DeviceTensor::allocate(
+            scratch_pool_, safetensors::DType::BF16, {M, std::max(H, value_dim)});
         impl_->exl3_w8a8_out_bf16 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {M, conv_dim});
     }
     }
@@ -1986,12 +2129,21 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
               cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
               weight_pool,
               scratch_pool,
-              cfg.shared_cpu_moe_workspace) {}
+              cfg.shared_cpu_moe_workspace) {
+        if (cfg.enable_exl3_w8a8_qsa_dense) {
+            w8a8_ws_tensor = cuda::DeviceTensor::allocate(
+                scratch_pool, safetensors::DType::U8,
+                {static_cast<std::int64_t>(kW8A8WorkspaceBytes)});
+            w8a8_gemm = std::make_unique<cuda::W8A8Gemm>(w8a8_ws_tensor.lease());
+        }
+    }
 
     int device = 0;
     bool loaded = false;
 
     std::shared_ptr<cuda::CublasBf16Gemm> bf16_gemm;
+    cuda::DeviceTensor w8a8_ws_tensor;
+    std::unique_ptr<cuda::W8A8Gemm> w8a8_gemm;
 
     HyperConnectionWeights attn_hc;
     HyperConnectionWeights mlp_hc;
@@ -2032,18 +2184,25 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
 
     cuda::DeviceTensor exl3_lin_a_had_f16;
     cuda::DeviceTensor exl3_lin_split_c_f32;
+    cuda::DeviceTensor w8a8_act_i8;
+    cuda::DeviceTensor w8a8_act_scales_f32;
+    cuda::DeviceTensor w8a8_accum_i32;
+    cuda::DeviceTensor exl3_w8a8_in_bf16;
+    cuda::DeviceTensor exl3_w8a8_out_bf16;
 
     std::size_t gpu_routed_expert_bytes = 0;
 
     LinearScratchRefs linear_scratch_refs() noexcept {
         return LinearScratchRefs{
             bf16_gemm.get(),
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
+            w8a8_gemm.get(),
+            &w8a8_act_i8,
+            &w8a8_act_scales_f32,
+            &w8a8_accum_i32,
             &exl3_lin_a_had_f16,
             &exl3_lin_split_c_f32,
+            &exl3_w8a8_in_bf16,
+            &exl3_w8a8_out_bf16,
         };
     }
 };
@@ -2070,16 +2229,30 @@ std::vector<std::size_t> build_full_attn_weight_pool_capacities(const FullAttent
     append_hc_and_moe_weight_capacities(
         caps, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
         cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size,
-        cfg.precision_mode, cfg.cpu_exl3_experts, cfg.cpu_exl3_expert_ids,
+        cfg.precision_mode, cfg.enable_exl3_w8a8_qsa_dense,
+        cfg.cpu_exl3_experts, cfg.cpu_exl3_expert_ids,
         store, cfg.layer_idx);
 
     // Self-attention + indexer weights (5 linear projections + 4 norm tensors).
     if (use_exl3) {
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.q_proj");
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.k_proj");
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.v_proj");
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.o_proj");
-        append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.indexer.index_qk_proj");
+        if (cfg.enable_exl3_w8a8_qsa_dense) {
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "self_attn.q_proj", H, 2 * q_dim);
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "self_attn.k_proj", H, kv_dim);
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "self_attn.v_proj", H, kv_dim);
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "self_attn.o_proj", q_dim, H);
+            append_exl3_w8a8_proj_capacities(caps, *store, cfg.layer_idx,
+                                             "self_attn.indexer.index_qk_proj", H, idx_qk_dim);
+        } else {
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.q_proj");
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.k_proj");
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.v_proj");
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.o_proj");
+            append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "self_attn.indexer.index_qk_proj");
+        }
     } else {
         caps.push_back(2 * q_dim * H * sizeof(std::uint16_t));
         caps.push_back(kv_dim * H * sizeof(std::uint16_t));
@@ -2111,11 +2284,14 @@ std::vector<std::size_t> build_full_attn_scratch_pool_capacities(const FullAtten
 
     std::vector<std::size_t> caps;
     caps.reserve(64);
+    if (use_exl3 && cfg.enable_exl3_w8a8_qsa_dense) {
+        caps.push_back(kW8A8WorkspaceBytes);
+    }
 
     append_hc_and_moe_scratch_capacities(
         caps, M, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
         cfg.num_experts, cfg.num_experts_per_tok, cfg.moe_intermediate_size,
-        use_exl3);
+        use_exl3, cfg.enable_exl3_w8a8_qsa_dense);
 
     caps.push_back(M * (2 * q_dim) * sizeof(std::uint16_t));
     caps.push_back(M * kv_dim * sizeof(std::uint16_t));
@@ -2143,6 +2319,15 @@ std::vector<std::size_t> build_full_attn_scratch_pool_capacities(const FullAtten
             16);
         caps.push_back(M * std::max(H, q_dim) * sizeof(std::uint16_t));  // exl3_lin_a_had_f16
         caps.push_back(split_c_elems * sizeof(float));                     // exl3_lin_split_c_f32
+        if (cfg.enable_exl3_w8a8_qsa_dense) {
+            const std::size_t max_k = std::max(H, q_dim);
+            const std::size_t max_n = std::max({2 * q_dim, kv_dim, H, idx_qk_dim});
+            caps.push_back(M * max_k);  // signed INT8 activation
+            caps.push_back(M * sizeof(float));
+            caps.push_back(M * max_n * sizeof(std::int32_t));
+            caps.push_back(M * max_k * sizeof(std::uint16_t));
+            caps.push_back(M * max_n * sizeof(std::uint16_t));
+        }
     }
     return caps;
 }
@@ -2256,6 +2441,7 @@ Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footpri
             c.shard_files = config.shard_files;
             c.checkpoint_store = config.checkpoint_store;
             c.precision_mode = config.precision_mode;
+            c.enable_exl3_w8a8_gdn_dense = config.enable_exl3_w8a8_dense;
             c.device_id = config.device_id;
             c.max_batch_size = config.max_batch_size;
             c.max_seq_len = config.max_seq_len;
@@ -2294,6 +2480,7 @@ Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footpri
             c.shard_files = config.shard_files;
             c.checkpoint_store = config.checkpoint_store;
             c.precision_mode = config.precision_mode;
+            c.enable_exl3_w8a8_qsa_dense = config.enable_exl3_w8a8_dense;
             c.device_id = config.device_id;
             c.max_batch_size = config.max_batch_size;
             c.max_seq_len = config.max_seq_len;
@@ -2369,6 +2556,7 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
             c.shard_files = config.shard_files;
             c.checkpoint_store = config.checkpoint_store;
             c.precision_mode = config.precision_mode;
+            c.enable_exl3_w8a8_gdn_dense = config.enable_exl3_w8a8_dense;
             c.device_id = config.device_id;
             c.max_batch_size = config.max_batch_size;
             c.max_seq_len = config.max_seq_len;
@@ -2401,6 +2589,7 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
             c.shard_files = config.shard_files;
             c.checkpoint_store = config.checkpoint_store;
             c.precision_mode = config.precision_mode;
+            c.enable_exl3_w8a8_qsa_dense = config.enable_exl3_w8a8_dense;
             c.device_id = config.device_id;
             c.max_batch_size = config.max_batch_size;
             c.max_seq_len = config.max_seq_len;
@@ -2607,6 +2796,10 @@ Qwen38FlashNextFullAttentionLayer::Qwen38FlashNextFullAttentionLayer(
         throw std::invalid_argument(
             "Current single-layer milestone validates tp_size == 1 (TP=2 cross-device collectives are reserved)");
     }
+    if (config_.enable_exl3_w8a8_qsa_dense &&
+        config_.precision_mode != LayerPrecisionMode::Exl3) {
+        throw std::invalid_argument("EXL3 W8A8 QSA projections require EXL3 precision mode");
+    }
     if (config_.max_batch_size <= 0 || config_.max_seq_len <= 0 ||
         config_.effective_max_forward_seq_len() <= 0 || config_.max_state_slots <= 0) {
         throw std::invalid_argument("FullAttentionConfig batch/seq/state dimensions must be positive");
@@ -2638,6 +2831,13 @@ void Qwen38FlashNextFullAttentionLayer::load() {
     const bool use_exl3 = (config_.precision_mode == LayerPrecisionMode::Exl3);
     const LayerPrecisionMode attn_linear_mode =
         use_exl3 ? LayerPrecisionMode::Exl3 : LayerPrecisionMode::OfficialBf16;
+    auto load_attention_linear = [&](const std::string& name, int n, int k) {
+        if (config_.enable_exl3_w8a8_qsa_dense) {
+            return load_exl3_w8a8_linear(store, L, name, n, k, weight_pool_, load_stream.get());
+        }
+        return load_linear_weight(store, L, name.c_str(), n, k, attn_linear_mode,
+                                  weight_pool_, scratch_pool_, load_stream.get());
+    };
 
     impl_->attn_hc = load_hc_weights(store, L, "attn_hyper_connection",
                                      config_.hc_count, H, config_.hc_lowrank,
@@ -2646,18 +2846,10 @@ void Qwen38FlashNextFullAttentionLayer::load() {
                                     config_.hc_count, H, config_.hc_lowrank,
                                     use_exl3, weight_pool_);
 
-    impl_->q_proj = load_linear_weight(
-        store, L, "self_attn.q_proj", 2 * q_dim, H, attn_linear_mode,
-        weight_pool_, scratch_pool_, load_stream.get());
-    impl_->k_proj = load_linear_weight(
-        store, L, "self_attn.k_proj", kv_dim, H, attn_linear_mode,
-        weight_pool_, scratch_pool_, load_stream.get());
-    impl_->v_proj = load_linear_weight(
-        store, L, "self_attn.v_proj", kv_dim, H, attn_linear_mode,
-        weight_pool_, scratch_pool_, load_stream.get());
-    impl_->o_proj = load_linear_weight(
-        store, L, "self_attn.o_proj", H, q_dim, attn_linear_mode,
-        weight_pool_, scratch_pool_, load_stream.get());
+    impl_->q_proj = load_attention_linear("self_attn.q_proj", 2 * q_dim, H);
+    impl_->k_proj = load_attention_linear("self_attn.k_proj", kv_dim, H);
+    impl_->v_proj = load_attention_linear("self_attn.v_proj", kv_dim, H);
+    impl_->o_proj = load_attention_linear("self_attn.o_proj", H, q_dim);
     impl_->q_norm_w = load_bf16_checked(
         store, L, "self_attn.q_norm.weight",
         {static_cast<std::uint64_t>(config_.attn.head_dim)}, weight_pool_);
@@ -2665,9 +2857,7 @@ void Qwen38FlashNextFullAttentionLayer::load() {
         store, L, "self_attn.k_norm.weight",
         {static_cast<std::uint64_t>(config_.attn.head_dim)}, weight_pool_);
 
-    impl_->idx_qk_proj = load_linear_weight(
-        store, L, "self_attn.indexer.index_qk_proj", idx_qk_dim, H, attn_linear_mode,
-        weight_pool_, scratch_pool_, load_stream.get());
+    impl_->idx_qk_proj = load_attention_linear("self_attn.indexer.index_qk_proj", idx_qk_dim, H);
     impl_->idx_q_norm_w = load_bf16_checked(
         store, L, "self_attn.indexer.q_layernorm.weight",
         {static_cast<std::uint64_t>(idx_head_dim)}, weight_pool_);
@@ -2683,9 +2873,11 @@ void Qwen38FlashNextFullAttentionLayer::load() {
         config_.moe_intermediate_size,
         config_.shared_expert_intermediate_size,
         config_.precision_mode,
+        config_.enable_exl3_w8a8_qsa_dense,
         config_.cpu_exl3_experts,
         config_.cpu_exl3_expert_ids,
         weight_pool_,
+        load_stream.get(),
         impl_->moe);
     impl_->gpu_routed_expert_bytes = impl_->moe.stats().gpu_compressed_bytes;
 
@@ -2729,6 +2921,20 @@ void Qwen38FlashNextFullAttentionLayer::load() {
             scratch_pool_, safetensors::DType::F16, {M, std::max(H, q_dim)});
         impl_->exl3_lin_split_c_f32 = cuda::DeviceTensor::allocate(
             scratch_pool_, safetensors::DType::F32, {static_cast<std::int64_t>(split_c_elems)});
+        if (config_.enable_exl3_w8a8_qsa_dense) {
+            const int max_k = std::max(H, q_dim);
+            const int max_n = std::max({2 * q_dim, kv_dim, H, idx_qk_dim});
+            impl_->w8a8_act_i8 = cuda::DeviceTensor::allocate(
+                scratch_pool_, safetensors::DType::I8, {M, max_k});
+            impl_->w8a8_act_scales_f32 = cuda::DeviceTensor::allocate(
+                scratch_pool_, safetensors::DType::F32, {M});
+            impl_->w8a8_accum_i32 = cuda::DeviceTensor::allocate(
+                scratch_pool_, safetensors::DType::I32, {M, max_n});
+            impl_->exl3_w8a8_in_bf16 = cuda::DeviceTensor::allocate(
+                scratch_pool_, safetensors::DType::BF16, {M, max_k});
+            impl_->exl3_w8a8_out_bf16 = cuda::DeviceTensor::allocate(
+                scratch_pool_, safetensors::DType::BF16, {M, max_n});
+        }
     }
     }
 
@@ -3083,6 +3289,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 lcfg.shared_scratch_pool = cfg.shared_scratch_pool;
                 lcfg.shared_cpu_moe_workspace = cfg.shared_cpu_moe_workspace;
                 lcfg.precision_mode = cfg.precision_mode;
+                lcfg.enable_exl3_w8a8_gdn_dense = cfg.enable_exl3_w8a8_dense;
                 lcfg.cpu_exl3_experts = std::move(cpu_files);
                 lcfg.cpu_exl3_expert_ids = std::move(cpu_ids);
                 lcfg.device_id = cfg.device_id;
@@ -3117,6 +3324,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 acfg.shared_scratch_pool = cfg.shared_scratch_pool;
                 acfg.shared_cpu_moe_workspace = cfg.shared_cpu_moe_workspace;
                 acfg.precision_mode = cfg.precision_mode;
+                acfg.enable_exl3_w8a8_qsa_dense = cfg.enable_exl3_w8a8_dense;
                 acfg.cpu_exl3_experts = std::move(cpu_files);
                 acfg.cpu_exl3_expert_ids = std::move(cpu_ids);
                 acfg.device_id = cfg.device_id;

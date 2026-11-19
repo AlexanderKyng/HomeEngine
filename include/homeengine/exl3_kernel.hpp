@@ -50,6 +50,23 @@ struct Exl3GpuExpertPtrs {
     Exl3GpuPtrs down;
 };
 
+// EXL3 trellis weights decoded once to signed INT8 for an IMMA projection.
+// `weights_nk_i8` is raw row-major [N,K]; each output column has one FP32 scale.
+struct Exl3W8A8GpuPtrs {
+    const std::int8_t* weights_nk_i8 = nullptr;
+    const float* weight_scales_n_f32 = nullptr;
+    const void* suh_f16 = nullptr;
+    const void* svh_f16 = nullptr;
+    int k = 0;
+    int n = 0;
+};
+
+struct Exl3W8A8GpuExpertPtrs {
+    Exl3W8A8GpuPtrs gate;
+    Exl3W8A8GpuPtrs up;
+    Exl3W8A8GpuPtrs down;
+};
+
 struct Exl3MoeTile {
     int exp_id;
     int sorted_start;
@@ -75,6 +92,23 @@ struct Exl3MoeScratch {
     void* up_bf16 = nullptr;            // [max_pairs * inter_dim] BF16
     void* mid_bf16 = nullptr;           // [max_pairs * inter_dim] BF16
     void* pair_out_bf16 = nullptr;      // [max_pairs * hidden_dim] BF16
+};
+
+// Scratch for grouped W8A8 EXL3 routed experts. All buffers cover max_pairs;
+// transformed/INT8 activation rows are reused between gate, up, and down.
+struct Exl3W8A8MoeScratch {
+    int* exp_counts = nullptr;
+    int* exp_offsets = nullptr;
+    int* sorted_pairs = nullptr;
+    Exl3MoeTile* tiles = nullptr;
+    int* num_tiles = nullptr;
+    void* transformed_bf16 = nullptr;  // [max_pairs, max(hidden_dim, inter_dim)]
+    std::int8_t* activation_i8 = nullptr;
+    float* activation_scales = nullptr; // [max_pairs]
+    void* gate_bf16 = nullptr;
+    void* up_bf16 = nullptr;
+    void* mid_bf16 = nullptr;
+    void* pair_out_bf16 = nullptr;
 };
 
 // Decode half-bit rate k2 = 2 * bits + half_k from trellis.shape[2] (16*bits or 16*bits+8).
@@ -134,5 +168,18 @@ void exl3_moe_forward(const void* input_bf16,
                       int uniform_up_k2,
                       int uniform_down_k2,
                       cudaStream_t stream);
+
+void exl3_w8a8_moe_forward(const void* input_bf16,
+                           const Exl3W8A8GpuExpertPtrs* d_experts,
+                           const std::int32_t* d_topk_ids,
+                           const float* d_topk_weights_f32,
+                           const Exl3W8A8MoeScratch& scratch,
+                           void* output_bf16,
+                           int num_tokens,
+                           int topk,
+                           int num_experts,
+                           int hidden_dim,
+                           int inter_dim,
+                           cudaStream_t stream);
 
 }  // namespace homeengine::cuda

@@ -630,10 +630,10 @@ bool check_exl3_6bpw_w8a8_full_layer(const std::filesystem::path& exl3_dir,
     baseline_cfg.max_forward_seq_len = seq_len;
     baseline_cfg.max_state_slots = 2;
 
-    std::cout << "[Unit] Complete EXL3 layer-0 W8A8 opt-in forward (QKV only)\n";
+    std::cout << "[Unit] Complete EXL3 layer-0 W8A8 opt-in forward (all dense GDN projections)\n";
     const auto baseline = run_layer0_exl3_mode(baseline_cfg, input, batch, seq_len, split_len);
     Layer0Config w8a8_cfg = baseline_cfg;
-    w8a8_cfg.enable_exl3_w8a8_in_proj_qkv = true;
+    w8a8_cfg.enable_exl3_w8a8_gdn_dense = true;
     const auto candidate = run_layer0_exl3_mode(w8a8_cfg, input, batch, seq_len, split_len);
 
     const auto prefill = compute_metrics(bf16_to_f32(candidate.prefill_out),
@@ -666,8 +666,8 @@ bool check_exl3_6bpw_w8a8_full_layer(const std::filesystem::path& exl3_dir,
     const auto baseline_decode_conv_vs_ref = compute_metrics(bf16_to_f32(baseline.decode_conv),
                                                              bf16_to_f32(ref_decode_conv));
     const auto baseline_decode_recurrent_vs_ref = compute_metrics(baseline.decode_rec, ref_decode_rec);
-    print_metrics("Layer0 W8A8 QKV prefill T=16 vs EXL3", prefill);
-    print_metrics("Layer0 W8A8 QKV stateful decode vs EXL3", decode);
+    print_metrics("Layer0 W8A8 dense GDN prefill T=16 vs EXL3", prefill);
+    print_metrics("Layer0 W8A8 dense GDN stateful decode vs EXL3", decode);
     print_metrics("Layer0 conv state vs EXL3", conv);
     print_metrics("Layer0 recurrent state vs EXL3", recurrent);
     print_metrics("Layer0 decode conv state vs EXL3", decode_conv);

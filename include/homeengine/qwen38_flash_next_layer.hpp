@@ -53,9 +53,9 @@ struct Layer0Config {
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
 
-    // Experimental signed-W8A8 path for layer 0's 6-bpw in_proj_qkv only.
-    // Requires EXL3 precision mode; the default keeps the EXL3 FP16 path.
-    bool enable_exl3_w8a8_in_proj_qkv = false;
+    // Signed-W8A8 path for direct GDN layer use; MultiLayerConfig enables it by default.
+    // Requires EXL3 precision mode and can be disabled for reference comparisons.
+    bool enable_exl3_w8a8_gdn_dense = false;
 
     // Optional per-expert CPU EXL3 overrides (expert_id -> EXL3 binary triplet files).
     std::unordered_map<int, Exl3ExpertFiles> cpu_exl3_experts;
@@ -195,6 +195,9 @@ struct FullAttentionConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
+    // Signed-W8A8 path for direct QSA layer use; MultiLayerConfig enables it by default.
+    // Requires EXL3 precision mode and can be disabled for reference comparisons.
+    bool enable_exl3_w8a8_qsa_dense = false;
 
     std::unordered_map<int, Exl3ExpertFiles> cpu_exl3_experts;
 
@@ -290,6 +293,7 @@ struct MultiLayerConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
+    bool enable_exl3_w8a8_dense = true;
     std::size_t gpu_memory_limit_bytes = 0;  // 0 keeps the runtime's available-memory policy.
     std::size_t additional_gpu_reserve_bytes = 0;  // Caller-owned allocations outside the layer pools.
 

@@ -86,8 +86,8 @@ std::vector<float> decode_exl3_to_fp32_rowmajor_kn(
     const int bpw      = pv.bpw;
     const int tiles_k  = K / 16;
     const int tiles_n  = N / 16;
-    const int n_u32    = 8 * bpw;
-    const int words16  = 16 * bpw;
+    const int n_u32    = pv.half_bpw ? 28 : 8 * bpw;
+    const int words16  = pv.half_bpw ? 56 : 16 * bpw;
 
     std::vector<float> w_kn(static_cast<std::size_t>(K) * N, 0.0f);
     for (int tk = 0; tk < tiles_k; ++tk) {
@@ -95,7 +95,14 @@ std::vector<float> decode_exl3_to_fp32_rowmajor_kn(
             const std::uint32_t* tp = reinterpret_cast<const std::uint32_t*>(
                 pv.trellis + static_cast<std::size_t>(tk * tiles_n + tn) * words16);
             for (int t_off = 0; t_off < 256; ++t_off) {
-                const int b0 = (t_off + 257) * bpw - 16;
+                int b0;
+                if (pv.half_bpw) {
+                    const int rem = (t_off + 1) % 16;
+                    const int end = 896 + ((t_off + 1) / 16) * 56 + rem * 3 + rem / 2;
+                    b0 = end - 16;
+                } else {
+                    b0 = (t_off + 257) * bpw - 16;
+                }
                 const int b1 = b0 + 16;
                 const int i0 = (b0 >> 5) % n_u32;
                 const int i1 = ((b1 - 1) >> 5) % n_u32;
@@ -142,7 +149,14 @@ std::vector<float> decode_exl3_to_fp32_rowmajor_kn(
                 float decoded16[16];
                 for (int j = 0; j < 16; ++j) {
                     const int t_off = blk * 16 + j;
-                    const int b0 = (t_off + 257) * bpw - 16;
+                    int b0;
+                    if (pv.half_bpw) {
+                        const int rem = (t_off + 1) % 16;
+                        const int end = 896 + ((t_off + 1) / 16) * 56 + rem * 3 + rem / 2;
+                        b0 = end - 16;
+                    } else {
+                        b0 = (t_off + 257) * bpw - 16;
+                    }
                     const int b1 = b0 + 16;
                     const int i0 = (b0 >> 5) % n_u32;
                     const int i1 = ((b1 - 1) >> 5) % n_u32;
@@ -316,10 +330,11 @@ LoadedProj load_fixture(const std::filesystem::path& dir, const std::string& nam
     return lp;
 }
 
-LoadedProj make_synthetic_fixture(std::uint32_t seed, int k, int n, int bpw)
+LoadedProj make_synthetic_fixture(std::uint32_t seed, int k, int n, int bpw, bool half_bpw = false)
 {
     LoadedProj lp;
-    const std::size_t trellis_elems = static_cast<std::size_t>(k / 16) * (n / 16) * (16 * bpw);
+    const std::size_t tile_u16 = half_bpw ? 56u : static_cast<std::size_t>(16 * bpw);
+    const std::size_t trellis_elems = static_cast<std::size_t>(k / 16) * (n / 16) * tile_u16;
     lp.trellis.resize(trellis_elems);
     lp.suh.resize(k);
     lp.svh.resize(n);
@@ -341,7 +356,7 @@ LoadedProj make_synthetic_fixture(std::uint32_t seed, int k, int n, int bpw)
         const float s = (next_u32() & 1u) ? u : -u;
         lp.svh[i] = static_cast<std::uint16_t>(_cvtss_sh(s, _MM_FROUND_TO_NEAREST_INT));
     }
-    lp.view = {lp.trellis.data(), lp.suh.data(), lp.svh.data(), k, n, bpw};
+    lp.view = {lp.trellis.data(), lp.suh.data(), lp.svh.data(), k, n, bpw, half_bpw};
     lp.w_exl3_f32 = decode_exl3_to_fp32_rowmajor_kn(lp.view);
 
     // Reconstruct spatial Orig_BF16 equivalent: diag(suh) * H128 * W_exl3 * H128 * diag(svh)
@@ -448,31 +463,41 @@ void run_tests()
             })) throw std::runtime_error("5-bpw EXL3 projection produced a non-finite value");
     }
 
-    // The GPU W8A8 weight-preparation helper supports 6 bpw without changing
-    // the existing CPU EXL3 inference dispatch. Compare it with the independent
-    // scalar EXL3 decoder above on a complete synthetic tile set.
+    // Exercise every Flash-Next EXL3 tile width with the independent scalar
+    // decoder above. The converter output is transiently quantized per column.
     {
         constexpr int k = 128, n = 128;
-        auto six_bpw = make_synthetic_fixture(606u, k, n, 6);
-        std::vector<std::int8_t> weights(static_cast<std::size_t>(k) * n);
-        std::vector<float> scales(n);
-        exl3_prepare_w8a8_6bpw(six_bpw.view, weights.data(), scales.data());
-        for (int col = 0; col < n; ++col) {
-            float max_abs = 0.0f;
-            for (int row = 0; row < k; ++row) {
-                max_abs = std::max(max_abs, std::fabs(six_bpw.w_exl3_f32[static_cast<std::size_t>(row) * n + col]));
-            }
-            const float expected_scale = max_abs == 0.0f ? 1.0f : max_abs / 127.0f;
-            if (scales[col] != expected_scale) throw std::runtime_error("6-bpw W8A8 column scale mismatch");
-            for (int row = 0; row < k; ++row) {
-                const float value = six_bpw.w_exl3_f32[static_cast<std::size_t>(row) * n + col];
-                const int expected = std::max(-127, std::min(127, static_cast<int>(std::nearbyint(value / expected_scale))));
-                if (weights[static_cast<std::size_t>(row) * n + col] != expected) {
-                    throw std::runtime_error("6-bpw W8A8 weight mapping mismatch");
+        const std::array<std::pair<int, bool>, 4> formats{{{3, true}, {4, false}, {5, false}, {6, false}}};
+        std::uint32_t seed = 606u;
+        for (const auto [bpw, half_bpw] : formats) {
+            auto fixture = make_synthetic_fixture(seed++, k, n, bpw, half_bpw);
+            std::vector<std::int8_t> weights(static_cast<std::size_t>(k) * n);
+            std::vector<std::int8_t> prepared(static_cast<std::size_t>(k) * n);
+            std::vector<float> scales(n);
+            exl3_prepare_w8a8(fixture.view, weights.data(), scales.data());
+            std::vector<float> prepared_scales(n);
+            exl3_prepare_w8a8_prepared(fixture.view, prepared.data(), prepared_scales.data());
+            if (scales != prepared_scales) throw std::runtime_error("prepared EXL3 W8A8 scales differ");
+            for (int col = 0; col < n; ++col) {
+                float max_abs = 0.0f;
+                for (int row = 0; row < k; ++row) {
+                    max_abs = std::max(max_abs, std::fabs(fixture.w_exl3_f32[static_cast<std::size_t>(row) * n + col]));
+                }
+                const float expected_scale = max_abs == 0.0f ? 1.0f : max_abs / 127.0f;
+                if (scales[col] != expected_scale) throw std::runtime_error("EXL3 W8A8 column scale mismatch");
+                for (int row = 0; row < k; ++row) {
+                    const float value = fixture.w_exl3_f32[static_cast<std::size_t>(row) * n + col];
+                    const int expected = std::max(-127, std::min(127, static_cast<int>(std::nearbyint(value / expected_scale))));
+                    if (weights[static_cast<std::size_t>(row) * n + col] != expected) {
+                        throw std::runtime_error("EXL3 W8A8 weight mapping mismatch");
+                    }
+                    if (prepared[static_cast<std::size_t>(col) * k + row] != expected) {
+                        throw std::runtime_error("prepared EXL3 W8A8 weight mapping mismatch");
+                    }
                 }
             }
         }
-        std::printf("  6-bpw trellis->W8A8 preparation matches scalar codebook reference\n");
+        std::printf("  EXL3 3.5/4/5/6-bpw trellis->W8A8 preparation matches scalar codebook reference\n");
     }
 
     // Deterministic Gaussian BF16 inputs
