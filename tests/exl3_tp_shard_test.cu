@@ -76,6 +76,12 @@ int main() {
         check(cudaMemcpy(shard_host.data(), d_local, (n / 2) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost), "copy output shard 1");
         if (!std::equal(shard_host.begin(), shard_host.end(), full_host.begin() + n / 2))
             throw std::runtime_error("EXL3 OutputN rank 1 view differs from the full projection");
+        const auto middle = homeengine::cuda::exl3_projection_output_range(full, n / 2, n / 2);
+        homeengine::cuda::exl3_linear_bf16(d_input, middle, scratch, d_local, m, nullptr);
+        check(cudaMemcpy(shard_host.data(), d_local, (n / 2) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy arbitrary output range");
+        if (!std::equal(shard_host.begin(), shard_host.end(), full_host.begin() + n / 2))
+            throw std::runtime_error("EXL3 arbitrary output range differs from the full projection");
 
         const auto k0 = homeengine::cuda::exl3_projection_shard(full, homeengine::cuda::Exl3ShardAxis::InputK, 0);
         const auto k1 = homeengine::cuda::exl3_projection_shard(full, homeengine::cuda::Exl3ShardAxis::InputK, 1);

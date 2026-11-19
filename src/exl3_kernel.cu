@@ -1057,11 +1057,27 @@ Exl3GpuPtrs exl3_projection_shard(const Exl3GpuPtrs& full,
         shard.k_tile_offset = rank * shard.k / 16;
         shard.suh_f16 = static_cast<const __half*>(full.suh_f16) + rank * shard.k;
     } else {
-        shard.n = full.n / tp_size;
-        shard.n_tile_offset = rank * shard.n;
-        shard.svh_f16 = static_cast<const __half*>(full.svh_f16) + rank * shard.n;
+        shard = exl3_projection_output_range(full, rank * (full.n / tp_size), full.n / tp_size);
     }
     return shard;
+}
+
+Exl3GpuPtrs exl3_projection_output_range(const Exl3GpuPtrs& full,
+                                        int column_offset,
+                                        int column_count) {
+    if (!full.trellis || !full.suh_f16 || !full.svh_f16 || full.k <= 0 || full.n <= 0 ||
+        full.k2 <= 0 || full.full_k != 0 || full.full_n != 0 || column_offset < 0 ||
+        column_count <= 0 || column_offset % 128 != 0 || column_count % 128 != 0 ||
+        column_offset > full.n || column_count > full.n - column_offset) {
+        throw std::invalid_argument("EXL3 output range must be non-empty, aligned, in bounds, and unsliced");
+    }
+    Exl3GpuPtrs range = full;
+    range.full_k = full.k;
+    range.full_n = full.n;
+    range.n = column_count;
+    range.n_tile_offset = column_offset;
+    range.svh_f16 = static_cast<const __half*>(full.svh_f16) + column_offset;
+    return range;
 }
 
 int exl3_k2_from_tile_width(int tile_u16) {

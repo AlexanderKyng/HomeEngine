@@ -38,6 +38,12 @@ enum class Exl3ShardAxis { InputK, OutputN };
                                                 int rank,
                                                 int tp_size = 2);
 
+// Returns a contiguous output-column view, useful when a projection packs
+// several independently sharded head groups into one output tensor.
+[[nodiscard]] Exl3GpuPtrs exl3_projection_output_range(const Exl3GpuPtrs& full,
+                                                       int column_offset,
+                                                       int column_count);
+
 struct Exl3GpuExpertPtrs {
     Exl3GpuPtrs gate;
     Exl3GpuPtrs up;
