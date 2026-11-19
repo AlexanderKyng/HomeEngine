@@ -557,6 +557,39 @@ void hash_ngram_rows(std::span<const std::int32_t> ids,
     }
 }
 
+__global__ void bf16_greedy_argmax_kernel(const __nv_bfloat16* logits,
+                                         int vocab_size,
+                                         int* token_id) {
+    __shared__ float best_values[1024];
+    __shared__ int best_indices[1024];
+    const int tid = static_cast<int>(threadIdx.x);
+    float best_value = __bfloat162float(logits[tid]);
+    int best_index = tid;
+    for (int i = tid + blockDim.x; i < vocab_size; i += blockDim.x) {
+        const float value = __bfloat162float(logits[i]);
+        if (value > best_value || (value == best_value && i < best_index)) {
+            best_value = value;
+            best_index = i;
+        }
+    }
+    best_values[tid] = best_value;
+    best_indices[tid] = best_index;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float other = best_values[tid + stride];
+            const int other_index = best_indices[tid + stride];
+            if (other > best_values[tid] ||
+                (other == best_values[tid] && other_index < best_indices[tid])) {
+                best_values[tid] = other;
+                best_indices[tid] = other_index;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *token_id = best_indices[0];
+}
+
 }  // namespace
 
 struct Qwen38FlashNextTextModel::Impl {
@@ -1074,13 +1107,39 @@ void Qwen38FlashNextTextModel::forward(std::span<const std::int32_t> token_ids,
                                        cudaStream_t stream,
                                        void* const* layer_outputs_dev,
                                        Qwen38FlashNextTextCaptures* captures) {
+    forward_impl(token_ids, batch_size, seq_len, state, logits_bf16, stream,
+                 layer_outputs_dev, captures, false, nullptr);
+}
+
+int Qwen38FlashNextTextModel::forward_greedy(std::span<const std::int32_t> token_ids,
+                                             int batch_size,
+                                             int seq_len,
+                                             Qwen38FlashNextTextState& state,
+                                             cudaStream_t stream) {
+    int token = 0;
+    forward_impl(token_ids, batch_size, seq_len, state, nullptr, stream,
+                 nullptr, nullptr, true, &token);
+    return token;
+}
+
+void Qwen38FlashNextTextModel::forward_impl(std::span<const std::int32_t> token_ids,
+                                            int batch_size,
+                                            int seq_len,
+                                            Qwen38FlashNextTextState& state,
+                                            void* logits_bf16,
+                                            cudaStream_t stream,
+                                            void* const* layer_outputs_dev,
+                                            Qwen38FlashNextTextCaptures* captures,
+                                            bool last_token_only,
+                                            int* greedy_token) {
     auto& p = *impl_;
     if (!p.loaded) throw std::logic_error("text model forward called before load()");
     if (batch_size != 1 || state.batch_size != 1 || state.layers.size() != 48 ||
         token_ids.size() != static_cast<std::size_t>(seq_len) || seq_len <= 0 || seq_len > p.max_m) {
         throw std::invalid_argument("full text forward currently requires B=1 and a valid token chunk");
     }
-    if (!logits_bf16) throw std::invalid_argument("logits output pointer is null");
+    if ((last_token_only && greedy_token == nullptr) || (!last_token_only && logits_bf16 == nullptr))
+        throw std::invalid_argument("text forward output pointer is null");
     for (const auto id : token_ids) if (id < 0 || id >= config_.vocab_size) throw std::out_of_range("token ID outside vocabulary");
     const auto start = std::chrono::steady_clock::now();
     const std::uint64_t profile_call = ++p.profile_call;
@@ -1245,26 +1304,39 @@ void Qwen38FlashNextTextModel::forward(std::span<const std::int32_t> token_ids,
     }
 
     const auto readout_start = std::chrono::steady_clock::now();
+    const int readout_m = last_token_only ? 1 : seq_len;
+    const std::size_t readout_input_offset = last_token_only
+        ? static_cast<std::size_t>(seq_len - 1) * kHcDim : 0;
+    const auto* readout_streams = static_cast<const __nv_bfloat16*>(current) + readout_input_offset;
     cuda::grouped_rms_norm_zero_centered_f16w_bf16(
-        current, p.final_norm.data(), p.final_normed.data(), seq_len, kHcDim, kHidden, 1e-6f, stream);
-    cuda::bf16_to_f16(p.final_normed.data(), p.ple_proj_in.data(), static_cast<std::size_t>(seq_len) * kHcDim, stream);
+        readout_streams, p.final_norm.data(), p.final_normed.data(), readout_m, kHcDim, kHidden, 1e-6f, stream);
+    cuda::bf16_to_f16(p.final_normed.data(), p.ple_proj_in.data(), static_cast<std::size_t>(readout_m) * kHcDim, stream);
     p.shared_gemm->linear_f16(p.ple_proj_in.data(), p.final_down.data(), p.final_down_out.data(),
-                               seq_len, kHcLowrank, kHcDim, stream);
-    cuda::f16_to_bf16(p.final_down_out.data(), p.final_down_act.data(), static_cast<std::size_t>(seq_len) * kHcLowrank, stream);
-    cuda::scale_silu_bf16(p.final_down_act.data(), p.final_down_act.data(), seq_len * kHcLowrank,
+                               readout_m, kHcLowrank, kHcDim, stream);
+    cuda::f16_to_bf16(p.final_down_out.data(), p.final_down_act.data(), static_cast<std::size_t>(readout_m) * kHcLowrank, stream);
+    cuda::scale_silu_bf16(p.final_down_act.data(), p.final_down_act.data(), readout_m * kHcLowrank,
                           1.0f / static_cast<float>(kHcCount), stream);
-    cuda::bf16_to_f16(p.final_down_act.data(), p.ple_value_f16.data(), static_cast<std::size_t>(seq_len) * kHcLowrank, stream);
+    cuda::bf16_to_f16(p.final_down_act.data(), p.ple_value_f16.data(), static_cast<std::size_t>(readout_m) * kHcLowrank, stream);
     p.shared_gemm->linear_f16(p.ple_value_f16.data(), p.final_up.data(), p.final_up_out.data(),
-                              seq_len, kHcDim, kHcLowrank, stream);
-    cuda::f16_to_bf16(p.final_up_out.data(), p.ple_normed_f16.data(), static_cast<std::size_t>(seq_len) * kHcDim, stream);
+                              readout_m, kHcDim, kHcLowrank, stream);
+    cuda::f16_to_bf16(p.final_up_out.data(), p.ple_normed_f16.data(), static_cast<std::size_t>(readout_m) * kHcDim, stream);
     cuda::hc_mix_streams_bf16(p.ple_normed_f16.data(), p.final_normed.data(), p.collapsed.data(),
-                              seq_len, kHcCount, kHidden, stream);
+                              readout_m, kHcCount, kHidden, stream);
     cuda::Exl3LinearScratch scratch{p.head_a_had.data(), p.head_split_c.data_as<float>(), 16};
     cuda::exl3_linear_bf16(p.collapsed.data(), p.lm_head.ptrs, scratch,
-                           p.logits.data(), seq_len, stream);
-    cuda::cuda_check(cudaMemcpyAsync(logits_bf16, p.logits.data(),
-        static_cast<std::size_t>(seq_len) * config_.vocab_size * sizeof(std::uint16_t),
-        cudaMemcpyDeviceToDevice, stream), "copy text logits to caller output");
+                           p.logits.data(), readout_m, stream);
+    if (last_token_only) {
+        bf16_greedy_argmax_kernel<<<1, 1024, 0, stream>>>(
+            p.logits.data_as<const __nv_bfloat16>(), config_.vocab_size,
+            p.token_ids.data_as<int>());
+        cuda::cuda_check(cudaGetLastError(), "bf16_greedy_argmax_kernel");
+        cuda::cuda_check(cudaMemcpyAsync(greedy_token, p.token_ids.data(), sizeof(int),
+                                         cudaMemcpyDeviceToHost, stream), "copy greedy token ID");
+    } else {
+        cuda::cuda_check(cudaMemcpyAsync(logits_bf16, p.logits.data(),
+            static_cast<std::size_t>(seq_len) * config_.vocab_size * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToDevice, stream), "copy text logits to caller output");
+    }
     cuda::cuda_check(cudaStreamSynchronize(stream), "complete full text-model forward");
     write_profile_sample(profile_call, seq_len, -1, "final_readout_and_logits", std::chrono::steady_clock::now() - readout_start);
     write_profile_sample(profile_call, seq_len, -1, "forward_total", std::chrono::steady_clock::now() - start);

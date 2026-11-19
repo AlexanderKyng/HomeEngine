@@ -138,4 +138,17 @@ void Qwen38AdaptiveTextRuntime::forward(std::span<const std::int32_t> token_ids,
     throw std::logic_error("adaptive Qwen3.8 runtime must be loaded before forward()");
 }
 
+int Qwen38AdaptiveTextRuntime::forward_greedy(std::span<const std::int32_t> token_ids,
+                                              int batch_size,
+                                              int seq_len,
+                                              Qwen38AdaptiveTextState& state,
+                                              cudaStream_t stream) {
+    if (!impl_->flash_next) {
+        throw std::logic_error("GPU greedy forward is currently available only for Flash-Next");
+    }
+    auto* flash_state = std::get_if<Qwen38FlashNextTextState>(&state);
+    if (flash_state == nullptr) throw std::invalid_argument("state belongs to a different Qwen3.8 backend");
+    return impl_->flash_next->forward_greedy(token_ids, batch_size, seq_len, *flash_state, stream);
+}
+
 }  // namespace homeengine::runtime

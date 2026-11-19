@@ -100,6 +100,14 @@ public:
                  void* const* layer_outputs_dev = nullptr,
                  Qwen38FlashNextTextCaptures* captures = nullptr);
 
+    // Runs the complete chunk through the transformer, then computes only the
+    // final row's readout and returns its greedy token ID.
+    [[nodiscard]] int forward_greedy(std::span<const std::int32_t> token_ids,
+                                     int batch_size,
+                                     int seq_len,
+                                     Qwen38FlashNextTextState& state,
+                                     cudaStream_t stream = nullptr);
+
     [[nodiscard]] Qwen38FlashNextTextModelConfig config() const;
     [[nodiscard]] Qwen38FlashNextTextMemoryReport memory_report(
         const Qwen38FlashNextTextState* state = nullptr) const;
@@ -107,6 +115,17 @@ public:
     [[nodiscard]] std::size_t last_active_layer_peak_bytes() const noexcept;
 
 private:
+    void forward_impl(std::span<const std::int32_t> token_ids,
+                      int batch_size,
+                      int seq_len,
+                      Qwen38FlashNextTextState& state,
+                      void* logits_bf16,
+                      cudaStream_t stream,
+                      void* const* layer_outputs_dev,
+                      Qwen38FlashNextTextCaptures* captures,
+                      bool last_token_only,
+                      int* greedy_token);
+
     struct Impl;
     Qwen38FlashNextTextModelConfig config_;
     std::unique_ptr<Impl> impl_;

@@ -512,8 +512,9 @@ int run_qwen38_exl3(int argc, char** argv) {
     config.max_forward_tokens = static_cast<int>(prompt_ids.size());
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.flash_next_caller_logits_tokens = prompt_ids.size();
+    config.flash_next_caller_logits_tokens = 1;
     Qwen38AdaptiveTextRuntime model(std::move(config));
+    const bool use_flash_next_greedy = model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext;
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
     for (const auto id : prompt_ids) {
         if (static_cast<std::size_t>(id) >= vocab_size)
@@ -524,16 +525,23 @@ int run_qwen38_exl3(int argc, char** argv) {
     const auto load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
     auto state = model.create_state();
     std::uint16_t* logits_device = nullptr;
-    const std::size_t prefill_logit_count = prompt_ids.size() * vocab_size;
+    const std::size_t prefill_logit_count = (use_flash_next_greedy ? 1 : prompt_ids.size()) * vocab_size;
     cuda_check(cudaMalloc(&logits_device, prefill_logit_count * sizeof(std::uint16_t)), "allocate logits output");
-    std::vector<std::uint16_t> logits(prefill_logit_count);
+    std::vector<std::uint16_t> logits(vocab_size);
     const auto prefill_start = std::chrono::steady_clock::now();
-    model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    int prefill_next;
+    if (use_flash_next_greedy) {
+        prefill_next = model.forward_greedy(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state);
+    } else {
+        model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    }
     const double prefill_wall_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - prefill_start).count();
-    cuda_check(cudaMemcpy(logits.data(), logits_device, logits.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-               "copy prefill logits");
-    const int prefill_next = greedy_argmax(logits, (prompt_ids.size() - 1) * vocab_size, vocab_size);
+    if (!use_flash_next_greedy) {
+        cuda_check(cudaMemcpy(logits.data(), logits_device + (prompt_ids.size() - 1) * vocab_size,
+                              vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "copy final prefill logits");
+        prefill_next = greedy_argmax(logits, 0, vocab_size);
+    }
     const double prefill_ms = model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext
         ? model.flash_next_last_prefill_latency().count() / 1000.0 : prefill_wall_ms;
     std::cout << "prefill_tokens=" << prompt_ids.size() << " prefill_latency_ms=" << prefill_ms
@@ -547,13 +555,19 @@ int run_qwen38_exl3(int argc, char** argv) {
         generated.push_back(token);
         const std::int32_t decode_token = token;
         const auto decode_start = std::chrono::steady_clock::now();
-        model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+        if (use_flash_next_greedy) {
+            token = model.forward_greedy(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state);
+        } else {
+            model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+        }
         const double latency_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - decode_start).count();
         decode_total_ms += latency_ms;
-        cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-                   "copy decode logits");
-        token = greedy_argmax(logits, 0, vocab_size);
+        if (!use_flash_next_greedy) {
+            cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                       "copy decode logits");
+            token = greedy_argmax(logits, 0, vocab_size);
+        }
         std::cout << "decode_step=" << step << " input_token_id=" << generated.back()
                   << " next_token_id=" << token << " latency_ms=" << latency_ms << '\n';
     }
@@ -643,7 +657,7 @@ int run_generate(int argc, char** argv) {
     config.max_forward_tokens = static_cast<int>(prompt_ids.size());
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.flash_next_caller_logits_tokens = prompt_ids.size();
+    config.flash_next_caller_logits_tokens = logits_output.empty() ? 1 : prompt_ids.size();
     config.enable_splitkv_decode = enable_splitkv_decode;
     config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
     config.enable_paged_int8_kv = enable_paged_int8_kv;
@@ -652,6 +666,8 @@ int run_generate(int argc, char** argv) {
 
     Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
+    const bool use_flash_next_greedy = logits_output.empty() &&
+        model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext;
     const auto load_start = std::chrono::steady_clock::now();
     auto* standard_output = std::cout.rdbuf(std::cerr.rdbuf());
     model.load();
@@ -660,7 +676,8 @@ int run_generate(int argc, char** argv) {
         std::chrono::steady_clock::now() - load_start).count();
     auto state = model.create_state();
     std::uint16_t* logits_device = nullptr;
-    cuda_check(cudaMalloc(&logits_device, prompt_ids.size() * vocab_size * sizeof(std::uint16_t)),
+    const std::size_t caller_logit_rows = use_flash_next_greedy ? 1 : prompt_ids.size();
+    cuda_check(cudaMalloc(&logits_device, caller_logit_rows * vocab_size * sizeof(std::uint16_t)),
                "allocate generation logits");
     std::vector<std::uint16_t> logits(vocab_size);
     std::ofstream logits_file;
@@ -669,14 +686,22 @@ int run_generate(int argc, char** argv) {
         if (!logits_file) throw std::runtime_error("could not create logits output: " + logits_output.string());
     }
     const auto prefill_start = std::chrono::steady_clock::now();
-    model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    int next_token;
+    if (use_flash_next_greedy) {
+        next_token = model.forward_greedy(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state);
+    } else {
+        model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    }
     const double prefill_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - prefill_start).count();
-    const auto* last_logits = logits_device + (prompt_ids.size() - 1) * vocab_size;
-    cuda_check(cudaMemcpy(logits.data(), last_logits, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-               "copy final prefill logits");
-    if (logits_file) logits_file.write(reinterpret_cast<const char*>(logits.data()),
-                                       static_cast<std::streamsize>(logits.size() * sizeof(std::uint16_t)));
+    if (!use_flash_next_greedy) {
+        const auto* last_logits = logits_device + (prompt_ids.size() - 1) * vocab_size;
+        cuda_check(cudaMemcpy(logits.data(), last_logits, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                   "copy final prefill logits");
+        next_token = greedy_argmax(logits, 0, vocab_size);
+        if (logits_file) logits_file.write(reinterpret_cast<const char*>(logits.data()),
+                                           static_cast<std::streamsize>(logits.size() * sizeof(std::uint16_t)));
+    }
     const auto cuda_used_after_prefill = cuda_used_by_device();
     auto cuda_used_decode_min = cuda_used_after_prefill;
     auto cuda_used_decode_max = cuda_used_after_prefill;
@@ -688,7 +713,7 @@ int run_generate(int argc, char** argv) {
     double ttft_ms = 0.0;
     std::size_t decode_calls = 0;
     for (int step = 0; step < max_new_tokens; ++step) {
-        const int token = greedy_argmax(logits, 0, vocab_size);
+        const int token = next_token;
         generated.push_back(token);
         if (std::find(eos_ids.begin(), eos_ids.end(), token) == eos_ids.end()) {
             const std::string decoded = tokenizer.decode(generated);
@@ -710,17 +735,21 @@ int run_generate(int argc, char** argv) {
 
         const std::int32_t decode_token = token;
         const auto decode_start = std::chrono::steady_clock::now();
-        model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
-        cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-                   "copy decode logits");
-        if (logits_file) logits_file.write(reinterpret_cast<const char*>(logits.data()),
-                                           static_cast<std::streamsize>(logits.size() * sizeof(std::uint16_t)));
+        if (use_flash_next_greedy) {
+            next_token = model.forward_greedy(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state);
+        } else {
+            model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+            cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                       "copy decode logits");
+            if (logits_file) logits_file.write(reinterpret_cast<const char*>(logits.data()),
+                                               static_cast<std::streamsize>(logits.size() * sizeof(std::uint16_t)));
+            next_token = greedy_argmax(logits, 0, vocab_size);
+        }
         const auto cuda_used = cuda_used_by_device();
         for (std::size_t device = 0; device < cuda_used.size(); ++device) {
             cuda_used_decode_min[device] = std::min(cuda_used_decode_min[device], cuda_used[device]);
             cuda_used_decode_max[device] = std::max(cuda_used_decode_max[device], cuda_used[device]);
         }
-        (void)greedy_argmax(logits, 0, vocab_size);
         const double elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - decode_start).count();
         decode_total_ms += elapsed;
@@ -868,7 +897,8 @@ int run_chat(int argc, char** argv) {
     config.max_forward_tokens = max_forward_tokens;
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.flash_next_caller_logits_tokens = static_cast<std::size_t>(max_forward_tokens);
+    config.flash_next_caller_logits_tokens = verify_reference
+        ? static_cast<std::size_t>(max_forward_tokens) : 1;
     config.enable_splitkv_decode = enable_splitkv_decode;
     config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
     config.enable_paged_int8_kv = enable_paged_int8_kv;
@@ -876,6 +906,8 @@ int run_chat(int argc, char** argv) {
     config.max_kv_physical_pages = max_kv_physical_pages;
     Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
+    const bool use_flash_next_greedy = !verify_reference &&
+        model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext;
     if (verify_reference && model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B)
         throw std::invalid_argument("--verify-reference is currently available only for Flash-Next");
 
@@ -887,13 +919,20 @@ int run_chat(int argc, char** argv) {
         std::chrono::steady_clock::now() - load_start).count();
     auto state = model.create_state();
     std::uint16_t* logits_device = nullptr;
-    cuda_check(cudaMalloc(&logits_device, static_cast<std::size_t>(max_forward_tokens) * vocab_size * sizeof(std::uint16_t)),
+    const std::size_t caller_logit_rows = use_flash_next_greedy ? 1 : static_cast<std::size_t>(max_forward_tokens);
+    cuda_check(cudaMalloc(&logits_device, caller_logit_rows * vocab_size * sizeof(std::uint16_t)),
                "allocate chat logits");
     std::vector<std::uint16_t> logits(vocab_size);
     const auto initial_start = std::chrono::steady_clock::now();
-    model.forward(input_ids, 1, static_cast<int>(input_ids.size()), state, logits_device);
-    cuda_check(cudaMemcpy(logits.data(), logits_device + (input_ids.size() - 1) * vocab_size,
-                          vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "copy chat prefill logits");
+    int next_token;
+    if (use_flash_next_greedy) {
+        next_token = model.forward_greedy(input_ids, 1, static_cast<int>(input_ids.size()), state);
+    } else {
+        model.forward(input_ids, 1, static_cast<int>(input_ids.size()), state, logits_device);
+        cuda_check(cudaMemcpy(logits.data(), logits_device + (input_ids.size() - 1) * vocab_size,
+                              vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "copy chat prefill logits");
+        next_token = greedy_argmax(logits, 0, vocab_size);
+    }
     double first_prefill_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - initial_start).count();
     std::size_t sequence_tokens = input_ids.size();
@@ -921,7 +960,7 @@ int run_chat(int argc, char** argv) {
         std::size_t decode_calls = 0;
         bool context_stopped = false;
         for (int step = 0; step < max_new_tokens; ++step) {
-            const int token = greedy_argmax(logits, 0, vocab_size);
+            const int token = next_token;
             generated.push_back(token);
             if (!first_token_seen) {
                 first_token_seen = true;
@@ -955,10 +994,17 @@ int run_chat(int argc, char** argv) {
             }
             const auto decode_start = std::chrono::steady_clock::now();
             const std::int32_t decode_token = token;
-            model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+            if (use_flash_next_greedy) {
+                next_token = model.forward_greedy(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state);
+            } else {
+                model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
+            }
             conversation_tokens.push_back(decode_token);
-            cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-                       "copy chat decode logits");
+            if (!use_flash_next_greedy) {
+                cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                           "copy chat decode logits");
+                next_token = greedy_argmax(logits, 0, vocab_size);
+            }
             ++sequence_tokens;
             forward_chunks.push_back(1);
             ++decode_calls;
@@ -1054,13 +1100,20 @@ int run_chat(int argc, char** argv) {
             break;
         }
         const auto append_start = std::chrono::steady_clock::now();
-        model.forward(append, 1, static_cast<int>(append.size()), state, logits_device);
+        if (use_flash_next_greedy) {
+            next_token = model.forward_greedy(append, 1, static_cast<int>(append.size()), state);
+        } else {
+            model.forward(append, 1, static_cast<int>(append.size()), state, logits_device);
+        }
         conversation_tokens.insert(conversation_tokens.end(), append.begin(), append.end());
         sequence_tokens += append.size();
         forward_chunks.push_back(append.size());
-        cuda_check(cudaMemcpy(logits.data(), logits_device + (append.size() - 1) * vocab_size,
-                              vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-                   "copy appended chat logits");
+        if (!use_flash_next_greedy) {
+            cuda_check(cudaMemcpy(logits.data(), logits_device + (append.size() - 1) * vocab_size,
+                                  vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                       "copy appended chat logits");
+            next_token = greedy_argmax(logits, 0, vocab_size);
+        }
         const double append_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - append_start).count();
         total_prefill_ms += append_ms;

@@ -11,6 +11,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -403,8 +404,8 @@ void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
     const int tk_end = has_split_k ? (k_tiles * (split_idx + 1)) / split_k : k_tiles;
     const int n_tiles = full_n / 16;
 
-    __shared__ __half sh_a[16][24];
-    __shared__ std::uint32_t sh_b[8][64];
+    __shared__ __align__(16) __half sh_a[2][16][24];
+    __shared__ __align__(16) std::uint32_t sh_b[2][8][64];
     __shared__ float sh_c[16][132];
 
     float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -419,42 +420,60 @@ void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
     const int a_c0 = a_tid * 2;
     const int a_c1 = a_c0 + 8;
 
-    for (int tk = tk_start; tk < tk_end; ++tk) {
-        if (tid < 128) {
-            const int r = tid >> 3;
-            const int c2 = (tid & 7) << 1;
-            std::uint32_t val = 0u;
-            if (r < valid_m) {
-                val = *reinterpret_cast<const std::uint32_t*>(
-                    a_had_f16 + static_cast<std::size_t>(m_base + r) * k + tk * 16 + c2);
-            }
-            *reinterpret_cast<std::uint32_t*>(&sh_a[r][c2]) = val;
-        }
-
+    const int global_nb = nb + n_tile_offset / 128;
+    auto copy_tile_async = [&](int tk, int buffer) {
         const int global_tk = tk + k_tile_offset;
-        const int global_nb = nb + n_tile_offset / 128;
         const std::uint32_t* b_row_ptr =
             trellis_u32 + (static_cast<std::size_t>(global_tk) * n_tiles + static_cast<std::size_t>(global_nb) * 8) * tile_u32;
-        for (int u = tid; u < 8 * tile_u32; u += 256) {
-            const int sub_n = u / tile_u32;
-            const int w = u - sub_n * tile_u32;
-            sh_b[sub_n][w] = b_row_ptr[u];
+        const int vectors_per_row = tile_u32 / 4;
+        const int vector_count = 8 * vectors_per_row;
+        for (int v = tid; v < vector_count; v += 256) {
+            const int sub_n = v / vectors_per_row;
+            const int word = (v - sub_n * vectors_per_row) * 4;
+            __pipeline_memcpy_async(&sh_b[buffer][sub_n][word],
+                                    b_row_ptr + sub_n * tile_u32 + word, 16);
+        }
+        for (int v = tid; v < 32; v += 256) {
+            const int r = v >> 1;
+            const int part = v & 1;
+            if (r < valid_m) {
+                const __half* src = a_had_f16 + static_cast<std::size_t>(m_base + r) * k + tk * 16 + part * 8;
+                __pipeline_memcpy_async(&sh_a[buffer][r][part * 8], src, 16);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sh_a[buffer][r][part * 8 + i] = __float2half(0.0f);
+            }
+        }
+        __pipeline_commit();
+    };
+
+    int current_buffer = 0;
+    copy_tile_async(tk_start, current_buffer);
+    for (int tk = tk_start; tk < tk_end; ++tk) {
+        const bool has_next = tk + 1 < tk_end;
+        const int next_buffer = current_buffer ^ 1;
+        if (has_next) {
+            copy_tile_async(tk + 1, next_buffer);
+            __pipeline_wait_prior(1);
+        } else {
+            __pipeline_wait_prior(0);
         }
         __syncthreads();
 
         __half2 fa[4];
-        fa[0] = *reinterpret_cast<const __half2*>(&sh_a[a_r0][a_c0]);
-        fa[1] = *reinterpret_cast<const __half2*>(&sh_a[a_r1][a_c0]);
-        fa[2] = *reinterpret_cast<const __half2*>(&sh_a[a_r0][a_c1]);
-        fa[3] = *reinterpret_cast<const __half2*>(&sh_a[a_r1][a_c1]);
+        fa[0] = *reinterpret_cast<const __half2*>(&sh_a[current_buffer][a_r0][a_c0]);
+        fa[1] = *reinterpret_cast<const __half2*>(&sh_a[current_buffer][a_r1][a_c0]);
+        fa[2] = *reinterpret_cast<const __half2*>(&sh_a[current_buffer][a_r0][a_c1]);
+        fa[3] = *reinterpret_cast<const __half2*>(&sh_a[current_buffer][a_r1][a_c1]);
 
         __half2 fb0[2];
         __half2 fb1[2];
-        dq_tile_mul1<bits, half_k>(sh_b[warp_id], lane_id * 8, fb0, fb1);
+        dq_tile_mul1<bits, half_k>(sh_b[current_buffer][warp_id], lane_id * 8, fb0, fb1);
 
         mma_m16n8k16_f32_f16(fa, fb0, c0);
         mma_m16n8k16_f32_f16(fa, fb1, c1);
         __syncthreads();
+        current_buffer = next_buffer;
     }
 
     if constexpr (!has_split_k) {
@@ -1100,11 +1119,14 @@ int exl3_recommend_split_k(int m, int k, int n, int max_split_k) noexcept {
     const int m_tiles = (m + 15) / 16;
     const int k_tiles = k / 16;
     const int base_ctas = n_blocks * m_tiles;
-    if (base_ctas >= 48 || k_tiles < 2) {
+    const bool decode_m = m <= 4;
+    constexpr int kDecodeCtaTarget = 2 * 82;
+    const int cta_target = decode_m ? kDecodeCtaTarget : 96;
+    if (base_ctas >= (decode_m ? 82 : 48) || k_tiles < 2) {
         return 1;
     }
     int sk = 1;
-    while (sk * 2 <= max_split_k && sk * 2 <= k_tiles && base_ctas * (sk * 2) <= 96) {
+    while (sk * 2 <= max_split_k && sk * 2 <= k_tiles && base_ctas * (sk * 2) <= cta_target) {
         sk *= 2;
     }
     return sk;

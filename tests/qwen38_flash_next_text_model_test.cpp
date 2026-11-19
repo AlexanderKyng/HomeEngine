@@ -437,6 +437,16 @@ int main() {
         const bool deterministic = native_prefill.size() == repeated.size() &&
             std::memcmp(native_prefill.data(), repeated.data(), native_prefill.size() * sizeof(float)) == 0;
 
+        reset_state(state);
+        const int greedy_prefill = model.forward_greedy(prefill_ids, 1, prefill_len, state);
+        const auto last_row = native_prefill.begin() + static_cast<std::size_t>(prefill_len - 1) * vocab;
+        const int reference_greedy = static_cast<int>(std::distance(
+            last_row, std::max_element(last_row, last_row + vocab)));
+        if (greedy_prefill != reference_greedy)
+            throw std::runtime_error("last-token GPU greedy result differs from full-logits CPU argmax");
+        std::cout << "last_token_gpu_argmax=" << greedy_prefill
+                  << " full_logits_cpu_argmax=" << reference_greedy << '\n';
+
         Qwen38FlashNextTextCaptures dec_captures{
             debug_buffers[0], debug_buffers[1], debug_buffers[2], debug_buffers[3], debug_buffers[4]};
         dec_captures.layer0 = pre_captures.layer0;

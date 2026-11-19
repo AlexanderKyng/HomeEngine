@@ -81,6 +81,8 @@ struct Exl3MoeScratch {
 [[nodiscard]] int exl3_k2_from_tile_width(int tile_u16);
 
 // Recommended split-K factor for dense EXL3 linear at (m, k, n) given max_split_k.
+// Small decode batches target two waves on the 82-SM RTX 3090; larger M retains
+// the existing bounded split policy.
 [[nodiscard]] int exl3_recommend_split_k(int m, int k, int n, int max_split_k = 16) noexcept;
 
 // Compute worst-case split_c_f32 element count across m in [1..max_m] for projections (k, n).

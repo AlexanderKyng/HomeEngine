@@ -52,6 +52,11 @@ public:
                  Qwen38AdaptiveTextState& state,
                  void* logits_bf16,
                  cudaStream_t stream = nullptr);
+    [[nodiscard]] int forward_greedy(std::span<const std::int32_t> token_ids,
+                                    int batch_size,
+                                    int seq_len,
+                                    Qwen38AdaptiveTextState& state,
+                                    cudaStream_t stream = nullptr);
 
 private:
     struct Impl;

@@ -30,10 +30,15 @@ T* device_copy(const std::vector<T>& source) {
 
 int main() {
     try {
+        if (homeengine::cuda::exl3_recommend_split_k(1, 5120, 5120) != 4 ||
+            homeengine::cuda::exl3_recommend_split_k(4, 5120, 10240) != 2 ||
+            homeengine::cuda::exl3_recommend_split_k(16, 5120, 5120) != 2) {
+            throw std::runtime_error("EXL3 decode and prefill split-K recommendations changed unexpectedly");
+        }
         constexpr int k = 256;
         constexpr int n = 256;
         constexpr int m = 1;
-        constexpr int tile_u16 = 64;
+        constexpr int tile_u16 = 128;
         std::mt19937 rng(7719);
         std::uniform_int_distribution<std::uint16_t> code(0, 65535);
         std::vector<std::uint16_t> trellis(static_cast<std::size_t>(k / 16) * (n / 16) * tile_u16);
