@@ -118,13 +118,14 @@ void grouped_rms_norm_zero_centered_kernel(const __nv_bfloat16* __restrict__ in,
     }
 }
 
+template <bool SiluGate>
 __global__ __launch_bounds__(128)
-void gated_rms_norm_sigmoid_kernel(const __nv_bfloat16* __restrict__ in,
-                                   const __nv_bfloat16* __restrict__ z,
-                                   const __nv_bfloat16* __restrict__ weight,
-                                   __nv_bfloat16* __restrict__ out,
-                                   int head_dim,
-                                   float eps) {
+void gated_rms_norm_kernel(const __nv_bfloat16* __restrict__ in,
+                           const __nv_bfloat16* __restrict__ z,
+                           const __nv_bfloat16* __restrict__ weight,
+                           __nv_bfloat16* __restrict__ out,
+                           int head_dim,
+                           float eps) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const std::size_t base = static_cast<std::size_t>(row) * head_dim;
@@ -161,8 +162,9 @@ void gated_rms_norm_sigmoid_kernel(const __nv_bfloat16* __restrict__ in,
         const __nv_bfloat16 normed_bf16 = __float2bfloat16_rn(x * inv_rms);
         const __nv_bfloat16 scaled_bf16 = __float2bfloat16_rn(__bfloat162float(weight[i]) * __bfloat162float(normed_bf16));
         const float zv = __bfloat162float(z[base + i]);
-        const float sig_z = 1.0f / (1.0f + expf(-zv));
-        out[base + i] = __float2bfloat16_rn(__bfloat162float(scaled_bf16) * sig_z);
+        const float gate = SiluGate ? zv / (1.0f + expf(-zv))
+                                    : 1.0f / (1.0f + expf(-zv));
+        out[base + i] = __float2bfloat16_rn(__bfloat162float(scaled_bf16) * gate);
     }
 }
 
@@ -684,13 +686,30 @@ void gated_rms_norm_sigmoid_bf16(const void* input_bf16,
                                  int head_dim,
                                  float eps,
                                  cudaStream_t stream) {
-    gated_rms_norm_sigmoid_kernel<<<rows, 128, 0, stream>>>(
+    gated_rms_norm_kernel<false><<<rows, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(input_bf16),
         static_cast<const __nv_bfloat16*>(gate_z_bf16),
         static_cast<const __nv_bfloat16*>(weight_bf16),
         static_cast<__nv_bfloat16*>(output_bf16),
         head_dim, eps);
     cuda_check(cudaGetLastError(), "gated_rms_norm_sigmoid_kernel");
+}
+
+void gated_rms_norm_silu_bf16(const void* input_bf16,
+                              const void* gate_z_bf16,
+                              const void* weight_bf16,
+                              void* output_bf16,
+                              int rows,
+                              int head_dim,
+                              float eps,
+                              cudaStream_t stream) {
+    gated_rms_norm_kernel<true><<<rows, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input_bf16),
+        static_cast<const __nv_bfloat16*>(gate_z_bf16),
+        static_cast<const __nv_bfloat16*>(weight_bf16),
+        static_cast<__nv_bfloat16*>(output_bf16),
+        head_dim, eps);
+    cuda_check(cudaGetLastError(), "gated_rms_norm_silu_kernel");
 }
 
 void scale_silu_bf16(const void* input_bf16,

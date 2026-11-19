@@ -2,6 +2,7 @@
 #include "homeengine/runtime_profile.hpp"
 
 #include "homeengine/exl3_kernel.hpp"
+#include "homeengine/qwen35_hybrid_ops.hpp"
 #include "homeengine/w8a8_linear.hpp"
 
 #include <cuda_bf16.h>
@@ -2057,6 +2058,59 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
 }
 
 }  // namespace
+
+void qwen35_gdn_causal_conv1d_silu(const void* mixed_qkv_bf16,
+                                    const void* conv_weight_bf16,
+                                    void* conv_state_bf16,
+                                    void* out_q_bf16,
+                                    void* out_k_bf16,
+                                    void* out_v_bf16,
+                                    int batch_size,
+                                    int seq_len,
+                                    int conv_dim,
+                                    int key_dim,
+                                    int value_dim,
+                                    bool has_previous_state,
+                                    cudaStream_t stream) {
+    launch_causal_conv1d_silu(mixed_qkv_bf16, conv_weight_bf16, conv_state_bf16,
+                              out_q_bf16, out_k_bf16, out_v_bf16, batch_size,
+                              seq_len, conv_dim, key_dim, value_dim,
+                              has_previous_state, stream);
+}
+
+void qwen35_gdn_compute_gates(const void* in_b_bf16,
+                              const void* in_a_bf16,
+                              const void* dt_bias_bf16,
+                              const void* a_log_bf16,
+                              float* out_beta_f32,
+                              float* out_g_f32,
+                              int total_tokens,
+                              int num_v_heads,
+                              cudaStream_t stream) {
+    launch_gdn_compute_gates(in_b_bf16, in_a_bf16, dt_bias_bf16, a_log_bf16,
+                             out_beta_f32, out_g_f32, total_tokens, num_v_heads,
+                             stream);
+}
+
+void qwen35_gdn_delta_rule(const void* q_bf16,
+                           const void* k_bf16,
+                           const void* v_bf16,
+                           const float* beta_f32,
+                           const float* g_f32,
+                           float* recurrent_state_f32,
+                           void* out_bf16,
+                           int batch_size,
+                           int seq_len,
+                           int num_k_heads,
+                           int num_v_heads,
+                           int head_dim,
+                           bool has_previous_state,
+                           cudaStream_t stream) {
+    launch_gdn_delta_rule(q_bf16, k_bf16, v_bf16, beta_f32, g_f32,
+                          recurrent_state_f32, out_bf16, batch_size, seq_len,
+                          num_k_heads, num_v_heads, head_dim,
+                          has_previous_state, stream);
+}
 
 Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footprints(
     const MultiLayerConfig& config) {

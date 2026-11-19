@@ -101,6 +101,16 @@ void gated_rms_norm_sigmoid_bf16(const void* input_bf16,
                                  float eps,
                                  cudaStream_t stream);
 
+// Qwen3NextRMSNormGated: out = bf16(bf16(weight * bf16(x * rsqrt(mean(x^2)+eps))) * SiLU(z)).
+void gated_rms_norm_silu_bf16(const void* input_bf16,
+                              const void* gate_z_bf16,
+                              const void* weight_bf16,
+                              void* output_bf16,
+                              int rows,
+                              int head_dim,
+                              float eps,
+                              cudaStream_t stream);
+
 // out[i] = bf16(silu(float(in[i]) * scale)).
 void scale_silu_bf16(const void* input_bf16,
                      void* output_bf16,

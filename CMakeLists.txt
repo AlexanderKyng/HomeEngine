@@ -123,6 +123,9 @@ add_library(homeengine_runtime STATIC
     src/qwen38_flash_next_layer.cu
     src/qwen38_flash_next_model.cu
     src/qwen35_dense.cu
+    src/qwen35_text_model.cu
+    src/qwen38_checkpoint.cpp
+    src/qwen38_text_runtime.cu
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
@@ -200,6 +203,15 @@ if(BUILD_TESTING)
     add_test(NAME incremental_text_streaming COMMAND incremental_text_test)
     set_tests_properties(incremental_text_streaming PROPERTIES
         PASS_REGULAR_EXPRESSION "INCREMENTAL_TEXT_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(qwen38_checkpoint_test tests/qwen38_checkpoint_test.cpp)
+    target_include_directories(qwen38_checkpoint_test PRIVATE include)
+    target_link_libraries(qwen38_checkpoint_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen38_checkpoint_inspection COMMAND qwen38_checkpoint_test)
+    set_tests_properties(qwen38_checkpoint_inspection PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN38_CHECKPOINT_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 

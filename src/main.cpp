@@ -1,4 +1,5 @@
 #include "homeengine/qwen38_flash_next_model.hpp"
+#include "homeengine/qwen38_text_runtime.hpp"
 #include "homeengine/incremental_text.hpp"
 
 #include <cuda_runtime.h>
@@ -503,34 +504,34 @@ int run_qwen38_exl3(int argc, char** argv) {
         throw std::invalid_argument("--max-new-tokens must be in [0, 4096]");
 
     using namespace homeengine::runtime;
-    Qwen38FlashNextTextModelConfig config;
-    config.layers.checkpoint_dir = checkpoint;
-    config.layers.precision_mode = LayerPrecisionMode::Exl3;
-    config.layers.device_id = 0;
-    config.layers.max_batch_size = 1;
-    config.layers.max_seq_len = static_cast<int>(prompt_ids.size()) + max_new_tokens + 1;
-    config.layers.max_forward_seq_len = static_cast<int>(prompt_ids.size());
-    config.layers.max_state_slots = 1;
-    config.n_cpu_moe = n_cpu_moe;
-    config.gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
-
-    Qwen38FlashNextTextModel model(std::move(config));
+    Qwen38AdaptiveRuntimeConfig config;
+    config.checkpoint_dir = checkpoint;
+    config.max_context = static_cast<int>(prompt_ids.size()) + max_new_tokens + 1;
+    config.max_forward_tokens = static_cast<int>(prompt_ids.size());
+    config.flash_next_n_cpu_moe = n_cpu_moe;
+    config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
+    config.flash_next_caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
+    Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto load_start = std::chrono::steady_clock::now();
     model.load();
     const auto load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
-    auto state = model.create_state(1);
+    auto state = model.create_state();
     constexpr std::size_t vocab_size = 248320;
     std::uint16_t* logits_device = nullptr;
     const std::size_t prefill_logit_count = prompt_ids.size() * vocab_size;
     cuda_check(cudaMalloc(&logits_device, prefill_logit_count * sizeof(std::uint16_t)), "allocate logits output");
     std::vector<std::uint16_t> logits(prefill_logit_count);
+    const auto prefill_start = std::chrono::steady_clock::now();
     model.forward(prompt_ids, 1, static_cast<int>(prompt_ids.size()), state, logits_device);
+    const double prefill_wall_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - prefill_start).count();
     cuda_check(cudaMemcpy(logits.data(), logits_device, logits.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
                "copy prefill logits");
     const int prefill_next = greedy_argmax(logits, (prompt_ids.size() - 1) * vocab_size, vocab_size);
-    std::cout << "prefill_tokens=" << prompt_ids.size() << " prefill_latency_ms="
-              << model.last_prefill_latency().count() / 1000.0 << " next_token_id=" << prefill_next << '\n';
+    const double prefill_ms = model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext
+        ? model.flash_next_last_prefill_latency().count() / 1000.0 : prefill_wall_ms;
+    std::cout << "prefill_tokens=" << prompt_ids.size() << " prefill_latency_ms=" << prefill_ms
+              << " next_token_id=" << prefill_next << '\n';
 
     std::vector<int> generated;
     generated.reserve(static_cast<std::size_t>(max_new_tokens));
@@ -539,8 +540,10 @@ int run_qwen38_exl3(int argc, char** argv) {
     for (int step = 0; step < max_new_tokens; ++step) {
         generated.push_back(token);
         const std::int32_t decode_token = token;
+        const auto decode_start = std::chrono::steady_clock::now();
         model.forward(std::span<const std::int32_t>(&decode_token, 1), 1, 1, state, logits_device);
-        const double latency_ms = model.last_prefill_latency().count() / 1000.0;
+        const double latency_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - decode_start).count();
         decode_total_ms += latency_ms;
         cuda_check(cudaMemcpy(logits.data(), logits_device, vocab_size * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
                    "copy decode logits");
@@ -548,29 +551,33 @@ int run_qwen38_exl3(int argc, char** argv) {
         std::cout << "decode_step=" << step << " input_token_id=" << generated.back()
                   << " next_token_id=" << token << " latency_ms=" << latency_ms << '\n';
     }
-    const auto memory = model.memory_report(&state);
-    std::cout << "n_cpu_moe=" << n_cpu_moe << " cpu_moe_layers="
-              << (n_cpu_moe == 0 ? "none" : "0-" + std::to_string(n_cpu_moe - 1))
-              << " routed_experts_cpu=" << (512 * n_cpu_moe)
-              << " routed_experts_gpu=" << (512 * (48 - n_cpu_moe)) << '\n'
-              << "cpu_moe_compressed_resident_mib=" << memory.cpu_moe_expert_bytes / 1048576.0
-              << " cpu_moe_workspace_mib=" << memory.cpu_moe_workspace_bytes / 1048576.0
-              << " cpu_moe_pinned_workspace_mib=" << memory.cpu_moe_pinned_workspace_bytes / 1048576.0
-              << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
-              << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
-              << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0 << '\n'
-              << "decode_steps=" << max_new_tokens << " decode_total_ms=" << decode_total_ms
+    if (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext) {
+        const auto memory = model.flash_next_memory_report(state);
+        std::cout << "n_cpu_moe=" << n_cpu_moe << " cpu_moe_layers="
+                  << (n_cpu_moe == 0 ? "none" : "0-" + std::to_string(n_cpu_moe - 1))
+                  << " routed_experts_cpu=" << 512 * n_cpu_moe
+                  << " routed_experts_gpu=" << 512 * (48 - n_cpu_moe) << '\n'
+                  << "cpu_moe_compressed_resident_mib=" << memory.cpu_moe_expert_bytes / 1048576.0
+                  << " cpu_moe_workspace_mib=" << memory.cpu_moe_workspace_bytes / 1048576.0
+                  << " cpu_moe_pinned_workspace_mib=" << memory.cpu_moe_pinned_workspace_bytes / 1048576.0
+                  << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
+                  << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
+                  << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0 << '\n';
+        for (std::size_t i = 0; i < memory.gpu_device_ids.size(); ++i) {
+            if (memory.gpu_device_ids[i] < 0) continue;
+            std::cout << "gpu_memory device=" << memory.gpu_device_ids[i]
+                      << " assigned_layers=" << memory.gpu_layer_counts[i]
+                      << " used_mib=" << memory.gpu_used_bytes[i] / 1048576.0
+                      << " total_mib=" << memory.gpu_total_bytes[i] / 1048576.0 << '\n';
+        }
+    } else {
+        std::cout << "model_family=Qwen3.8-27B n_cpu_moe=0\n";
+    }
+    std::cout << "decode_steps=" << max_new_tokens << " decode_total_ms=" << decode_total_ms
               << " decode_mean_ms=" << (max_new_tokens ? decode_total_ms / max_new_tokens : 0.0)
               << " generated_token_ids=";
     for (std::size_t i = 0; i < generated.size(); ++i) std::cout << (i ? "," : "") << generated[i];
     std::cout << '\n';
-    for (std::size_t i = 0; i < memory.gpu_device_ids.size(); ++i) {
-        if (memory.gpu_device_ids[i] < 0) continue;
-        std::cout << "gpu_memory device=" << memory.gpu_device_ids[i]
-                  << " assigned_layers=" << memory.gpu_layer_counts[i]
-                  << " used_mib=" << memory.gpu_used_bytes[i] / 1048576.0
-                  << " total_mib=" << memory.gpu_total_bytes[i] / 1048576.0 << '\n';
-    }
     cuda_check(cudaFree(logits_device), "free logits output");
     std::cout << "model_load_ms=" << load_ms << " inference_status=PASS\n";
     return 0;
@@ -614,26 +621,22 @@ int run_generate(int argc, char** argv) {
         throw std::invalid_argument("prompt and generation length exceed runtime position limits");
 
     using namespace homeengine::runtime;
-    Qwen38FlashNextTextModelConfig config;
-    config.layers.checkpoint_dir = checkpoint;
-    config.layers.precision_mode = LayerPrecisionMode::Exl3;
-    config.layers.device_id = 0;
-    config.layers.max_batch_size = 1;
-    config.layers.max_seq_len = std::max(static_cast<int>(max_seq), 2);
-    config.layers.max_forward_seq_len = static_cast<int>(prompt_ids.size());
-    config.layers.max_state_slots = 1;
-    config.n_cpu_moe = n_cpu_moe;
-    config.gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
+    Qwen38AdaptiveRuntimeConfig config;
+    config.checkpoint_dir = checkpoint;
+    config.max_context = std::max(static_cast<int>(max_seq), 2);
+    config.max_forward_tokens = static_cast<int>(prompt_ids.size());
+    config.flash_next_n_cpu_moe = n_cpu_moe;
+    config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
+    config.flash_next_caller_logits_buffer_bytes = bytes_for_logits(prompt_ids.size());
 
-    Qwen38FlashNextTextModel model(std::move(config));
+    Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto load_start = std::chrono::steady_clock::now();
     auto* standard_output = std::cout.rdbuf(std::cerr.rdbuf());
     model.load();
     std::cout.rdbuf(standard_output);
     const double load_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - load_start).count();
-    auto state = model.create_state(1);
+    auto state = model.create_state();
     constexpr std::size_t vocab_size = 248320;
     std::uint16_t* logits_device = nullptr;
     cuda_check(cudaMalloc(&logits_device, prompt_ids.size() * vocab_size * sizeof(std::uint16_t)),
@@ -715,27 +718,42 @@ int run_generate(int argc, char** argv) {
     }
     std::cout << '\n';
 
-    const auto memory = model.memory_report(&state);
+    const auto memory = model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext
+        ? model.flash_next_memory_report(state) : Qwen38FlashNextTextMemoryReport{};
     std::size_t gdn_ready = 0;
     int qsa_cached = 0;
-    for (const auto& layer : state.layers) {
-        if (layer.kind == LayerKind::Gdn) gdn_ready += layer.gdn.has_previous_state ? 1 : 0;
-        else qsa_cached = std::max(qsa_cached, layer.qsa.current_seq_len);
+    if (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext) {
+        const auto& flash_state = std::get<Qwen38FlashNextTextState>(state);
+        for (const auto& layer : flash_state.layers) {
+            if (layer.kind == LayerKind::Gdn) gdn_ready += layer.gdn.has_previous_state ? 1 : 0;
+            else qsa_cached = std::max(qsa_cached, layer.qsa.current_seq_len);
+        }
     }
-    std::cerr << "generation_status=PASS prompt_tokens=" << prompt_ids.size()
+    std::cerr << "generation_status=PASS model_family="
+              << (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B
+                      ? "Qwen3.8-27B" : "Qwen3.8-Flash-Next")
+              << " prompt_tokens=" << prompt_ids.size()
               << " generated_tokens=" << generated.size() << " terminated=" << (terminated ? "true" : "false")
               << " n_cpu_moe=" << n_cpu_moe << " model_initializations=1 model_loads=1 state_instances=1 model_load_ms=" << load_ms
               << " prefill_ms=" << prefill_ms
               << " prefill_tokens_per_second=" << (prefill_ms > 0 ? prompt_ids.size() * 1000.0 / prefill_ms : 0.0)
               << " ttft_ms=" << ttft_ms << " decode_calls=" << decode_calls
               << " decode_tokens_per_second=" << (decode_total_ms > 0 ? decode_calls * 1000.0 / decode_total_ms : 0.0)
-              << " decode_total_ms=" << decode_total_ms << " gdn_states_ready=" << gdn_ready
-              << " gpu_resident_weights_mib=" << memory.resident_layer_weight_bytes / 1048576.0
-              << " qsa_cached_tokens=" << qsa_cached << " ple_history=" << state.ple_token_history[0]
-              << ',' << state.ple_token_history[1] << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
-              << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
-              << " cpu_moe_compressed_mib=" << memory.cpu_moe_expert_bytes / 1048576.0
-              << " cpu_moe_workspace_mib=" << memory.cpu_moe_workspace_bytes / 1048576.0 << '\n';
+              << " decode_total_ms=" << decode_total_ms;
+    if (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext) {
+        std::cerr << " gdn_states_ready=" << gdn_ready
+                  << " gpu_resident_weights_mib=" << memory.resident_layer_weight_bytes / 1048576.0
+                  << " qsa_cached_tokens=" << qsa_cached
+                  << " ple_history=" << std::get<Qwen38FlashNextTextState>(state).ple_token_history[0]
+                  << ',' << std::get<Qwen38FlashNextTextState>(state).ple_token_history[1]
+                  << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
+                  << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
+                  << " cpu_moe_compressed_mib=" << memory.cpu_moe_expert_bytes / 1048576.0
+                  << " cpu_moe_workspace_mib=" << memory.cpu_moe_workspace_bytes / 1048576.0;
+    } else {
+        std::cerr << " dense_state_tokens=" << std::get<Qwen35DenseTextState>(state).sequence_length;
+    }
+    std::cerr << '\n';
     if (logits_file) {
         logits_file.flush();
         if (!logits_file) throw std::runtime_error("failed while writing generation logits");
@@ -813,18 +831,16 @@ int run_chat(int argc, char** argv) {
         throw std::runtime_error("initial chat-template prompt exceeds --max-forward-tokens; increase that limit");
 
     using namespace homeengine::runtime;
-    Qwen38FlashNextTextModelConfig config;
-    config.layers.checkpoint_dir = checkpoint;
-    config.layers.precision_mode = LayerPrecisionMode::Exl3;
-    config.layers.device_id = 0;
-    config.layers.max_batch_size = 1;
-    config.layers.max_seq_len = max_context;
-    config.layers.max_forward_seq_len = max_forward_tokens;
-    config.layers.max_state_slots = 1;
-    config.n_cpu_moe = n_cpu_moe;
-    config.gpu_memory_limit_mib = gpu_memory_limit_mib;
-    config.caller_logits_buffer_bytes = bytes_for_logits(static_cast<std::size_t>(max_forward_tokens));
-    Qwen38FlashNextTextModel model(std::move(config));
+    Qwen38AdaptiveRuntimeConfig config;
+    config.checkpoint_dir = checkpoint;
+    config.max_context = max_context;
+    config.max_forward_tokens = max_forward_tokens;
+    config.flash_next_n_cpu_moe = n_cpu_moe;
+    config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
+    config.flash_next_caller_logits_buffer_bytes = bytes_for_logits(static_cast<std::size_t>(max_forward_tokens));
+    Qwen38AdaptiveTextRuntime model(std::move(config));
+    if (verify_reference && model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B)
+        throw std::invalid_argument("--verify-reference is currently available only for Flash-Next");
 
     const auto load_start = std::chrono::steady_clock::now();
     auto* standard_output = std::cout.rdbuf(std::cerr.rdbuf());
@@ -832,7 +848,7 @@ int run_chat(int argc, char** argv) {
     std::cout.rdbuf(standard_output);
     const double load_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - load_start).count();
-    auto state = model.create_state(1);
+    auto state = model.create_state();
     constexpr std::size_t vocab_size = 248320;
     std::uint16_t* logits_device = nullptr;
     cuda_check(cudaMalloc(&logits_device, static_cast<std::size_t>(max_forward_tokens) * vocab_size * sizeof(std::uint16_t)),
@@ -931,32 +947,39 @@ int run_chat(int argc, char** argv) {
         total_decode_tokens += decode_calls;
         total_decode_ms += decode_ms;
         std::cout << '\n';
-        const auto memory = model.memory_report(&state);
         int qsa_seq_min = std::numeric_limits<int>::max();
         int qsa_seq_max = 0;
         int qsa_layers = 0;
         int gdn_ready = 0;
-        for (const auto& layer : state.layers) {
-            if (layer.kind == LayerKind::Gdn) {
-                gdn_ready += layer.gdn.has_previous_state ? 1 : 0;
-            } else {
-                qsa_seq_min = std::min(qsa_seq_min, layer.qsa.current_seq_len);
-                qsa_seq_max = std::max(qsa_seq_max, layer.qsa.current_seq_len);
-                ++qsa_layers;
+        if (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38FlashNext) {
+            const auto& flash_state = std::get<Qwen38FlashNextTextState>(state);
+            for (const auto& layer : flash_state.layers) {
+                if (layer.kind == LayerKind::Gdn) {
+                    gdn_ready += layer.gdn.has_previous_state ? 1 : 0;
+                } else {
+                    qsa_seq_min = std::min(qsa_seq_min, layer.qsa.current_seq_len);
+                    qsa_seq_max = std::max(qsa_seq_max, layer.qsa.current_seq_len);
+                    ++qsa_layers;
+                }
             }
+            if (qsa_layers == 0 || qsa_seq_min != static_cast<int>(sequence_tokens) ||
+                qsa_seq_max != static_cast<int>(sequence_tokens) || gdn_ready == 0)
+                throw std::runtime_error("chat model state length/readiness does not match the continuous token sequence");
+        } else if (std::get<Qwen35DenseTextState>(state).sequence_length !=
+                   static_cast<int>(sequence_tokens)) {
+            throw std::runtime_error("Qwen3.8-27B chat state length does not match the token sequence");
         }
-        if (qsa_layers == 0 || qsa_seq_min != static_cast<int>(sequence_tokens) ||
-            qsa_seq_max != static_cast<int>(sequence_tokens) || gdn_ready == 0)
-            throw std::runtime_error("chat model state length/readiness does not match the continuous token sequence");
         double allocation_delta_mib = 0.0;
         for (std::size_t d = 0; d < cuda_max.size(); ++d)
             allocation_delta_mib = std::max(allocation_delta_mib,
                 (static_cast<double>(cuda_max[d]) - cuda_min[d]) / 1048576.0);
-        std::cerr << "chat_turn=" << completed_turns << " response_tokens=" << generated.size()
+        std::cerr << "chat_turn=" << completed_turns << " model_family="
+                  << (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B
+                          ? "Qwen3.8-27B" : "Qwen3.8-Flash-Next")
+                  << " response_tokens=" << generated.size()
                   << " decode_calls=" << decode_calls << " decode_ms=" << decode_ms
                   << " decode_tokens_per_second=" << (decode_ms > 0 ? decode_calls * 1000.0 / decode_ms : 0.0)
-                  << " context_tokens=" << sequence_tokens << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
-                  << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0
+                  << " context_tokens=" << sequence_tokens
                   << " qsa_layers=" << qsa_layers << " qsa_seq_min=" << qsa_seq_min
                   << " qsa_seq_max=" << qsa_seq_max << " gdn_states_ready=" << gdn_ready
                   << " cuda_delta_max_mib=" << allocation_delta_mib << '\n';
@@ -1008,30 +1031,28 @@ int run_chat(int argc, char** argv) {
         total_prefill_tokens += append.size();
         pending_token = false;
         previous_was_im_end = false;
-        const auto after_append = model.memory_report(&state);
         std::cerr << "chat_prefill turn=" << (completed_turns + 1) << " appended_tokens=" << append.size()
                   << " prefill_ms=" << append_ms
                   << " prefill_tokens_per_second=" << append.size() * 1000.0 / std::max(append_ms, 1e-9)
-                  << " context_tokens=" << sequence_tokens << " state_gdn_bytes=" << after_append.recurrent_state_bytes
-                  << " state_qsa_bytes=" << after_append.qsa_state_bytes
-                  << " state_ple_bytes=" << after_append.ple_state_bytes << '\n';
+                  << " context_tokens=" << sequence_tokens << '\n';
     }
 
     bool reference_ok = true;
     if (verify_reference) {
+        auto& flash_state = std::get<Qwen38FlashNextTextState>(state);
         if (conversation_tokens.size() != sequence_tokens)
             throw std::runtime_error("chat trace length differs from the persistent model-state length");
         const std::vector<std::uint16_t> incremental_logits = logits;
-        const std::uint64_t incremental_state_hash = hash_state(state);
+        const std::uint64_t incremental_state_hash = hash_state(flash_state);
         auto reset_state = [&] {
-            for (auto& layer : state.layers) {
+            for (auto& layer : flash_state.layers) {
                 if (layer.kind == LayerKind::Gdn) layer.gdn.reset();
                 else layer.qsa.reset();
             }
-            state.ple_conv_state.zero_async(nullptr);
+            flash_state.ple_conv_state.zero_async(nullptr);
             cuda_check(cudaDeviceSynchronize(), "reset PLE state for fresh-session reference");
-            state.ple_token_history = {248044, 248044};
-            state.ple_history_initialized = false;
+            flash_state.ple_token_history = {248044, 248044};
+            flash_state.ple_history_initialized = false;
         };
         auto run_reference = [&] {
             std::size_t offset = 0;
@@ -1069,34 +1090,34 @@ int run_chat(int argc, char** argv) {
         run_reference();
         const double reference_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - reference_start).count();
-        const std::uint64_t reference_state_hash = hash_state(state);
+        const std::uint64_t reference_state_hash = hash_state(flash_state);
         float max_abs = 0.0f, rmse = 0.0f;
         const double cosine = cosine_similarity_bf16(
             std::span<const std::uint16_t>(logits), std::span<const std::uint16_t>(incremental_logits), max_abs, rmse);
         bool qsa_lengths_match = true;
-        for (const auto& layer : state.layers)
+        for (const auto& layer : flash_state.layers)
             if (layer.kind == LayerKind::FullAttention)
                 qsa_lengths_match &= layer.qsa.current_seq_len == static_cast<int>(conversation_tokens.size());
 
         const std::vector<std::uint16_t> first_reference_logits = logits;
         reset_state();
         run_reference();
-        const std::uint64_t repeat_state_hash = hash_state(state);
+        const std::uint64_t repeat_state_hash = hash_state(flash_state);
         const bool full_reference_deterministic =
             logits == first_reference_logits && repeat_state_hash == reference_state_hash;
 
         reset_state();
         run_replay();
-        const std::uint64_t replay_state_hash = hash_state(state);
+        const std::uint64_t replay_state_hash = hash_state(flash_state);
         const bool replay_logits_match = logits == incremental_logits;
         bool replay_lengths_match = true;
-        for (const auto& layer : state.layers)
+        for (const auto& layer : flash_state.layers)
             if (layer.kind == LayerKind::FullAttention)
                 replay_lengths_match &= layer.qsa.current_seq_len == static_cast<int>(conversation_tokens.size());
         const std::vector<std::uint16_t> first_replay_logits = logits;
         reset_state();
         run_replay();
-        const std::uint64_t replay_repeat_hash = hash_state(state);
+        const std::uint64_t replay_repeat_hash = hash_state(flash_state);
         const bool deterministic_replay =
             logits == first_replay_logits && replay_repeat_hash == replay_state_hash;
         reference_ok = qsa_lengths_match && replay_lengths_match && replay_logits_match &&
@@ -1121,20 +1142,17 @@ int run_chat(int argc, char** argv) {
                   << " replay_lengths_match=" << replay_lengths_match << '\n';
         if (!reference_ok) context_error = true;
     }
-    const auto memory = model.memory_report(&state);
-    std::cerr << "chat_status=" << (context_error ? "HOLD" : "PASS") << " turns=" << completed_turns
+    std::cerr << "chat_status=" << (context_error ? "HOLD" : "PASS") << " model_family="
+              << (model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B
+                      ? "Qwen3.8-27B" : "Qwen3.8-Flash-Next")
+              << " turns=" << completed_turns
               << " model_initializations=1 model_loads=1 model_load_ms=" << load_ms
               << " first_ttft_ms=" << first_ttft_ms
               << " prefill_tokens=" << total_prefill_tokens << " prefill_ms=" << total_prefill_ms
               << " prefill_tokens_per_second=" << (total_prefill_ms > 0 ? total_prefill_tokens * 1000.0 / total_prefill_ms : 0.0)
               << " decode_tokens=" << total_decode_tokens << " decode_ms=" << total_decode_ms
               << " decode_tokens_per_second=" << (total_decode_ms > 0 ? total_decode_tokens * 1000.0 / total_decode_ms : 0.0)
-              << " context_tokens=" << sequence_tokens << " host_rss_mib=" << memory.host_rss_bytes / 1048576.0
-              << " host_peak_rss_mib=" << memory.host_peak_rss_bytes / 1048576.0
-              << " gpu_resident_weights_mib=" << memory.resident_layer_weight_bytes / 1048576.0
-              << " n_cpu_moe=" << n_cpu_moe << " cuda_used_mib=" << memory.cuda_used_bytes / 1048576.0
-              << " state_gdn_bytes=" << memory.recurrent_state_bytes << " state_qsa_bytes=" << memory.qsa_state_bytes
-              << " state_ple_bytes=" << memory.ple_state_bytes << '\n';
+              << " context_tokens=" << sequence_tokens << " n_cpu_moe=" << n_cpu_moe << '\n';
     cuda_check(cudaFree(logits_device), "free chat logits");
     if (!token_trace.empty()) {
         std::ofstream trace(token_trace, std::ios::trunc);
