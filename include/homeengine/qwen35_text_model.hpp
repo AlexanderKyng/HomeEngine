@@ -1,6 +1,7 @@
 #pragma once
 
 #include "homeengine/model_loader.hpp"
+#include "homeengine/paged_kv_cache.hpp"
 #include "homeengine/qwen35_dense.hpp"
 
 #include <cuda_runtime_api.h>
@@ -18,6 +19,10 @@ struct Qwen35DenseTextState {
     std::vector<cuda::DeviceTensor> gdn_recurrent_states;
     std::vector<cuda::DeviceTensor> attention_k_caches;
     std::vector<cuda::DeviceTensor> attention_v_caches;
+    std::vector<std::shared_ptr<PagedKvCache>> attention_paged_kv_caches;
+    std::vector<int> attention_paged_sequence_ids;
+
+    void reset(cudaStream_t stream = nullptr);
 };
 
 struct Qwen35DenseTextModelConfig {
@@ -25,6 +30,11 @@ struct Qwen35DenseTextModelConfig {
     int max_seq_len = 2048;
     int max_forward_tokens = 128;
     int device_id = 0;
+    bool enable_splitkv_decode = false;
+    bool enable_sage_sm86_prefill = false;
+    bool enable_paged_int8_kv = false;
+    int kv_page_size = 16;
+    int max_kv_physical_pages = 0;
 };
 
 // Text-only Qwen3.8-27B runtime. Weights remain in the checkpoint store and

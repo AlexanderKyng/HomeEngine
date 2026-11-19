@@ -169,6 +169,31 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
                                     float eps,
                                     cudaStream_t stream);
 
+// Produces the same normalized/RoPE-applied Q and gate outputs as the cache
+// variant, but writes the current BF16 K/V chunk to compact step buffers
+// [B, seq_len, num_kv_heads, head_dim]. RoPE positions still use past_len.
+void launch_qsa_prep_qkv_rope_step(const void* q_proj_bf16,
+                                   const void* k_proj_bf16,
+                                   const void* v_proj_bf16,
+                                   const void* q_norm_w_bf16,
+                                   const void* k_norm_w_bf16,
+                                   const void* pos_cos_bf16,
+                                   const void* pos_sin_bf16,
+                                   void* q_out_bf16,
+                                   void* gate_out_bf16,
+                                   void* k_step_bf16,
+                                   void* v_step_bf16,
+                                   int batch_size,
+                                   int seq_len,
+                                   int past_len,
+                                   int max_seq_len,
+                                   int num_q_heads,
+                                   int num_kv_heads,
+                                   int head_dim,
+                                   int rotary_dim,
+                                   float eps,
+                                   cudaStream_t stream);
+
 // Executes sparse GQA over selected_indices, exact FP32 softmax -> BF16 probabilities, V aggregation,
 // and fused BF16 sigmoid(gate) output gating into attn_out [M, num_q_heads, head_dim].
 void launch_qsa_sparse_gqa_forward(const void* q_bf16,
@@ -207,5 +232,27 @@ void launch_dense_causal_gqa_forward(const void* q_bf16,
                                      int num_kv_heads,
                                      int head_dim,
                                      cudaStream_t stream);
+
+// Split-KV dense GQA decode for a single query row. The caller provides
+// partial_output_f32 [batch_size, num_q_heads, num_splits, head_dim] and
+// partial_lse_f32 [batch_size, num_q_heads, num_splits]. Each split writes normalized
+// partial values and its log-sum-exp; the final kernel merges splits and
+// applies the BF16 sigmoid gate. KV storage remains contiguous BF16.
+void launch_dense_causal_gqa_splitkv_forward(const void* q_bf16,
+                                             const void* gate_bf16,
+                                             const void* k_cache_bf16,
+                                             const void* v_cache_bf16,
+                                             const std::uint8_t* valid_mask_u8,
+                                             float* partial_output_f32,
+                                             float* partial_lse_f32,
+                                             void* attn_out_bf16,
+                                             int batch_size,
+                                             int past_len,
+                                             int max_seq_len,
+                                             int num_q_heads,
+                                             int num_kv_heads,
+                                             int head_dim,
+                                             int num_splits,
+                                             cudaStream_t stream);
 
 }  // namespace homeengine::runtime

@@ -120,6 +120,8 @@ add_library(homeengine_runtime STATIC
     src/w4a16_expert.cu
     src/hybrid_moe.cu
     src/qsa_attention.cu
+    src/sage_attention_sm86.cu
+    src/paged_kv_cache.cu
     src/qwen38_flash_next_layer.cu
     src/qwen38_flash_next_model.cu
     src/qwen35_dense.cu

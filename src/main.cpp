@@ -59,6 +59,11 @@ void print_generate_usage(std::ostream& out) {
         << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
         << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
         << "  --n-cpu-moe N         Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --splitkv-decode      Use split-KV attention for Qwen3.8-27B decode\n"
+        << "  --sage-sm86-prefill   Use the SM86 SageAttention candidate for Qwen3.8-27B prefill\n"
+        << "  --paged-int8-kv       Use block-paged INT8 KV for Qwen3.8-27B\n"
+        << "  --kv-page-size N      KV page size (default 16)\n"
+        << "  --kv-max-pages N      Physical KV pages per attention layer (default: max context)\n"
         << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --logits-output PATH  Optional row-major BF16 prediction logits for fidelity analysis\n"
         << "  --help                Show this help\n";
@@ -69,6 +74,11 @@ void print_chat_usage(std::ostream& out) {
         << "  --checkpoint PATH      EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --system TEXT          Optional initial system message\n"
         << "  --n-cpu-moe N          Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --splitkv-decode       Use split-KV attention for Qwen3.8-27B decode\n"
+        << "  --sage-sm86-prefill    Use the SM86 SageAttention candidate for Qwen3.8-27B prefill\n"
+        << "  --paged-int8-kv        Use block-paged INT8 KV for Qwen3.8-27B\n"
+        << "  --kv-page-size N       KV page size (default 16)\n"
+        << "  --kv-max-pages N       Physical KV pages per attention layer (default: max context)\n"
         << "  --gpu-memory-limit-mib N Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N     Maximum assistant tokens per turn (default 128)\n"
         << "  --no-thinking          Use the checkpoint's no-thinking template variant\n"
@@ -585,12 +595,20 @@ int run_generate(int argc, char** argv) {
     std::filesystem::path logits_output;
     std::string prompt;
     bool prompt_set = false;
+    bool enable_splitkv_decode = false;
+    bool enable_sage_sm86_prefill = false;
+    bool enable_paged_int8_kv = false;
     int n_cpu_moe = 0;
     int max_new_tokens = 128;
+    int kv_page_size = 16;
+    int max_kv_physical_pages = 0;
     std::size_t gpu_memory_limit_mib = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") { print_generate_usage(std::cout); return 0; }
+        if (arg == "--splitkv-decode") { enable_splitkv_decode = true; continue; }
+        if (arg == "--sage-sm86-prefill") { enable_sage_sm86_prefill = true; continue; }
+        if (arg == "--paged-int8-kv") { enable_paged_int8_kv = true; continue; }
         if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
         const std::string_view value(argv[++i]);
         if (arg == "--checkpoint") checkpoint = value;
@@ -598,6 +616,8 @@ int run_generate(int argc, char** argv) {
         else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
         else if (arg == "--gpu-memory-limit-mib") gpu_memory_limit_mib = parse_gpu_memory_limit_mib(value);
         else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
+        else if (arg == "--kv-page-size") kv_page_size = parse_int(value, "--kv-page-size");
+        else if (arg == "--kv-max-pages") max_kv_physical_pages = parse_int(value, "--kv-max-pages");
         else if (arg == "--logits-output") logits_output = value;
         else throw std::invalid_argument("unknown generation option: " + std::string(arg));
     }
@@ -624,6 +644,11 @@ int run_generate(int argc, char** argv) {
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
     config.flash_next_caller_logits_tokens = prompt_ids.size();
+    config.enable_splitkv_decode = enable_splitkv_decode;
+    config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
+    config.enable_paged_int8_kv = enable_paged_int8_kv;
+    config.kv_page_size = kv_page_size;
+    config.max_kv_physical_pages = max_kv_physical_pages;
 
     Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
@@ -783,14 +808,22 @@ int run_chat(int argc, char** argv) {
     int max_new_tokens = 128;
     int max_context = 4096;
     int max_forward_tokens = 256;
+    int kv_page_size = 16;
+    int max_kv_physical_pages = 0;
     std::size_t gpu_memory_limit_mib = 0;
     bool verify_reference = false;
     bool enable_thinking = true;
+    bool enable_splitkv_decode = false;
+    bool enable_sage_sm86_prefill = false;
+    bool enable_paged_int8_kv = false;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") { print_chat_usage(std::cout); return 0; }
         if (arg == "--verify-reference") { verify_reference = true; continue; }
         if (arg == "--no-thinking") { enable_thinking = false; continue; }
+        if (arg == "--splitkv-decode") { enable_splitkv_decode = true; continue; }
+        if (arg == "--sage-sm86-prefill") { enable_sage_sm86_prefill = true; continue; }
+        if (arg == "--paged-int8-kv") { enable_paged_int8_kv = true; continue; }
         if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
         const std::string_view value(argv[++i]);
         if (arg == "--checkpoint") checkpoint = value;
@@ -800,6 +833,8 @@ int run_chat(int argc, char** argv) {
         else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
         else if (arg == "--max-context") max_context = parse_int(value, "--max-context");
         else if (arg == "--max-forward-tokens") max_forward_tokens = parse_int(value, "--max-forward-tokens");
+        else if (arg == "--kv-page-size") kv_page_size = parse_int(value, "--kv-page-size");
+        else if (arg == "--kv-max-pages") max_kv_physical_pages = parse_int(value, "--kv-max-pages");
         else if (arg == "--token-trace") token_trace = value;
         else throw std::invalid_argument("unknown chat option: " + std::string(arg));
     }
@@ -834,6 +869,11 @@ int run_chat(int argc, char** argv) {
     config.flash_next_n_cpu_moe = n_cpu_moe;
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
     config.flash_next_caller_logits_tokens = static_cast<std::size_t>(max_forward_tokens);
+    config.enable_splitkv_decode = enable_splitkv_decode;
+    config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
+    config.enable_paged_int8_kv = enable_paged_int8_kv;
+    config.kv_page_size = kv_page_size;
+    config.max_kv_physical_pages = max_kv_physical_pages;
     Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
     if (verify_reference && model.checkpoint_info().family == Qwen38ModelFamily::Qwen38_27B)

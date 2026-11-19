@@ -58,12 +58,20 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.max_seq_len = config_.max_context;
         model_config.max_forward_tokens = config_.max_forward_tokens;
         model_config.device_id = config_.device_id;
+        model_config.enable_splitkv_decode = config_.enable_splitkv_decode;
+        model_config.enable_sage_sm86_prefill = config_.enable_sage_sm86_prefill;
+        model_config.enable_paged_int8_kv = config_.enable_paged_int8_kv;
+        model_config.kv_page_size = config_.kv_page_size;
+        model_config.max_kv_physical_pages = config_.max_kv_physical_pages;
         auto model = std::make_unique<Qwen35DenseTextModel>(std::move(model_config));
         model->load();
         impl_->dense_27b = std::move(model);
         return;
     }
 
+    if (config_.enable_splitkv_decode || config_.enable_sage_sm86_prefill || config_.enable_paged_int8_kv) {
+        throw std::invalid_argument("dense attention backends apply only to Qwen3.8-27B checkpoints");
+    }
     Qwen38FlashNextTextModelConfig model_config;
     model_config.layers.checkpoint_dir = config_.checkpoint_dir;
     model_config.layers.precision_mode = LayerPrecisionMode::Exl3;

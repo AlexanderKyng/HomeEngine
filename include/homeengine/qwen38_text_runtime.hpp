@@ -21,6 +21,11 @@ struct Qwen38AdaptiveRuntimeConfig {
     int flash_next_n_cpu_moe = 0;
     std::size_t flash_next_gpu_memory_limit_mib = 0;
     std::size_t flash_next_caller_logits_tokens = 0;
+    bool enable_splitkv_decode = false;
+    bool enable_sage_sm86_prefill = false;
+    bool enable_paged_int8_kv = false;
+    int kv_page_size = 16;
+    int max_kv_physical_pages = 0;
 };
 
 using Qwen38AdaptiveTextState = std::variant<Qwen38FlashNextTextState, Qwen35DenseTextState>;
