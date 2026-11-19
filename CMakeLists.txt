@@ -122,6 +122,7 @@ add_library(homeengine_runtime STATIC
     src/qsa_attention.cu
     src/qwen38_flash_next_layer.cu
     src/qwen38_flash_next_model.cu
+    src/qwen35_dense.cu
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu

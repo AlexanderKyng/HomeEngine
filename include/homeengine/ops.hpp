@@ -137,6 +137,13 @@ void hc_residual_inject_bf16(const void* hyper_in_bf16,
                              int hidden_size,
                              cudaStream_t stream);
 
+// Single-stream residual addition: out[i] = bf16(float(in[i]) + float(branch[i])).
+void residual_add_bf16(const void* input_bf16,
+                       const void* branch_bf16,
+                       void* output_bf16,
+                       int elements,
+                       cudaStream_t stream);
+
 // Apply boolean/uint8 padding mask [B, T] to [B*T, D] BF16 states (zeros masked rows).
 void apply_padding_mask_bf16(void* hidden_bf16,
                              const std::uint8_t* mask,

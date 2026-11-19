@@ -236,6 +236,17 @@ void hc_residual_inject_bf16_kernel(const __nv_bfloat16* __restrict__ hyper_in,
 }
 
 __global__ __launch_bounds__(256)
+void residual_add_bf16_kernel(const __nv_bfloat16* __restrict__ input,
+                              const __nv_bfloat16* __restrict__ branch,
+                              __nv_bfloat16* __restrict__ output,
+                              int elements) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= elements) return;
+    output[idx] = __float2bfloat16_rn(__bfloat162float(input[idx]) +
+                                      __bfloat162float(branch[idx]));
+}
+
+__global__ __launch_bounds__(256)
 void apply_padding_mask_bf16_kernel(__nv_bfloat16* __restrict__ hidden,
                                     const std::uint8_t* __restrict__ mask,
                                     int total_tokens,
@@ -747,6 +758,22 @@ void hc_residual_inject_bf16(const void* hyper_in_bf16,
         static_cast<__nv_bfloat16*>(hyper_out_bf16),
         m, hc_count, hidden_size);
     cuda_check(cudaGetLastError(), "hc_residual_inject_bf16_kernel");
+}
+
+void residual_add_bf16(const void* input_bf16,
+                       const void* branch_bf16,
+                       void* output_bf16,
+                       int elements,
+                       cudaStream_t stream) {
+    if (elements <= 0) return;
+    constexpr int threads = 256;
+    const int blocks = (elements + threads - 1) / threads;
+    residual_add_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input_bf16),
+        static_cast<const __nv_bfloat16*>(branch_bf16),
+        static_cast<__nv_bfloat16*>(output_bf16),
+        elements);
+    cuda_check(cudaGetLastError(), "residual_add_bf16_kernel");
 }
 
 void apply_padding_mask_bf16(void* hidden_bf16,
