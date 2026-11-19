@@ -53,6 +53,10 @@ struct Layer0Config {
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
 
+    // Experimental signed-W8A8 path for layer 0's 6-bpw in_proj_qkv only.
+    // Requires EXL3 precision mode; the default keeps the EXL3 FP16 path.
+    bool enable_exl3_w8a8_in_proj_qkv = false;
+
     // Optional per-expert CPU EXL3 overrides (expert_id -> EXL3 binary triplet files).
     std::unordered_map<int, Exl3ExpertFiles> cpu_exl3_experts;
 

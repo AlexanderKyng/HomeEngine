@@ -1,6 +1,7 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
 #include "homeengine/runtime_profile.hpp"
 
+#include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/qwen35_hybrid_ops.hpp"
 #include "homeengine/w8a8_linear.hpp"
@@ -1118,6 +1119,8 @@ struct LinearScratchRefs {
     cuda::DeviceTensor* w8a8_accum_i32 = nullptr;
     cuda::DeviceTensor* exl3_lin_a_had_f16 = nullptr;
     cuda::DeviceTensor* exl3_lin_split_c_f32 = nullptr;
+    cuda::DeviceTensor* exl3_w8a8_in_bf16 = nullptr;
+    cuda::DeviceTensor* exl3_w8a8_out_bf16 = nullptr;
 };
 
 LinearWeight load_linear_weight(const CheckpointStore& store,
@@ -1182,6 +1185,42 @@ void run_linear_weight(LinearWeight& w,
                        cudaStream_t stream) {
     if (w.mode == LayerPrecisionMode::OfficialBf16) {
         s.bf16_gemm->linear(input.data(), w.bf16_w.data(), output.data(), m, w.n, w.k, stream);
+        return;
+    }
+    if (w.mode == LayerPrecisionMode::Exl3 && w.w8a8_prepared_i8) {
+        if (!s.w8a8_gemm || !s.w8a8_act_i8 || !s.w8a8_act_scales_f32 ||
+            !s.w8a8_accum_i32 || !s.exl3_w8a8_in_bf16 || !s.exl3_w8a8_out_bf16) {
+            throw std::logic_error("EXL3 W8A8 projection scratch was not initialized");
+        }
+        const auto exl3 = w.exl3_w.ptrs();
+        input.lease().wait_for_uses_on(stream);
+        w.exl3_w.suh.lease().wait_for_uses_on(stream);
+        s.exl3_w8a8_in_bf16->lease().wait_for_uses_on(stream);
+        cuda::exl3_w8a8_input_transform_bf16(
+            input.data(), exl3.suh_f16, s.exl3_w8a8_in_bf16->data(), m, w.k, stream);
+        input.lease().record_use(stream);
+        w.exl3_w.suh.lease().record_use(stream);
+        s.exl3_w8a8_in_bf16->lease().record_use(stream);
+        cuda::w8a8_linear_prepared(
+            *s.w8a8_gemm,
+            s.exl3_w8a8_in_bf16->lease(),
+            s.w8a8_act_i8->lease(),
+            s.w8a8_act_scales_f32->lease(),
+            w.w8a8_prepared_i8.lease(),
+            w.w8a8_scale_f32.lease(),
+            s.w8a8_accum_i32->lease(),
+            s.exl3_w8a8_out_bf16->lease(),
+            m,
+            w.n,
+            w.k,
+            stream);
+        s.exl3_w8a8_out_bf16->lease().wait_for_uses_on(stream);
+        w.exl3_w.svh.lease().wait_for_uses_on(stream);
+        cuda::exl3_w8a8_output_transform_bf16(
+            s.exl3_w8a8_out_bf16->data(), exl3.svh_f16, output.data(), m, w.n, stream);
+        s.exl3_w8a8_out_bf16->lease().record_use(stream);
+        w.exl3_w.svh.lease().record_use(stream);
+        output.lease().record_use(stream);
         return;
     }
     if (w.mode == LayerPrecisionMode::Exl3) {
@@ -1287,6 +1326,11 @@ struct Qwen38FlashNextLayer0::Impl {
                 scratch_pool, safetensors::DType::U8,
                 {static_cast<std::int64_t>(kW8A8WorkspaceBytes)});
             w8a8_gemm = std::make_unique<cuda::W8A8Gemm>(w8a8_ws_tensor.lease());
+        } else if (cfg.enable_exl3_w8a8_in_proj_qkv) {
+            w8a8_ws_tensor = cuda::DeviceTensor::allocate(
+                scratch_pool, safetensors::DType::U8,
+                {static_cast<std::int64_t>(kW8A8WorkspaceBytes)});
+            w8a8_gemm = std::make_unique<cuda::W8A8Gemm>(w8a8_ws_tensor.lease());
         }
     }
 
@@ -1336,6 +1380,8 @@ struct Qwen38FlashNextLayer0::Impl {
     cuda::DeviceTensor w8a8_act_i8;
     cuda::DeviceTensor w8a8_act_scales_f32;
     cuda::DeviceTensor w8a8_accum_i32;
+    cuda::DeviceTensor exl3_w8a8_in_bf16;
+    cuda::DeviceTensor exl3_w8a8_out_bf16;
 
     std::size_t gpu_routed_expert_bytes = 0;
 
@@ -1348,6 +1394,8 @@ struct Qwen38FlashNextLayer0::Impl {
             &w8a8_accum_i32,
             &exl3_lin_a_had_f16,
             &exl3_lin_split_c_f32,
+            &exl3_w8a8_in_bf16,
+            &exl3_w8a8_out_bf16,
         };
     }
 };
@@ -1380,6 +1428,11 @@ std::vector<std::size_t> build_weight_pool_capacities(const Layer0Config& cfg) {
     // GDN linear projections.
     if (use_exl3) {
         append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.in_proj_qkv");
+        if (cfg.enable_exl3_w8a8_in_proj_qkv) {
+            const std::size_t qkv_elements = conv_dim * H;
+            caps.push_back(qkv_elements);  // prepared INT8 [N,K]
+            caps.push_back(conv_dim * sizeof(float));
+        }
         append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.in_proj_z");
         append_exl3_proj_capacities(caps, *store, cfg.layer_idx, "linear_attn.out_proj");
     } else if (!use_zankich) {
@@ -1418,7 +1471,7 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
     std::vector<std::size_t> caps;
     caps.reserve(64);
 
-    if (!use_exl3) {
+    if (!use_exl3 || cfg.enable_exl3_w8a8_in_proj_qkv) {
         // Exact workspace owned by Impl::w8a8_ws_tensor.
         caps.push_back(kW8A8WorkspaceBytes);
     }
@@ -1455,6 +1508,15 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
         caps.push_back(M * v_heads * sizeof(std::uint16_t));  // gdn_a_f16
         caps.push_back(M * std::max(H, value_dim) * sizeof(std::uint16_t));  // exl3_lin_a_had_f16
         caps.push_back(split_c_elems * sizeof(float));                        // exl3_lin_split_c_f32
+    }
+
+    if (use_exl3 && cfg.enable_exl3_w8a8_in_proj_qkv) {
+        caps.push_back(M * H);  // signed INT8 activation
+        caps.push_back(M * sizeof(float));  // activation scale
+        caps.push_back(M * conv_dim * sizeof(std::int32_t));  // INT32 GEMM output
+        caps.push_back(M * H * sizeof(std::uint16_t));  // transformed BF16 activation
+        caps.push_back(M * conv_dim * sizeof(std::uint16_t));  // transformed-space BF16 output
+        caps.push_back(H * conv_dim);  // temporary row-major [K,N] upload during load()
     }
 
     // Sequential temporary W8A8 unpack staging during load() (released before runtime scratch allocations).
@@ -1502,6 +1564,16 @@ Qwen38FlashNextLayer0::Qwen38FlashNextLayer0(Layer0Config config,
         throw std::invalid_argument(
             "Current single-layer milestone validates tp_size == 1 (TP=2 cross-device collectives are reserved)");
     }
+    if (config_.enable_exl3_w8a8_in_proj_qkv &&
+        (config_.precision_mode != LayerPrecisionMode::Exl3 || config_.layer_idx != 0)) {
+        throw std::invalid_argument(
+            "EXL3 W8A8 in_proj_qkv is opt-in for layer 0 in EXL3 precision mode only");
+    }
+    if (config_.enable_exl3_w8a8_in_proj_qkv &&
+        (config_.shared_weight_pool || config_.shared_scratch_pool)) {
+        throw std::invalid_argument(
+            "EXL3 W8A8 in_proj_qkv requires layer-local pools sized for its persistent weights and scratch");
+    }
     if (config_.max_batch_size <= 0 || config_.max_seq_len <= 0 ||
         config_.effective_max_forward_seq_len() <= 0 || config_.max_state_slots <= 0) {
         throw std::invalid_argument("Layer0Config max_batch_size, max_seq_len, and state slots must be positive");
@@ -1537,6 +1609,39 @@ void Qwen38FlashNextLayer0::load() {
     impl_->in_proj_qkv = load_linear_weight(store, L, "linear_attn.in_proj_qkv",
                                             conv_dim, H, config_.precision_mode,
                                             weight_pool_, scratch_pool_, load_stream.get());
+    if (config_.enable_exl3_w8a8_in_proj_qkv) {
+        auto& qkv = impl_->in_proj_qkv;
+        if (qkv.exl3_w.k2 != 12 || qkv.k != 2560 || qkv.n != 10240) {
+            throw std::runtime_error(
+                "EXL3 W8A8 in_proj_qkv requires the validated 6-bpw K=2560,N=10240 projection");
+        }
+        const std::string trellis_key = layer_key(L, "linear_attn.in_proj_qkv.trellis");
+        const auto packed = store.load_cpu(trellis_key);
+        const cpu::Exl3ProjectionView cpu_proj{
+            reinterpret_cast<const std::uint16_t*>(packed.data()), nullptr, nullptr,
+            qkv.k, qkv.n, 6, false};
+        std::vector<std::int8_t> weights_kn(static_cast<std::size_t>(qkv.k) * qkv.n);
+        std::vector<float> scales_n(qkv.n);
+        cpu::exl3_prepare_w8a8_6bpw(cpu_proj, weights_kn.data(), scales_n.data());
+
+        qkv.w8a8_prepared_i8 = cuda::DeviceTensor::allocate(
+            weight_pool_, safetensors::DType::I8, {qkv.n, qkv.k});
+        qkv.w8a8_scale_f32 = cuda::DeviceTensor::allocate(
+            weight_pool_, safetensors::DType::F32, {qkv.n});
+        auto staging = cuda::DeviceTensor::allocate(
+            scratch_pool_, safetensors::DType::I8, {qkv.k, qkv.n});
+        cuda::cuda_check(cudaMemcpyAsync(staging.data(), weights_kn.data(), weights_kn.size(),
+                                         cudaMemcpyHostToDevice, load_stream.get()),
+                         "upload EXL3-derived INT8 in_proj_qkv weights");
+        staging.lease().record_use(load_stream.get());
+        cuda::cuda_check(cudaMemcpyAsync(qkv.w8a8_scale_f32.data(), scales_n.data(),
+                                         scales_n.size() * sizeof(float),
+                                         cudaMemcpyHostToDevice, load_stream.get()),
+                         "upload EXL3-derived in_proj_qkv scales");
+        qkv.w8a8_scale_f32.lease().record_use(load_stream.get());
+        impl_->w8a8_gemm->prepare_weights(
+            staging.lease(), qkv.w8a8_prepared_i8.lease(), qkv.n, qkv.k, load_stream.get());
+    }
     impl_->in_proj_z = load_linear_weight(store, L, "linear_attn.in_proj_z",
                                           value_dim, H, config_.precision_mode,
                                           weight_pool_, scratch_pool_, load_stream.get());
@@ -1616,6 +1721,13 @@ void Qwen38FlashNextLayer0::load() {
             scratch_pool_, safetensors::DType::F16, {M, std::max(H, value_dim)});
         impl_->exl3_lin_split_c_f32 = cuda::DeviceTensor::allocate(
             scratch_pool_, safetensors::DType::F32, {static_cast<std::int64_t>(split_c_elems)});
+    }
+    if (config_.enable_exl3_w8a8_in_proj_qkv) {
+        impl_->w8a8_act_i8 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::I8, {M, H});
+        impl_->w8a8_act_scales_f32 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::F32, {M});
+        impl_->w8a8_accum_i32 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::I32, {M, conv_dim});
+        impl_->exl3_w8a8_in_bf16 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {M, H});
+        impl_->exl3_w8a8_out_bf16 = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {M, conv_dim});
     }
     }
 

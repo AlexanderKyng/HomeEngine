@@ -101,6 +101,21 @@ void exl3_linear_bf16(const void* input_bf16,
                       int m,
                       cudaStream_t stream);
 
+// Explicit EXL3 transforms for experimental signed-W8A8 execution. The input
+// helper applies suh and normalized H128; the output helper applies H128 and svh.
+void exl3_w8a8_input_transform_bf16(const void* input_bf16,
+                                    const void* suh_f16,
+                                    void* transformed_bf16,
+                                    int m,
+                                    int k,
+                                    cudaStream_t stream);
+void exl3_w8a8_output_transform_bf16(const void* transformed_bf16,
+                                     const void* svh_f16,
+                                     void* output_bf16,
+                                     int m,
+                                     int n,
+                                     cudaStream_t stream);
+
 // Execute GPU-resident EXL3 routed MoE forward pass for active GPU experts (topk_ids >= 0).
 // If uniform_gate_k2 / uniform_up_k2 / uniform_down_k2 are > 0, uses specialized fixed-rate
 // kernels; pass 0 for mixed-rate fallback across experts.

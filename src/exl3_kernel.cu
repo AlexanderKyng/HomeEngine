@@ -333,6 +333,46 @@ __device__ __forceinline__ void had128_bf16_to_f16_row(const __nv_bfloat16* __re
     *reinterpret_cast<uint2*>(out_f16 + lane_id * 4) = out_u2;
 }
 
+__device__ __forceinline__ void had128_bf16_to_bf16_row(const __nv_bfloat16* __restrict__ in_bf16,
+                                                       const __half* __restrict__ suh_f16,
+                                                       __nv_bfloat16* __restrict__ out_bf16,
+                                                       int lane_id) {
+    const uint2 x_u2 = *reinterpret_cast<const uint2*>(in_bf16 + lane_id * 4);
+    const uint2 s_u2 = *reinterpret_cast<const uint2*>(suh_f16 + lane_id * 4);
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(&x_u2);
+    const auto* sh = reinterpret_cast<const __half*>(&s_u2);
+    float v0 = __bfloat162float(xb[0]) * __half2float(sh[0]);
+    float v1 = __bfloat162float(xb[1]) * __half2float(sh[1]);
+    float v2 = __bfloat162float(xb[2]) * __half2float(sh[2]);
+    float v3 = __bfloat162float(xb[3]) * __half2float(sh[3]);
+    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+    uint2 out_u2;
+    auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+    ob[0] = __floats2bfloat162_rn(v0, v1);
+    ob[1] = __floats2bfloat162_rn(v2, v3);
+    *reinterpret_cast<uint2*>(out_bf16 + lane_id * 4) = out_u2;
+}
+
+__device__ __forceinline__ void had128_bf16_svh_to_bf16_row(const __nv_bfloat16* __restrict__ in_bf16,
+                                                            const __half* __restrict__ svh_f16,
+                                                            __nv_bfloat16* __restrict__ out_bf16,
+                                                            int lane_id) {
+    const uint2 x_u2 = *reinterpret_cast<const uint2*>(in_bf16 + lane_id * 4);
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(&x_u2);
+    float v0 = __bfloat162float(xb[0]);
+    float v1 = __bfloat162float(xb[1]);
+    float v2 = __bfloat162float(xb[2]);
+    float v3 = __bfloat162float(xb[3]);
+    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+    const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + lane_id * 4);
+    const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+    uint2 out_u2;
+    auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+    ob[0] = __floats2bfloat162_rn(v0 * __half2float(sv[0]), v1 * __half2float(sv[1]));
+    ob[1] = __floats2bfloat162_rn(v2 * __half2float(sv[2]), v3 * __half2float(sv[3]));
+    *reinterpret_cast<uint2*>(out_bf16 + lane_id * 4) = out_u2;
+}
+
 __device__ __forceinline__ void had128_f32_svh_to_bf16_row(const float* __restrict__ in_f32,
                                                            const __half* __restrict__ svh_f16,
                                                            __nv_bfloat16* __restrict__ out_bf16,
@@ -369,6 +409,32 @@ void exl3_input_had128_bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ inpu
     const std::size_t off = static_cast<std::size_t>(row) * k + static_cast<std::size_t>(blk128) * 128;
     had128_bf16_to_f16_row(input_bf16 + off, suh_f16 + static_cast<std::size_t>(blk128) * 128,
                            out_f16 + off, lane_id);
+}
+
+__global__ __launch_bounds__(32)
+void exl3_w8a8_input_transform_kernel(const __nv_bfloat16* __restrict__ input_bf16,
+                                      const __half* __restrict__ suh_f16,
+                                      __nv_bfloat16* __restrict__ out_bf16,
+                                      int k) {
+    const int blk128 = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int lane_id = static_cast<int>(threadIdx.x);
+    const std::size_t off = static_cast<std::size_t>(row) * k + static_cast<std::size_t>(blk128) * 128;
+    had128_bf16_to_bf16_row(input_bf16 + off, suh_f16 + static_cast<std::size_t>(blk128) * 128,
+                            out_bf16 + off, lane_id);
+}
+
+__global__ __launch_bounds__(32)
+void exl3_w8a8_output_transform_kernel(const __nv_bfloat16* __restrict__ input_bf16,
+                                       const __half* __restrict__ svh_f16,
+                                       __nv_bfloat16* __restrict__ out_bf16,
+                                       int n) {
+    const int blk128 = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int lane_id = static_cast<int>(threadIdx.x);
+    const std::size_t off = static_cast<std::size_t>(row) * n + static_cast<std::size_t>(blk128) * 128;
+    had128_bf16_svh_to_bf16_row(input_bf16 + off, svh_f16 + static_cast<std::size_t>(blk128) * 128,
+                                out_bf16 + off, lane_id);
 }
 
 // Each block computes a [16, 128] tile for one (m_tile, n128_block, split_k).
@@ -1183,6 +1249,40 @@ void exl3_linear_bf16(const void* input_bf16,
         ? exl3_recommend_split_k(m, proj.k, proj.n, scratch.max_split_k)
         : 1;
     dispatch_exl3_gemm(a_had, proj, scratch, output_bf16, m, split_k, stream);
+}
+
+void exl3_w8a8_input_transform_bf16(const void* input_bf16,
+                                    const void* suh_f16,
+                                    void* transformed_bf16,
+                                    int m,
+                                    int k,
+                                    cudaStream_t stream) {
+    if (m <= 0 || k <= 0 || (k % 128) != 0 || !input_bf16 || !suh_f16 || !transformed_bf16) {
+        throw std::invalid_argument("exl3_w8a8_input_transform_bf16: invalid input or dimensions");
+    }
+    const dim3 grid(static_cast<unsigned int>(k / 128), static_cast<unsigned int>(m));
+    exl3_w8a8_input_transform_kernel<<<grid, 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input_bf16),
+        static_cast<const __half*>(suh_f16),
+        static_cast<__nv_bfloat16*>(transformed_bf16), k);
+    cuda_check(cudaGetLastError(), "exl3_w8a8_input_transform_kernel");
+}
+
+void exl3_w8a8_output_transform_bf16(const void* transformed_bf16,
+                                     const void* svh_f16,
+                                     void* output_bf16,
+                                     int m,
+                                     int n,
+                                     cudaStream_t stream) {
+    if (m <= 0 || n <= 0 || (n % 128) != 0 || !transformed_bf16 || !svh_f16 || !output_bf16) {
+        throw std::invalid_argument("exl3_w8a8_output_transform_bf16: invalid input or dimensions");
+    }
+    const dim3 grid(static_cast<unsigned int>(n / 128), static_cast<unsigned int>(m));
+    exl3_w8a8_output_transform_kernel<<<grid, 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(transformed_bf16),
+        static_cast<const __half*>(svh_f16),
+        static_cast<__nv_bfloat16*>(output_bf16), n);
+    cuda_check(cudaGetLastError(), "exl3_w8a8_output_transform_kernel");
 }
 
 void exl3_moe_forward(const void* input_bf16,

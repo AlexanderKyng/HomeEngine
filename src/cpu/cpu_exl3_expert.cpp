@@ -435,7 +435,106 @@ int compute_m_splits(int m_e, int chunks_n128) noexcept
     return (chunks_n128 <= 5) ? std::min(std::max(1, m_e / 32), 6) : (m_e >= 512 ? 2 : 1);
 }
 
+float decode_mul1_6_scalar(const std::uint32_t* trellis_tile, int weight_index) noexcept
+{
+    constexpr float inv = 0.00676727294921875f;
+    constexpr float bias = -10.3828125f;
+    constexpr int words = 48;
+    const int b0 = (weight_index + 257) * 6 - 16;
+    const int b1 = b0 + 16;
+    const int i0 = (b0 >> 5) % words;
+    const int i1 = ((b1 - 1) >> 5) % words;
+    const int s0 = (((b1 - 1) >> 5) + 1) * 32 - b1;
+    const std::uint32_t code =
+        ((trellis_tile[i0] << (32 - s0)) | (trellis_tile[i1] >> s0)) & 0xffffu;
+    const std::uint32_t product = code * 0x83DCD12Du;
+    const int byte_sum = static_cast<int>((product & 0xffu) + ((product >> 8) & 0xffu) +
+                                          ((product >> 16) & 0xffu) + ((product >> 24) & 0xffu));
+    return static_cast<float>(byte_sum + 1024) * inv + bias;
+}
+
+void decode_mul1_6_tile_scalar(const std::uint16_t* tile_u16, float out_kn[16][16]) noexcept
+{
+    const auto* trellis_tile = reinterpret_cast<const std::uint32_t*>(tile_u16);
+    for (int blk = 0; blk < 16; ++blk) {
+        const int group = blk >> 1;
+        const int half = blk & 1;
+        const int k0 = half * 2;
+        float decoded[16];
+        for (int j = 0; j < 16; ++j) {
+            decoded[j] = decode_mul1_6_scalar(trellis_tile, blk * 16 + j);
+        }
+        auto put = [&](int k, int n, int pair) {
+            const int row = k * 2;
+            out_kn[row][n] = decoded[pair];
+            out_kn[row + 1][n] = decoded[pair + 1];
+        };
+        put(k0 + 0, group + 0, 0);
+        put(k0 + 4, group + 0, 2);
+        put(k0 + 0, group + 8, 4);
+        put(k0 + 4, group + 8, 6);
+        put(k0 + 1, group + 0, 8);
+        put(k0 + 5, group + 0, 10);
+        put(k0 + 1, group + 8, 12);
+        put(k0 + 5, group + 8, 14);
+    }
+}
+
 }  // namespace
+
+void exl3_prepare_w8a8_6bpw(const Exl3ProjectionView& proj,
+                            std::int8_t* weights_kn_i8,
+                            float* weight_scales_f32)
+{
+    if (!proj.trellis || !weights_kn_i8 || !weight_scales_f32 || proj.bpw != 6 || proj.half_bpw ||
+        proj.k <= 0 || proj.n <= 0 || (proj.k % 128) != 0 || (proj.n % 128) != 0) {
+        throw std::invalid_argument("exl3_prepare_w8a8_6bpw requires a valid 6-bpw projection and outputs");
+    }
+    const int tiles_k = proj.k / 16;
+    const int tiles_n = proj.n / 16;
+    const std::size_t tile_u16 = 96;
+
+    // Each OpenMP worker owns one output tile, so per-column maxima are race-free.
+    #pragma omp parallel for schedule(static)
+    for (int tn = 0; tn < tiles_n; ++tn) {
+        float maxima[16] = {};
+        for (int tk = 0; tk < tiles_k; ++tk) {
+            float decoded[16][16];
+            const auto* tile = proj.trellis +
+                (static_cast<std::size_t>(tk) * tiles_n + tn) * tile_u16;
+            decode_mul1_6_tile_scalar(tile, decoded);
+            for (int k = 0; k < 16; ++k) {
+                for (int n = 0; n < 16; ++n) {
+                    maxima[n] = std::max(maxima[n], std::fabs(decoded[k][n]));
+                }
+            }
+        }
+        for (int n = 0; n < 16; ++n) {
+            weight_scales_f32[tn * 16 + n] = maxima[n] == 0.0f ? 1.0f : maxima[n] / 127.0f;
+        }
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int tn = 0; tn < tiles_n; ++tn) {
+        for (int tk = 0; tk < tiles_k; ++tk) {
+            float decoded[16][16];
+            const auto* tile = proj.trellis +
+                (static_cast<std::size_t>(tk) * tiles_n + tn) * tile_u16;
+            decode_mul1_6_tile_scalar(tile, decoded);
+            for (int k = 0; k < 16; ++k) {
+                for (int n = 0; n < 16; ++n) {
+                    const int global_k = tk * 16 + k;
+                    const int global_n = tn * 16 + n;
+                    const float value = decoded[k][n];
+                    const float q = std::nearbyint(value / weight_scales_f32[global_n]);
+                    const int bounded = std::max(-127, std::min(127, static_cast<int>(q)));
+                    weights_kn_i8[static_cast<std::size_t>(global_k) * proj.n + global_n] =
+                        static_cast<std::int8_t>(bounded);
+                }
+            }
+        }
+    }
+}
 
 void validate_exl3_projection(const Exl3ProjectionView& proj)
 {

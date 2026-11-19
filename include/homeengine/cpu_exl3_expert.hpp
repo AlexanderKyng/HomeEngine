@@ -125,6 +125,12 @@ void exl3_suh_had128_quant_i8_cpu(
     int m,
     int k);
 
+// One-time 6-bpw codebook conversion for the GPU signed-W8A8 path. Writes
+// row-major INT8 weights [K,N] and symmetric per-output-column scales [N].
+void exl3_prepare_w8a8_6bpw(const Exl3ProjectionView& proj,
+                            std::int8_t* weights_kn_i8,
+                            float* weight_scales_f32);
+
 // Execute quantized-activation EXL3->U8A8 AVX-512 VNNI linear projection [M, K] -> [M, N]:
 // On-demand U8 tile decode into L2 -> vpdpbusd -> ZP/scale -> H_128 * svh -> BF16.
 // Supports any M >= 1 (including M = 1).

@@ -448,6 +448,33 @@ void run_tests()
             })) throw std::runtime_error("5-bpw EXL3 projection produced a non-finite value");
     }
 
+    // The GPU W8A8 weight-preparation helper supports 6 bpw without changing
+    // the existing CPU EXL3 inference dispatch. Compare it with the independent
+    // scalar EXL3 decoder above on a complete synthetic tile set.
+    {
+        constexpr int k = 128, n = 128;
+        auto six_bpw = make_synthetic_fixture(606u, k, n, 6);
+        std::vector<std::int8_t> weights(static_cast<std::size_t>(k) * n);
+        std::vector<float> scales(n);
+        exl3_prepare_w8a8_6bpw(six_bpw.view, weights.data(), scales.data());
+        for (int col = 0; col < n; ++col) {
+            float max_abs = 0.0f;
+            for (int row = 0; row < k; ++row) {
+                max_abs = std::max(max_abs, std::fabs(six_bpw.w_exl3_f32[static_cast<std::size_t>(row) * n + col]));
+            }
+            const float expected_scale = max_abs == 0.0f ? 1.0f : max_abs / 127.0f;
+            if (scales[col] != expected_scale) throw std::runtime_error("6-bpw W8A8 column scale mismatch");
+            for (int row = 0; row < k; ++row) {
+                const float value = six_bpw.w_exl3_f32[static_cast<std::size_t>(row) * n + col];
+                const int expected = std::max(-127, std::min(127, static_cast<int>(std::nearbyint(value / expected_scale))));
+                if (weights[static_cast<std::size_t>(row) * n + col] != expected) {
+                    throw std::runtime_error("6-bpw W8A8 weight mapping mismatch");
+                }
+            }
+        }
+        std::printf("  6-bpw trellis->W8A8 preparation matches scalar codebook reference\n");
+    }
+
     // Deterministic Gaussian BF16 inputs
     constexpr int max_m = 512;
     std::vector<std::uint16_t> x_bf16(static_cast<std::size_t>(max_m) * 2560);

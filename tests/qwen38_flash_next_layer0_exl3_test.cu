@@ -1,12 +1,15 @@
 #include "homeengine/exl3_kernel.hpp"
+#include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/qwen38_flash_next_layer.hpp"
 #include "homeengine/tensor.hpp"
+#include "homeengine/w8a8_linear.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +19,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -36,6 +40,7 @@ struct ErrorMetrics {
     double max_abs = 0.0;
     double mean_abs = 0.0;
     double rmse = 0.0;
+    double relative_l2 = 0.0;
     double cosine = 0.0;
 };
 
@@ -105,6 +110,8 @@ ErrorMetrics compute_metrics(const std::vector<float>& a, const std::vector<floa
     m.max_abs = max_abs;
     m.mean_abs = sum_abs / n;
     m.rmse = std::sqrt(sum_sq / n);
+    m.relative_l2 = norm_b > 0.0 ? std::sqrt(sum_sq / norm_b) :
+                    (sum_sq == 0.0 ? 0.0 : std::numeric_limits<double>::infinity());
     m.cosine = denom > 0.0 ? (dot / denom) : (norm_a == norm_b ? 1.0 : 0.0);
     return m;
 }
@@ -127,6 +134,7 @@ void print_metrics(const std::string& label, const ErrorMetrics& m) {
     std::cout << "  " << std::left << std::setw(42) << label
               << " cos=" << std::fixed << std::setprecision(6) << m.cosine
               << " rmse=" << std::setprecision(6) << m.rmse
+              << " rL2=" << std::setprecision(6) << m.relative_l2
               << " mean_abs=" << std::setprecision(6) << m.mean_abs
               << " max_abs=" << std::setprecision(6) << m.max_abs << "\n";
 }
@@ -222,6 +230,165 @@ bool check_exl3_linear_unit(const std::filesystem::path& exl3_model_dir,
     return ok;
 }
 
+bool check_exl3_6bpw_w8a8(const std::filesystem::path& exl3_model_dir,
+                          const std::filesystem::path& exl3_fixtures_dir) {
+    using namespace homeengine::cuda;
+    using homeengine::cpu::Exl3ProjectionView;
+    std::cout << "[Unit] EXL3 6bpw explicit transforms around signed W8A8 IMMA\n";
+    constexpr int k = 2560;
+    constexpr int n = 10240;
+    constexpr int max_m = 16;
+    constexpr std::size_t workspace_bytes = 32u * 1024u * 1024u;
+    const std::string key = "model.language_model.layers.0.linear_attn.in_proj_qkv";
+    const CheckpointStore store(exl3_model_dir);
+    const auto h_input = read_bin<std::uint16_t>(exl3_fixtures_dir / "unit_in_16x2560.bin", max_m * k);
+
+    const auto raw_trellis = store.load_cpu(key + ".trellis");
+    Exl3ProjectionView cpu_proj{
+        reinterpret_cast<const std::uint16_t*>(raw_trellis.data()), nullptr, nullptr, k, n, 6, false};
+    std::vector<std::int8_t> host_weights(static_cast<std::size_t>(k) * n);
+    std::vector<float> host_weight_scales(n);
+    const auto prep_start = std::chrono::steady_clock::now();
+    homeengine::cpu::exl3_prepare_w8a8_6bpw(cpu_proj, host_weights.data(), host_weight_scales.data());
+    const auto prep_stop = std::chrono::steady_clock::now();
+    const double prep_ms = std::chrono::duration<double, std::milli>(prep_stop - prep_start).count();
+
+    const auto& trellis_info = store.info(key + ".trellis");
+    const auto& suh_info = store.info(key + ".suh");
+    const auto& svh_info = store.info(key + ".svh");
+    const auto prepared_bytes = W8A8Gemm::prepared_weight_bytes(n, k);
+    const std::size_t max_input_bytes = static_cast<std::size_t>(max_m) * k * sizeof(std::uint16_t);
+    const std::size_t max_i8_bytes = static_cast<std::size_t>(max_m) * k;
+    const std::size_t max_scale_a_bytes = static_cast<std::size_t>(max_m) * sizeof(float);
+    const std::size_t raw_weight_bytes = static_cast<std::size_t>(k) * n;
+    const std::size_t scale_w_bytes = static_cast<std::size_t>(n) * sizeof(float);
+    const std::size_t max_acc_bytes = static_cast<std::size_t>(max_m) * n * sizeof(std::int32_t);
+    const std::size_t max_output_bytes = static_cast<std::size_t>(max_m) * n * sizeof(std::uint16_t);
+    const std::size_t split_elems = exl3_max_split_c_elements(max_m, {{k, n}}, 16);
+
+    DeviceBufferPool weight_pool(0, {trellis_info.byte_size, suh_info.byte_size, svh_info.byte_size});
+    DeviceBufferPool scratch_pool(0, {
+        max_input_bytes, max_input_bytes, max_i8_bytes, max_scale_a_bytes,
+        raw_weight_bytes, prepared_bytes, scale_w_bytes, max_acc_bytes,
+        max_output_bytes, max_output_bytes, max_output_bytes, max_input_bytes,
+        static_cast<std::size_t>(k) * max_m * sizeof(std::uint16_t),
+        split_elems * sizeof(float), workspace_bytes,
+    });
+    auto d_trellis = store.load_device(key + ".trellis", weight_pool);
+    auto d_suh = store.load_device(key + ".suh", weight_pool);
+    auto d_svh = store.load_device(key + ".svh", weight_pool);
+    auto input = scratch_pool.acquire(max_input_bytes);
+    auto transformed_input = scratch_pool.acquire(max_input_bytes);
+    auto activation_i8 = scratch_pool.acquire(max_i8_bytes);
+    auto activation_scales = scratch_pool.acquire(max_scale_a_bytes);
+    auto raw_weights = scratch_pool.acquire(raw_weight_bytes);
+    auto prepared_weights = scratch_pool.acquire(prepared_bytes);
+    auto weight_scales = scratch_pool.acquire(scale_w_bytes);
+    auto accumulators = scratch_pool.acquire(max_acc_bytes);
+    auto transformed_output = scratch_pool.acquire(max_output_bytes);
+    auto output = scratch_pool.acquire(max_output_bytes);
+    auto exl3_reference = scratch_pool.acquire(max_output_bytes);
+    auto a_had = scratch_pool.acquire(max_input_bytes);
+    auto split_c = scratch_pool.acquire(split_elems * sizeof(float));
+    auto workspace = scratch_pool.acquire(workspace_bytes);
+    W8A8Gemm gemm(workspace);
+    CudaStream stream(0);
+
+    cuda_check(cudaMemcpyAsync(raw_weights.data(), host_weights.data(), raw_weight_bytes,
+                               cudaMemcpyHostToDevice, stream.get()), "upload EXL3-derived INT8 weights");
+    cuda_check(cudaMemcpyAsync(weight_scales.data(), host_weight_scales.data(), scale_w_bytes,
+                               cudaMemcpyHostToDevice, stream.get()), "upload EXL3-derived weight scales");
+    raw_weights.record_use(stream.get());
+    weight_scales.record_use(stream.get());
+    gemm.prepare_weights(raw_weights, prepared_weights, n, k, stream.get());
+
+    Exl3GpuPtrs gpu_proj{};
+    gpu_proj.trellis = static_cast<const std::uint16_t*>(d_trellis.data());
+    gpu_proj.suh_f16 = d_suh.data();
+    gpu_proj.svh_f16 = d_svh.data();
+    gpu_proj.k = k;
+    gpu_proj.n = n;
+    gpu_proj.k2 = 12;
+    Exl3LinearScratch exl3_scratch{a_had.data(), static_cast<float*>(split_c.data()), 16};
+
+    std::vector<std::uint16_t> in_host(max_m * k);
+    std::copy(h_input.begin(), h_input.end(), in_host.begin());
+    auto run_w8a8 = [&](int m) {
+        const std::size_t input_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+        cuda_check(cudaMemcpyAsync(input.data(), in_host.data(), input_bytes, cudaMemcpyHostToDevice, stream.get()),
+                   "upload EXL3 W8A8 input");
+        exl3_w8a8_input_transform_bf16(input.data(), d_suh.data(), transformed_input.data(), m, k, stream.get());
+        transformed_input.record_use(stream.get());
+        w8a8_linear_prepared(gemm, transformed_input, activation_i8, activation_scales,
+                             prepared_weights, weight_scales, accumulators, transformed_output,
+                             m, n, k, stream.get());
+        transformed_output.record_use(stream.get());
+        exl3_w8a8_output_transform_bf16(transformed_output.data(), d_svh.data(), output.data(), m, n, stream.get());
+        output.record_use(stream.get());
+    };
+    auto run_exl3 = [&](int m, void* out) {
+        const std::size_t input_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+        cuda_check(cudaMemcpyAsync(input.data(), in_host.data(), input_bytes, cudaMemcpyHostToDevice, stream.get()),
+                   "upload EXL3 reference input");
+        exl3_linear_bf16(input.data(), gpu_proj, exl3_scratch, out, m, stream.get());
+    };
+
+    bool ok = true;
+    for (const int m : {1, 16}) {
+        run_exl3(m, exl3_reference.data());
+        run_w8a8(m);
+        std::vector<std::uint16_t> ref(static_cast<std::size_t>(m) * n), actual(ref.size());
+        cuda_check(cudaMemcpyAsync(ref.data(), exl3_reference.data(), ref.size() * sizeof(std::uint16_t),
+                                   cudaMemcpyDeviceToHost, stream.get()), "download EXL3 W8A8 oracle");
+        cuda_check(cudaMemcpyAsync(actual.data(), output.data(), actual.size() * sizeof(std::uint16_t),
+                                   cudaMemcpyDeviceToHost, stream.get()), "download EXL3 W8A8 output");
+        stream.synchronize();
+        const auto metrics = compute_metrics(bf16_to_f32(actual), bf16_to_f32(ref));
+        print_metrics("6bpw W8A8 vs EXL3 M=" + std::to_string(m), metrics);
+        ok &= metrics.cosine >= 0.999 && metrics.rmse <= 0.005;
+    }
+
+    // Warm both routes and take alternating event samples. Weight preparation
+    // is deliberately excluded because prepared weights are reused per layer.
+    for (int i = 0; i < 3; ++i) {
+        run_exl3(1, transformed_output.data());
+        run_w8a8(1);
+    }
+    stream.synchronize();
+    cudaEvent_t start = nullptr, stop = nullptr;
+    cuda_check(cudaEventCreate(&start), "create EXL3 W8A8 timing event");
+    cuda_check(cudaEventCreate(&stop), "create EXL3 W8A8 timing event");
+    auto time_route = [&](bool use_w8a8) {
+        constexpr int iterations = 20;
+        cuda_check(cudaEventRecord(start, stream.get()), "record EXL3 W8A8 timing start");
+        for (int i = 0; i < iterations; ++i) {
+            if (use_w8a8) run_w8a8(1);
+            else run_exl3(1, transformed_output.data());
+        }
+        cuda_check(cudaEventRecord(stop, stream.get()), "record EXL3 W8A8 timing stop");
+        cuda_check(cudaEventSynchronize(stop), "synchronize EXL3 W8A8 timing");
+        float ms = 0.0f;
+        cuda_check(cudaEventElapsedTime(&ms, start, stop), "measure EXL3 W8A8 timing");
+        return ms * 1000.0f / iterations;
+    };
+    std::vector<float> exl3_us, w8a8_us;
+    for (int r = 0; r < 5; ++r) {
+        if ((r & 1) == 0) {
+            exl3_us.push_back(time_route(false));
+            w8a8_us.push_back(time_route(true));
+        } else {
+            w8a8_us.push_back(time_route(true));
+            exl3_us.push_back(time_route(false));
+        }
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    auto median = [](std::vector<float>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    std::cout << "  M=1 CUDA-event latency exl3=" << median(exl3_us)
+              << " us w8a8=" << median(w8a8_us) << " us prep_cpu=" << prep_ms << " ms\n";
+    return ok;
+}
+
 struct ModeRunResult {
     std::vector<std::uint16_t> prefill_out;
     std::vector<std::uint16_t> prefill_repeat_out;
@@ -236,6 +403,8 @@ struct ModeRunResult {
     bool pools_unchanged = false;
     double prefill_ms = 0.0;
     double decode1_ms = 0.0;
+    double prefill_cuda_event_ms = 0.0;
+    double decode1_cuda_event_ms = 0.0;
     std::size_t host_vmrss_bytes = 0;
     std::size_t vram_baseline_bytes = 0;
     std::size_t vram_delta_bytes = 0;
@@ -352,22 +521,53 @@ ModeRunResult run_layer0_exl3_mode(const Layer0Config& cfg,
         stream.synchronize();
 
         constexpr int ITERS = 10;
+        constexpr int ROUNDS = 5;
+        cudaEvent_t event_start = nullptr;
+        cudaEvent_t event_stop = nullptr;
+        cuda_check(cudaEventCreate(&event_start), "create full-layer timing start event");
+        cuda_check(cudaEventCreate(&event_stop), "create full-layer timing stop event");
+        std::vector<double> prefill_event_samples;
+        std::vector<double> decode_event_samples;
+        prefill_event_samples.reserve(ROUNDS);
+        decode_event_samples.reserve(ROUNDS);
         const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < ITERS; ++it) {
-            state_rep.reset(stream.get());
-            layer.forward(d_in, d_out, batch_size, seq_len, state_rep, nullptr, stream.get());
+        for (int round = 0; round < ROUNDS; ++round) {
+            cuda_check(cudaEventRecord(event_start, stream.get()), "record full-layer prefill start");
+            for (int it = 0; it < ITERS; ++it) {
+                state_rep.reset(stream.get());
+                layer.forward(d_in, d_out, batch_size, seq_len, state_rep, nullptr, stream.get());
+            }
+            cuda_check(cudaEventRecord(event_stop, stream.get()), "record full-layer prefill stop");
+            cuda_check(cudaEventSynchronize(event_stop), "synchronize full-layer prefill event");
+            float round_ms = 0.0f;
+            cuda_check(cudaEventElapsedTime(&round_ms, event_start, event_stop), "measure full-layer prefill event");
+            prefill_event_samples.push_back(round_ms / ITERS);
         }
         stream.synchronize();
         const auto t1 = std::chrono::steady_clock::now();
-        res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / ITERS;
+        res.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / (ITERS * ROUNDS);
+        std::sort(prefill_event_samples.begin(), prefill_event_samples.end());
+        res.prefill_cuda_event_ms = prefill_event_samples[ROUNDS / 2];
 
         const auto d0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < ITERS; ++it) {
-            layer.forward(d_in, d_out, batch_size, 1, state_rep, nullptr, stream.get());
+        for (int round = 0; round < ROUNDS; ++round) {
+            cuda_check(cudaEventRecord(event_start, stream.get()), "record full-layer decode start");
+            for (int it = 0; it < ITERS; ++it) {
+                layer.forward(d_in, d_out, batch_size, 1, state_rep, nullptr, stream.get());
+            }
+            cuda_check(cudaEventRecord(event_stop, stream.get()), "record full-layer decode stop");
+            cuda_check(cudaEventSynchronize(event_stop), "synchronize full-layer decode event");
+            float round_ms = 0.0f;
+            cuda_check(cudaEventElapsedTime(&round_ms, event_start, event_stop), "measure full-layer decode event");
+            decode_event_samples.push_back(round_ms / ITERS);
         }
         stream.synchronize();
         const auto d1 = std::chrono::steady_clock::now();
-        res.decode1_ms = std::chrono::duration<double, std::milli>(d1 - d0).count() / ITERS;
+        res.decode1_ms = std::chrono::duration<double, std::milli>(d1 - d0).count() / (ITERS * ROUNDS);
+        std::sort(decode_event_samples.begin(), decode_event_samples.end());
+        res.decode1_cuda_event_ms = decode_event_samples[ROUNDS / 2];
+        cudaEventDestroy(event_start);
+        cudaEventDestroy(event_stop);
 
         cleanup();
         return res;
@@ -393,7 +593,164 @@ void print_report(const std::string& label, const ModeRunResult& r) {
               << " cuda_vram_delta=" << (r.vram_delta_bytes / mib) << " MiB"
               << " cuda_vram_used=" << (r.mem_after.cuda_vram_used_bytes / mib) << " MiB\n"
               << "    latency_prefill_t16=" << std::setprecision(2) << r.prefill_ms << " ms"
-              << " latency_decode_t1=" << std::setprecision(2) << r.decode1_ms << " ms\n";
+              << " latency_decode_t1=" << std::setprecision(2) << r.decode1_ms << " ms"
+              << " cuda_event_prefill_t16=" << r.prefill_cuda_event_ms << " ms"
+              << " cuda_event_decode_t1=" << r.decode1_cuda_event_ms << " ms\n";
+}
+
+bool check_exl3_6bpw_w8a8_full_layer(const std::filesystem::path& exl3_dir,
+                                     const std::filesystem::path& parity_dir,
+                                     const std::filesystem::path& exl3_fixtures_dir) {
+    constexpr int batch = 1;
+    constexpr int seq_len = 16;
+    constexpr int split_len = 12;
+    constexpr int hidden = 2560;
+    constexpr int hc_count = 4;
+    const auto input = read_bin<std::uint16_t>(
+        parity_dir / "input_hyper_b1_t16.bin", batch * seq_len * hc_count * hidden);
+    const auto ref_prefill = read_bin<std::uint16_t>(
+        exl3_fixtures_dir / "exl3_prefill_out.bin", batch * seq_len * hc_count * hidden);
+    const auto ref_prefill_conv = read_bin<std::uint16_t>(
+        exl3_fixtures_dir / "exl3_prefill_conv_state.bin", 10240 * 4);
+    const auto ref_prefill_rec = read_bin<float>(
+        exl3_fixtures_dir / "exl3_prefill_rec_state.bin", 48 * 128 * 128);
+    const auto ref_decode = read_bin<std::uint16_t>(
+        exl3_fixtures_dir / "exl3_decode_out.bin", batch * seq_len * hc_count * hidden);
+    const auto ref_decode_conv = read_bin<std::uint16_t>(
+        exl3_fixtures_dir / "exl3_decode_conv_state.bin", 10240 * 4);
+    const auto ref_decode_rec = read_bin<float>(
+        exl3_fixtures_dir / "exl3_decode_rec_state.bin", 48 * 128 * 128);
+
+    Layer0Config baseline_cfg;
+    baseline_cfg.checkpoint_dir = exl3_dir;
+    baseline_cfg.precision_mode = LayerPrecisionMode::Exl3;
+    baseline_cfg.device_id = 0;
+    baseline_cfg.max_batch_size = batch;
+    baseline_cfg.max_seq_len = seq_len;
+    baseline_cfg.max_forward_seq_len = seq_len;
+    baseline_cfg.max_state_slots = 2;
+
+    std::cout << "[Unit] Complete EXL3 layer-0 W8A8 opt-in forward (QKV only)\n";
+    const auto baseline = run_layer0_exl3_mode(baseline_cfg, input, batch, seq_len, split_len);
+    Layer0Config w8a8_cfg = baseline_cfg;
+    w8a8_cfg.enable_exl3_w8a8_in_proj_qkv = true;
+    const auto candidate = run_layer0_exl3_mode(w8a8_cfg, input, batch, seq_len, split_len);
+
+    const auto prefill = compute_metrics(bf16_to_f32(candidate.prefill_out),
+                                         bf16_to_f32(baseline.prefill_out));
+    const auto decode = compute_metrics(bf16_to_f32(candidate.decode_out),
+                                        bf16_to_f32(baseline.decode_out));
+    const auto conv = compute_metrics(bf16_to_f32(candidate.prefill_conv),
+                                      bf16_to_f32(baseline.prefill_conv));
+    const auto recurrent = compute_metrics(candidate.prefill_rec, baseline.prefill_rec);
+    const auto prefill_vs_ref = compute_metrics(bf16_to_f32(candidate.prefill_out),
+                                                bf16_to_f32(ref_prefill));
+    const auto baseline_prefill_vs_ref = compute_metrics(bf16_to_f32(baseline.prefill_out),
+                                                         bf16_to_f32(ref_prefill));
+    const auto decode_vs_ref = compute_metrics(bf16_to_f32(candidate.decode_out),
+                                               bf16_to_f32(ref_decode));
+    const auto baseline_decode_vs_ref = compute_metrics(bf16_to_f32(baseline.decode_out),
+                                                        bf16_to_f32(ref_decode));
+    const auto conv_vs_ref = compute_metrics(bf16_to_f32(candidate.prefill_conv),
+                                             bf16_to_f32(ref_prefill_conv));
+    const auto baseline_conv_vs_ref = compute_metrics(bf16_to_f32(baseline.prefill_conv),
+                                                      bf16_to_f32(ref_prefill_conv));
+    const auto recurrent_vs_ref = compute_metrics(candidate.prefill_rec, ref_prefill_rec);
+    const auto baseline_recurrent_vs_ref = compute_metrics(baseline.prefill_rec, ref_prefill_rec);
+    const auto decode_conv = compute_metrics(bf16_to_f32(candidate.decode_conv),
+                                             bf16_to_f32(baseline.decode_conv));
+    const auto decode_recurrent = compute_metrics(candidate.decode_rec, baseline.decode_rec);
+    const auto decode_conv_vs_ref = compute_metrics(bf16_to_f32(candidate.decode_conv),
+                                                    bf16_to_f32(ref_decode_conv));
+    const auto decode_recurrent_vs_ref = compute_metrics(candidate.decode_rec, ref_decode_rec);
+    const auto baseline_decode_conv_vs_ref = compute_metrics(bf16_to_f32(baseline.decode_conv),
+                                                             bf16_to_f32(ref_decode_conv));
+    const auto baseline_decode_recurrent_vs_ref = compute_metrics(baseline.decode_rec, ref_decode_rec);
+    print_metrics("Layer0 W8A8 QKV prefill T=16 vs EXL3", prefill);
+    print_metrics("Layer0 W8A8 QKV stateful decode vs EXL3", decode);
+    print_metrics("Layer0 conv state vs EXL3", conv);
+    print_metrics("Layer0 recurrent state vs EXL3", recurrent);
+    print_metrics("Layer0 decode conv state vs EXL3", decode_conv);
+    print_metrics("Layer0 decode recurrent vs EXL3", decode_recurrent);
+    print_metrics("W8A8 prefill vs EXL3 fixture", prefill_vs_ref);
+    print_metrics("EXL3 baseline prefill vs fixture", baseline_prefill_vs_ref);
+    print_metrics("W8A8 decode vs EXL3 fixture", decode_vs_ref);
+    print_metrics("EXL3 baseline decode vs fixture", baseline_decode_vs_ref);
+    print_metrics("W8A8 conv state vs EXL3 fixture", conv_vs_ref);
+    print_metrics("EXL3 baseline conv vs fixture", baseline_conv_vs_ref);
+    print_metrics("W8A8 recurrent vs EXL3 fixture", recurrent_vs_ref);
+    print_metrics("EXL3 baseline recurrent vs fixture", baseline_recurrent_vs_ref);
+    print_metrics("W8A8 decode conv vs EXL3 fixture", decode_conv_vs_ref);
+    print_metrics("EXL3 baseline decode conv vs fixture", baseline_decode_conv_vs_ref);
+    print_metrics("W8A8 decode recurrent vs EXL3 fixture", decode_recurrent_vs_ref);
+    print_metrics("EXL3 baseline decode rec vs fixture", baseline_decode_recurrent_vs_ref);
+
+    auto print_error_distribution = [](const char* label,
+                                       const std::vector<float>& actual,
+                                       const std::vector<float>& reference) {
+        std::vector<double> errors(actual.size());
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            errors[i] = std::abs(static_cast<double>(actual[i]) - reference[i]);
+        }
+        std::sort(errors.begin(), errors.end());
+        const auto at = [&](double q) {
+            return errors[static_cast<std::size_t>(q * (errors.size() - 1))];
+        };
+        std::cout << "  " << label << " abs_error_p50=" << at(0.50)
+                  << " p90=" << at(0.90) << " p99=" << at(0.99)
+                  << " max=" << errors.back() << "\n";
+    };
+    auto print_amplitudes = [](const char* label,
+                               const std::vector<float>& actual,
+                               const std::vector<float>& reference) {
+        const auto range = [](const std::vector<float>& values) {
+            float lo = std::numeric_limits<float>::infinity();
+            float hi = -std::numeric_limits<float>::infinity();
+            double sum_sq = 0.0;
+            for (const float value : values) {
+                lo = std::min(lo, value);
+                hi = std::max(hi, value);
+                sum_sq += static_cast<double>(value) * value;
+            }
+            return std::array<double, 3>{lo, hi, std::sqrt(sum_sq / values.size())};
+        };
+        const auto a = range(actual);
+        const auto r = range(reference);
+        std::cout << "  " << label << " candidate[min,max,rms]=" << a[0] << ',' << a[1] << ',' << a[2]
+                  << " EXL3[min,max,rms]=" << r[0] << ',' << r[1] << ',' << r[2] << "\n";
+    };
+    const auto candidate_conv_f32 = bf16_to_f32(candidate.prefill_conv);
+    const auto baseline_conv_f32 = bf16_to_f32(baseline.prefill_conv);
+    const auto candidate_ref_conv_f32 = bf16_to_f32(ref_prefill_conv);
+    print_error_distribution("conv state W8A8-vs-EXL3", candidate_conv_f32, baseline_conv_f32);
+    print_error_distribution("conv state baseline-vs-fixture", baseline_conv_f32, bf16_to_f32(ref_prefill_conv));
+    print_error_distribution("conv state W8A8-vs-fixture", candidate_conv_f32, candidate_ref_conv_f32);
+    print_error_distribution("recurrent state W8A8-vs-EXL3", candidate.prefill_rec, baseline.prefill_rec);
+    print_error_distribution("recurrent state baseline-vs-fixture", baseline.prefill_rec, ref_prefill_rec);
+    print_error_distribution("recurrent state W8A8-vs-fixture", candidate.prefill_rec, ref_prefill_rec);
+    print_amplitudes("conv state", candidate_conv_f32, candidate_ref_conv_f32);
+    print_amplitudes("conv state baseline", baseline_conv_f32, candidate_ref_conv_f32);
+    print_amplitudes("recurrent state", candidate.prefill_rec, ref_prefill_rec);
+    print_amplitudes("recurrent state baseline", baseline.prefill_rec, ref_prefill_rec);
+    print_report("Layer0 EXL3 baseline", baseline);
+    print_report("Layer0 EXL3 W8A8-QKV opt-in", candidate);
+
+    const auto weight_delta = candidate.mem_after.weight_pool_reserved_bytes -
+                              baseline.mem_after.weight_pool_reserved_bytes;
+    std::cout << "  W8A8 prepared QKV weight-pool delta=" << weight_delta / (1024.0 * 1024.0)
+              << " MiB; preparation runs in load(), before repeated forwards\n";
+
+    return prefill.cosine >= 0.9999 && prefill.rmse <= 0.002 &&
+           decode.cosine >= 0.9999 && decode.rmse <= 0.002 &&
+           prefill_vs_ref.cosine >= 0.9999 && prefill_vs_ref.rmse <= 0.002 &&
+           decode_vs_ref.cosine >= 0.9999 && decode_vs_ref.rmse <= 0.002 &&
+           conv.cosine >= 0.99999 && recurrent.cosine >= 0.99999 &&
+           decode_conv.cosine >= 0.99999 && decode_recurrent.cosine >= 0.99999 &&
+           conv_vs_ref.cosine >= 0.99999 && recurrent_vs_ref.cosine >= 0.99999 &&
+           decode_conv_vs_ref.cosine >= 0.99999 && decode_recurrent_vs_ref.cosine >= 0.99999 &&
+           candidate.pools_unchanged &&
+           weight_delta >= static_cast<std::size_t>(2560) * 10240 &&
+           candidate.mem_after.w8a8_workspace_bytes > 0;
 }
 
 bool check_layer1_compatible_hybrid_cpu_exl3(const std::filesystem::path& exl3_dir,
@@ -588,11 +945,15 @@ int main(int argc, char** argv) {
             std::filesystem::path(HOMEENGINE_BINARY_DIR) / "layer0_parity_fixtures";
         std::filesystem::path exl3_fixtures_dir =
             std::filesystem::path(HOMEENGINE_BINARY_DIR) / "layer0_exl3_fixtures";
+        bool w8a8_only = false;
+        bool w8a8_layer0_only = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--exl3-dir" && i + 1 < argc) exl3_dir = argv[++i];
             else if (arg == "--parity-fixtures" && i + 1 < argc) parity_dir = argv[++i];
             else if (arg == "--exl3-fixtures" && i + 1 < argc) exl3_fixtures_dir = argv[++i];
+            else if (arg == "--w8a8-only") w8a8_only = true;
+            else if (arg == "--w8a8-layer0-only") w8a8_layer0_only = true;
         }
 
         if (exl3_dir.empty()) {
@@ -607,6 +968,18 @@ int main(int argc, char** argv) {
         }
 
         bool all_ok = true;
+        if (w8a8_only || w8a8_layer0_only) {
+            const bool operator_ok = w8a8_layer0_only ||
+                check_exl3_6bpw_w8a8(exl3_dir, exl3_fixtures_dir);
+            const bool layer0_ok = check_exl3_6bpw_w8a8_full_layer(
+                exl3_dir, parity_dir, exl3_fixtures_dir);
+            std::cout << "EXL3_W8A8_OPERATOR_STATUS: "
+                      << (operator_ok ? "PASS" : "FAIL") << "\n";
+            std::cout << "EXL3_W8A8_LAYER0_QUALIFICATION: "
+                      << (layer0_ok ? "PASS" : "HOLD") << "\n";
+            if (w8a8_layer0_only) return 0;
+            return operator_ok && layer0_ok ? 0 : 1;
+        }
         all_ok &= check_exl3_linear_unit(exl3_dir, exl3_fixtures_dir);
 
         constexpr int B = 1;
