@@ -128,6 +128,7 @@ add_library(homeengine_runtime STATIC
     src/qwen35_text_model.cu
     src/qwen38_checkpoint.cpp
     src/qwen38_text_runtime.cu
+    src/nvlink_all_reduce.cu
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
@@ -366,6 +367,16 @@ if(BUILD_TESTING)
     add_test(NAME qsa_dense_attention COMMAND qsa_dense_attention_test)
     set_tests_properties(qsa_dense_attention PROPERTIES
         PASS_REGULAR_EXPRESSION "QSA_DENSE_ATTENTION_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
+    add_executable(nvlink_all_reduce_test
+        tests/nvlink_all_reduce_test.cu
+    )
+    target_link_libraries(nvlink_all_reduce_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME nvlink_all_reduce COMMAND nvlink_all_reduce_test)
+    set_tests_properties(nvlink_all_reduce PROPERTIES
+        PASS_REGULAR_EXPRESSION "NVLINK_ALL_REDUCE_TEST_STATUS: PASS"
         TIMEOUT 120
     )
     set_tests_properties(qwen38_flash_next_layer3 PROPERTIES
