@@ -26,6 +26,9 @@ struct Qwen38AdaptiveRuntimeConfig {
     bool enable_paged_int8_kv = false;
     int kv_page_size = 16;
     int max_kv_physical_pages = 0;
+    int max_batch_size = 1;
+    bool enable_w6a8_otf = false;
+    bool enable_tp2 = false;
 };
 
 using Qwen38AdaptiveTextState = std::variant<Qwen38FlashNextTextState, Qwen35DenseTextState>;

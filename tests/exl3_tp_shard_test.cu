@@ -117,8 +117,81 @@ int main() {
         }
         if (!invalid_rejected) throw std::runtime_error("EXL3 shard accepted an invalid rank");
 
+        // Verify W6A8 OTF OutputN, arbitrary output range, and InputK sharding.
+        float* d_ws_full = nullptr;
+        float* d_ws_k0 = nullptr;
+        float* d_ws_k1 = nullptr;
+        std::int8_t* d_a_had_i8 = nullptr;
+        float* d_act_scales = nullptr;
+        std::int32_t* d_split_i32 = nullptr;
+        const std::size_t split_i32_elems = homeengine::cuda::exl3_w6a8_max_split_i32_elements(
+            m, {{k, n}, {k / 2, n}, {k, n / 2}}, 16);
+        check(cudaMalloc(&d_ws_full, n * sizeof(float)), "allocate W6A8 full scales");
+        check(cudaMalloc(&d_ws_k0, n * sizeof(float)), "allocate W6A8 k0 scales");
+        check(cudaMalloc(&d_ws_k1, n * sizeof(float)), "allocate W6A8 k1 scales");
+        check(cudaMalloc(&d_a_had_i8, m * k * sizeof(std::int8_t)), "allocate W6A8 int8 input scratch");
+        check(cudaMalloc(&d_act_scales, m * sizeof(float)), "allocate W6A8 act scales");
+        check(cudaMalloc(&d_split_i32, split_i32_elems * sizeof(std::int32_t)), "allocate W6A8 split_i32");
+
+        homeengine::cuda::Exl3W6A8LinearScratch w6_scratch{d_a_had_i8, d_act_scales, d_split_i32, 16};
+        homeengine::cuda::Exl3GpuPtrs w6_full = full;
+        homeengine::cuda::exl3_compute_w_scales_f32(w6_full, d_ws_full, nullptr);
+        w6_full.w_scales_f32 = d_ws_full;
+        homeengine::cuda::exl3_w6a8_linear_bf16(d_input, w6_full, w6_scratch, d_full, m, nullptr);
+        check(cudaMemcpy(full_host.data(), d_full, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy W6A8 full output");
+
+        const auto w6_n0 = homeengine::cuda::exl3_projection_shard(w6_full, homeengine::cuda::Exl3ShardAxis::OutputN, 0);
+        const auto w6_n1 = homeengine::cuda::exl3_projection_shard(w6_full, homeengine::cuda::Exl3ShardAxis::OutputN, 1);
+        homeengine::cuda::exl3_w6a8_linear_bf16(d_input, w6_n0, w6_scratch, d_local, m, nullptr);
+        check(cudaMemcpy(shard_host.data(), d_local, (n / 2) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy W6A8 output shard 0");
+        if (!std::equal(shard_host.begin(), shard_host.end(), full_host.begin()))
+            throw std::runtime_error("W6A8 OTF OutputN rank 0 view differs from the full projection");
+        homeengine::cuda::exl3_w6a8_linear_bf16(d_input, w6_n1, w6_scratch, d_local, m, nullptr);
+        check(cudaMemcpy(shard_host.data(), d_local, (n / 2) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy W6A8 output shard 1");
+        if (!std::equal(shard_host.begin(), shard_host.end(), full_host.begin() + n / 2))
+            throw std::runtime_error("W6A8 OTF OutputN rank 1 view differs from the full projection");
+        const auto w6_mid = homeengine::cuda::exl3_projection_output_range(w6_full, n / 2, n / 2);
+        homeengine::cuda::exl3_w6a8_linear_bf16(d_input, w6_mid, w6_scratch, d_local, m, nullptr);
+        check(cudaMemcpy(shard_host.data(), d_local, (n / 2) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy W6A8 arbitrary output range");
+        if (!std::equal(shard_host.begin(), shard_host.end(), full_host.begin() + n / 2))
+            throw std::runtime_error("W6A8 OTF arbitrary output range differs from the full projection");
+
+        auto w6_k0 = k0;
+        auto w6_k1 = k1;
+        homeengine::cuda::exl3_compute_w_scales_f32(w6_k0, d_ws_k0, nullptr);
+        homeengine::cuda::exl3_compute_w_scales_f32(w6_k1, d_ws_k1, nullptr);
+        w6_k0.w_scales_f32 = d_ws_k0;
+        w6_k1.w_scales_f32 = d_ws_k1;
+        homeengine::cuda::exl3_w6a8_linear_bf16(d_input0, w6_k0, w6_scratch, d_k_partial0, m, nullptr);
+        homeengine::cuda::exl3_w6a8_linear_bf16(d_input1, w6_k1, w6_scratch, d_k_partial1, m, nullptr);
+        check(cudaMemcpy(partial0.data(), d_k_partial0, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy W6A8 K shard 0 output");
+        check(cudaMemcpy(partial1.data(), d_k_partial1, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+              "copy W6A8 K shard 1 output");
+        double dot = 0.0, nrm_a = 0.0, nrm_b = 0.0;
+        for (int col = 0; col < n; ++col) {
+            const double combined = static_cast<double>(__bfloat162float(partial0[static_cast<std::size_t>(col)])) +
+                                    static_cast<double>(__bfloat162float(partial1[static_cast<std::size_t>(col)]));
+            const double expected = static_cast<double>(__bfloat162float(full_host[static_cast<std::size_t>(col)]));
+            dot += combined * expected;
+            nrm_a += combined * combined;
+            nrm_b += expected * expected;
+        }
+        const double cos_w6 = dot / (std::sqrt(nrm_a) * std::sqrt(nrm_b) + 1e-12);
+        if (cos_w6 < 0.995) {
+            throw std::runtime_error("W6A8 OTF InputK rank views diverge from full projection: cos=" +
+                                     std::to_string(cos_w6));
+        }
+
         check(cudaDeviceSynchronize(), "finish EXL3 shard test");
-        for (void* ptr : {static_cast<void*>(d_input1), static_cast<void*>(d_input0),
+        for (void* ptr : {static_cast<void*>(d_split_i32), static_cast<void*>(d_act_scales),
+                          static_cast<void*>(d_a_had_i8), static_cast<void*>(d_ws_k1),
+                          static_cast<void*>(d_ws_k0), static_cast<void*>(d_ws_full),
+                          static_cast<void*>(d_input1), static_cast<void*>(d_input0),
                           static_cast<void*>(d_a_had), static_cast<void*>(d_k_partial1),
                           static_cast<void*>(d_k_partial0), static_cast<void*>(d_local),
                           static_cast<void*>(d_full), static_cast<void*>(d_input),

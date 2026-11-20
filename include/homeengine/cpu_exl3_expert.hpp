@@ -131,7 +131,7 @@ void exl3_prepare_w8a8_6bpw(const Exl3ProjectionView& proj,
                             std::int8_t* weights_kn_i8,
                             float* weight_scales_f32);
 
-// One-time EXL3 codebook conversion for signed-W8A8. Supports integer 2–5 bpw
+// One-time EXL3 codebook conversion for signed-W8A8. Supports integer 2–8 bpw
 // and EXL3's explicit 3.5-bpw tile format. Writes row-major INT8 [K,N] and
 // symmetric per-output-column scales [N].
 void exl3_prepare_w8a8(const Exl3ProjectionView& proj,
@@ -142,6 +142,19 @@ void exl3_prepare_w8a8(const Exl3ProjectionView& proj,
 void exl3_prepare_w8a8_prepared(const Exl3ProjectionView& proj,
                                std::int8_t* weights_nk_i8,
                                float* weight_scales_f32);
+
+// Alternative preparation: reconstruct the effective original-basis matrix
+// W = diag(suh) @ H128 @ q @ H128 @ diag(svh) (normalized H128 per 128 block)
+// once, then quantize it with symmetric per-output-column INT8. Runtime needs
+// no Hadamard transforms with these weights. Row-major [K,N] output.
+void exl3_prepare_w8a8_orig_base(const Exl3ProjectionView& proj,
+                                 std::int8_t* weights_kn_i8,
+                                 float* weight_scales_f32);
+
+// Same original-basis preparation in W8A8Gemm's prepared [N,K] layout.
+void exl3_prepare_w8a8_orig_base_prepared(const Exl3ProjectionView& proj,
+                                          std::int8_t* weights_nk_i8,
+                                          float* weight_scales_f32);
 
 // Execute quantized-activation EXL3->U8A8 AVX-512 VNNI linear projection [M, K] -> [M, N]:
 // On-demand U8 tile decode into L2 -> vpdpbusd -> ZP/scale -> H_128 * svh -> BF16.

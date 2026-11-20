@@ -26,6 +26,7 @@ struct Exl3GpuPtrs {
     int full_n = 0;
     int k_tile_offset = 0;
     int n_tile_offset = 0;
+    const float* w_scales_f32 = nullptr;  // Optional per-output-column scales [n] for OTF W6A8
 };
 
 enum class Exl3ShardAxis { InputK, OutputN };
@@ -78,6 +79,14 @@ struct Exl3LinearScratch {
     void* a_had_f16 = nullptr;      // >= M * K * sizeof(uint16_t)
     float* split_c_f32 = nullptr;   // >= max_split_k * M * N * sizeof(float)
     int max_split_k = 1;
+};
+
+// Bounded preallocated scratch views for dense on-the-fly W6A8 EXL3 projection.
+struct Exl3W6A8LinearScratch {
+    std::int8_t* a_had_i8 = nullptr;     // >= M * K * sizeof(int8_t)
+    float* act_scales_f32 = nullptr;     // >= M * sizeof(float)
+    std::int32_t* split_c_i32 = nullptr; // >= max_split_k * M * N * sizeof(int32_t)
+    int max_split_k = 16;
 };
 
 // Bounded preallocated scratch views for grouped GPU EXL3 MoE execution.
@@ -143,12 +152,64 @@ void exl3_w8a8_input_transform_bf16(const void* input_bf16,
                                     int m,
                                     int k,
                                     cudaStream_t stream);
+// Fused variant: applies suh + normalized H128 and writes signed INT8 rows
+// with FP32 per-row scales directly (no BF16 intermediate).
+void exl3_w8a8_input_transform_quant_i8_bf16(const void* input_bf16,
+                                              const void* suh_f16,
+                                              std::int8_t* out_i8,
+                                              float* row_scales,
+                                              int m,
+                                              int k,
+                                              cudaStream_t stream);
 void exl3_w8a8_output_transform_bf16(const void* transformed_bf16,
                                      const void* svh_f16,
                                      void* output_bf16,
                                      int m,
                                      int n,
                                      cudaStream_t stream);
+
+// Precompute per-output-column symmetric INT8 weight scales [proj.n] directly on
+// the GPU from compressed EXL3 trellis weights (no INT8 weight matrix stored).
+void exl3_compute_w_scales_f32(const Exl3GpuPtrs& proj,
+                               float* w_scales_f32,
+                               cudaStream_t stream);
+
+// Worst-case split_c_i32 element count across m in [1..max_m] for OTF W6A8 projections.
+[[nodiscard]] std::size_t exl3_w6a8_max_split_i32_elements(
+    int max_m,
+    std::initializer_list<std::pair<int, int>> proj_kn_shapes,
+    int max_split_k = 16) noexcept;
+
+// Execute compressed GPU-resident W6A8 EXL3 linear projection using on-the-fly
+// trellis decode -> register INT8 -> SM86 IMMA m16n8k32 -> rescaling + H128*svh -> BF16.
+// Requires proj.w_scales_f32 != nullptr. Weights remain EXL3-compressed in VRAM.
+void exl3_w6a8_linear_bf16(const void* input_bf16,
+                           const Exl3GpuPtrs& proj,
+                           const Exl3W6A8LinearScratch& scratch,
+                           void* output_bf16,
+                           int m,
+                           cudaStream_t stream);
+
+// Same fused OTF W6A8 IMMA GEMM + epilogue taking pre-transformed/quantized
+// activations a_had_i8 [M, K] and act_scales_f32 [M].
+void exl3_w6a8_gemm_only_bf16(const std::int8_t* a_had_i8,
+                              const float* act_scales_f32,
+                              const Exl3GpuPtrs& proj,
+                              std::int32_t* split_c_i32,
+                              int max_split_k,
+                              void* output_bf16,
+                              int m,
+                              cudaStream_t stream);
+
+// Diagnostic entry point: runs OTF EXL3 decode -> register INT8 -> IMMA and
+// writes raw INT32 accumulators [M, N] (before scaling or H128*svh) for
+// exact INT32 parity verification against materialized W8A8.
+void exl3_w6a8_gemm_int32_debug(const std::int8_t* a_had_i8,
+                                const Exl3GpuPtrs& proj,
+                                std::int32_t* out_i32,
+                                int m,
+                                bool exact_div,
+                                cudaStream_t stream);
 
 // Execute GPU-resident EXL3 routed MoE forward pass for active GPU experts (topk_ids >= 0).
 // If uniform_gate_k2 / uniform_up_k2 / uniform_down_k2 are > 0, uses specialized fixed-rate

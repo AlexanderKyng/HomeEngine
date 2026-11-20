@@ -89,6 +89,18 @@ add_executable(w8a8_linear_bench
 target_include_directories(w8a8_linear_bench PRIVATE include)
 target_link_libraries(w8a8_linear_bench PRIVATE CUDA::cudart CUDA::cublasLt)
 
+add_executable(exl3_w6a8_bench
+    benchmarks/exl3_w6a8_bench.cu
+)
+target_include_directories(exl3_w6a8_bench PRIVATE include)
+target_link_libraries(exl3_w6a8_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+add_executable(qwen38_27b_tp2_w6a8_bench
+    benchmarks/qwen38_27b_tp2_w6a8_bench.cu
+)
+target_include_directories(qwen38_27b_tp2_w6a8_bench PRIVATE include)
+target_link_libraries(qwen38_27b_tp2_w6a8_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
 add_executable(qsa_sm86_bench
     benchmarks/qsa_sm86_bench.cu
 )
@@ -112,6 +124,13 @@ target_include_directories(homeengine_cpu_exl3 PUBLIC include)
 target_compile_options(homeengine_cpu_exl3 PRIVATE ${HOMEENGINE_CPU_OPT_FLAGS})
 target_link_libraries(homeengine_cpu_exl3 PUBLIC OpenMP::OpenMP_CXX)
 
+find_path(HOMEENGINE_NVTX3_INCLUDE_DIR nvtx3/nvToolsExt.h
+    PATHS
+        /opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/nvtx/include
+        /opt/nvidia/nsight-systems/2025.3.2/target-linux-x64/nvtx/include
+    NO_DEFAULT_PATH
+)
+
 add_library(homeengine_runtime STATIC
     src/tensor.cu
     src/model_loader.cpp
@@ -134,12 +153,16 @@ add_library(homeengine_runtime STATIC
     src/w8a8_linear.cu
 )
 target_include_directories(homeengine_runtime PUBLIC include)
+if(HOMEENGINE_NVTX3_INCLUDE_DIR)
+    target_include_directories(homeengine_runtime PUBLIC ${HOMEENGINE_NVTX3_INCLUDE_DIR})
+endif()
 target_link_libraries(homeengine_runtime PUBLIC
     homeengine_safetensors
     homeengine_cpu_exl3
     CUDA::cudart
     CUDA::cublas
     CUDA::cublasLt
+    ${CMAKE_DL_LIBS}
 )
 target_link_libraries(homeengine PRIVATE homeengine_runtime)
 

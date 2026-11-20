@@ -57,12 +57,15 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.model.rms_norm_eps = checkpoint_info_.rms_norm_eps;
         model_config.max_seq_len = config_.max_context;
         model_config.max_forward_tokens = config_.max_forward_tokens;
+        model_config.max_batch_size = config_.max_batch_size;
         model_config.device_id = config_.device_id;
         model_config.enable_splitkv_decode = config_.enable_splitkv_decode;
         model_config.enable_sage_sm86_prefill = config_.enable_sage_sm86_prefill;
         model_config.enable_paged_int8_kv = config_.enable_paged_int8_kv;
         model_config.kv_page_size = config_.kv_page_size;
         model_config.max_kv_physical_pages = config_.max_kv_physical_pages;
+        model_config.enable_w6a8_otf = config_.enable_w6a8_otf;
+        model_config.enable_tp2 = config_.enable_tp2;
         auto model = std::make_unique<Qwen35DenseTextModel>(std::move(model_config));
         model->load();
         impl_->dense_27b = std::move(model);
@@ -120,14 +123,22 @@ void Qwen38AdaptiveTextRuntime::forward(std::span<const std::int32_t> token_ids,
                                          Qwen38AdaptiveTextState& state,
                                          void* logits_bf16,
                                          cudaStream_t stream) {
-    if (batch_size != 1 || seq_len <= 0 || token_ids.size() != static_cast<std::size_t>(seq_len)) {
-        throw std::invalid_argument("adaptive Qwen3.8 runtime currently requires one contiguous batch");
+    if (batch_size <= 0 || seq_len <= 0 ||
+        token_ids.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len)) {
+        throw std::invalid_argument("adaptive Qwen3.8 runtime received invalid token batch dimensions");
     }
     if (impl_->dense_27b) {
         auto* dense_state = std::get_if<Qwen35DenseTextState>(&state);
         if (dense_state == nullptr) throw std::invalid_argument("state belongs to a different Qwen3.8 backend");
-        impl_->dense_27b->forward(token_ids, *dense_state, logits_bf16, stream);
+        if (batch_size == 1 && seq_len <= impl_->dense_27b->config().max_forward_tokens) {
+            impl_->dense_27b->forward(token_ids, *dense_state, logits_bf16, stream);
+        } else {
+            impl_->dense_27b->forward_batched(token_ids, batch_size, seq_len, *dense_state, logits_bf16, false, stream);
+        }
         return;
+    }
+    if (batch_size != 1) {
+        throw std::invalid_argument("adaptive Qwen3.8 Flash-Next runtime currently requires one contiguous batch");
     }
     if (impl_->flash_next) {
         auto* flash_state = std::get_if<Qwen38FlashNextTextState>(&state);

@@ -38,6 +38,20 @@ __device__ __forceinline__ std::uint32_t load_sequence(const std::uint32_t* addr
     return value;
 }
 
+__device__ __forceinline__ void store_peer_u4(uint4* address, uint4 v) {
+    asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(address), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint4 load_peer_u4(const uint4* address) {
+    uint4 v;
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(address) : "memory");
+    return v;
+}
+
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         value += __shfl_down_sync(0xffffffffu, value, offset);
@@ -45,67 +59,173 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
-__global__ void all_reduce_kernel(const __nv_bfloat16* input,
-                                  __nv_bfloat16* output,
-                                  const __nv_bfloat16* residual,
-                                  const __nv_bfloat16* norm_weight,
-                                  __nv_bfloat16* pre_norm_output,
-                                  Packet* peer_mailbox,
-                                  const Packet* local_mailbox,
-                                  std::uint32_t* token_sequences,
+__global__ void all_reduce_kernel(const __nv_bfloat16* __restrict__ input,
+                                  __nv_bfloat16* __restrict__ output,
+                                  const __nv_bfloat16* __restrict__ residual,
+                                  const __nv_bfloat16* __restrict__ norm_weight,
+                                  __nv_bfloat16* __restrict__ pre_norm_output,
+                                  uint4* __restrict__ peer_mailbox,
+                                  const uint4* __restrict__ local_mailbox,
+                                  std::uint32_t* __restrict__ token_sequences,
                                   int hidden_size,
                                   int tokens,
+                                  int max_tokens,
+                                  int slot_stride_u4,
                                   int rank,
                                   float eps) {
     const int token = static_cast<int>(blockIdx.x);
     if (token >= tokens) return;
-    const std::uint32_t sequence = atomicAdd(&token_sequences[token], 1u) + 1u;
-    const int packets = (hidden_size + kValuesPerPacket - 1) / kValuesPerPacket;
-    Packet* peer_row = peer_mailbox + static_cast<std::size_t>(token) * packets;
-    const Packet* local_row = local_mailbox + static_cast<std::size_t>(token) * packets;
     const int lane = static_cast<int>(threadIdx.x);
+    __shared__ std::uint32_t shared_sequence;
+    if (lane == 0) {
+        shared_sequence = atomicAdd(&token_sequences[token], 1u) + 1u;
+    }
+    __syncthreads();
+    const std::uint32_t sequence = shared_sequence;
+    const int vecs = hidden_size >> 3;  // 8 BF16 elements per 16B uint4
+    const std::size_t row_index =
+        (static_cast<std::size_t>(sequence & 1u) * static_cast<std::size_t>(max_tokens) +
+         static_cast<std::size_t>(token)) *
+        static_cast<std::size_t>(slot_stride_u4);
+    uint4* peer_row = peer_mailbox + row_index;
+    const uint4* local_row = local_mailbox + row_index;
 
-    for (int packet = lane; packet < packets; packet += blockDim.x) {
-        Packet value{};
-        const int base = packet * kValuesPerPacket;
-        #pragma unroll
-        for (int j = 0; j < kValuesPerPacket; ++j) {
-            const int column = base + j;
-            if (column < hidden_size) value.values[j] = input[token * hidden_size + column];
+    const auto* input_u4 =
+        reinterpret_cast<const uint4*>(input + static_cast<std::size_t>(token) * hidden_size);
+    for (int v = lane; v < vecs; v += blockDim.x) {
+        store_peer_u4(peer_row + v, input_u4[v]);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (lane == 0) {
+        publish_sequence(reinterpret_cast<std::uint32_t*>(peer_row + vecs), sequence);
+        while (load_sequence(reinterpret_cast<const std::uint32_t*>(local_row + vecs)) != sequence) {
         }
-        peer_row[packet].values[0] = value.values[0];
-        peer_row[packet].values[1] = value.values[1];
-        peer_row[packet].values[2] = value.values[2];
-        peer_row[packet].values[3] = value.values[3];
-        peer_row[packet].values[4] = value.values[4];
-        peer_row[packet].values[5] = value.values[5];
-        __threadfence_system();
-        publish_sequence(&peer_row[packet].sequence, sequence);
     }
     __syncthreads();
 
-    for (int packet = lane; packet < packets; packet += blockDim.x) {
-        while (load_sequence(&local_row[packet].sequence) != sequence) {
-            // The peer publishes this packet before its release-store.
-        }
-    }
-    __syncthreads();
+    const auto* res_u4 = residual
+        ? reinterpret_cast<const uint4*>(residual + static_cast<std::size_t>(token) * hidden_size)
+        : nullptr;
+    auto* pre_u4 = pre_norm_output
+        ? reinterpret_cast<uint4*>(pre_norm_output + static_cast<std::size_t>(token) * hidden_size)
+        : nullptr;
+    auto* out_u4 =
+        reinterpret_cast<uint4*>(output + static_cast<std::size_t>(token) * hidden_size);
+    const auto* nw_u4 = norm_weight ? reinterpret_cast<const uint4*>(norm_weight) : nullptr;
 
     __shared__ float warp_sums[4];
-    float local_sum = 0.0f;
-    for (int column = lane; column < hidden_size; column += blockDim.x) {
-        const int packet = column / kValuesPerPacket;
-        const int item = column % kValuesPerPacket;
-        const float own = __bfloat162float(input[token * hidden_size + column]);
-        const float peer = __bfloat162float(local_row[packet].values[item]);
-        const float rank0 = rank == 0 ? own : peer;
-        const float rank1 = rank == 0 ? peer : own;
-        float value = rank0 + rank1;
-        if (residual) value += __bfloat162float(residual[token * hidden_size + column]);
-        if (norm_weight) local_sum = fmaf(value, value, local_sum);
+    constexpr int kMaxCachedVecs = 5;  // 5 * 8 * 128 = 5120 elements
+    if (vecs <= kMaxCachedVecs * 128) {
+        float vals[kMaxCachedVecs][8];
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (int it = 0; it < kMaxCachedVecs; ++it) {
+            const int v = lane + it * 128;
+            if (v < vecs) {
+                const uint4 own_u4 = input_u4[v];
+                const uint4 peer_u4 = load_peer_u4(local_row + v);
+                const uint4 res_v = res_u4 ? res_u4[v] : uint4{0u, 0u, 0u, 0u};
+                const auto* own_b2 = reinterpret_cast<const __nv_bfloat162*>(&own_u4);
+                const auto* peer_b2 = reinterpret_cast<const __nv_bfloat162*>(&peer_u4);
+                const auto* res_b2 = reinterpret_cast<const __nv_bfloat162*>(&res_v);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f_own = __bfloat1622float2(own_b2[j]);
+                    const float2 f_peer = __bfloat1622float2(peer_b2[j]);
+                    float v0 = (rank == 0) ? (f_own.x + f_peer.x) : (f_peer.x + f_own.x);
+                    float v1 = (rank == 0) ? (f_own.y + f_peer.y) : (f_peer.y + f_own.y);
+                    if (res_u4) {
+                        const float2 f_res = __bfloat1622float2(res_b2[j]);
+                        v0 += f_res.x;
+                        v1 += f_res.y;
+                    }
+                    vals[it][2 * j] = v0;
+                    vals[it][2 * j + 1] = v1;
+                    if (norm_weight) {
+                        local_sum = fmaf(v0, v0, local_sum);
+                        local_sum = fmaf(v1, v1, local_sum);
+                    }
+                }
+            }
+        }
+
+        if (norm_weight) {
+            float sum = warp_sum(local_sum);
+            const int warp = lane >> 5;
+            const int lane_in_warp = lane & 31;
+            if (lane_in_warp == 0) warp_sums[warp] = sum;
+            __syncthreads();
+            if (warp == 0) {
+                float block_sum = lane < (blockDim.x >> 5) ? warp_sums[lane] : 0.0f;
+                block_sum = warp_sum(block_sum);
+                if (lane == 0) warp_sums[0] = rsqrtf(block_sum / hidden_size + eps);
+            }
+            __syncthreads();
+        }
+
+        const float inv_rms = norm_weight ? warp_sums[0] : 1.0f;
+        #pragma unroll
+        for (int it = 0; it < kMaxCachedVecs; ++it) {
+            const int v = lane + it * 128;
+            if (v < vecs) {
+                if (pre_u4) {
+                    uint4 pre_vec;
+                    auto* pre_b2 = reinterpret_cast<__nv_bfloat162*>(&pre_vec);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        pre_b2[j] = __floats2bfloat162_rn(vals[it][2 * j], vals[it][2 * j + 1]);
+                    }
+                    pre_u4[v] = pre_vec;
+                }
+                uint4 out_vec;
+                auto* out_b2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+                if (nw_u4) {
+                    const uint4 nw_v = nw_u4[v];
+                    const auto* nw_b2 = reinterpret_cast<const __nv_bfloat162*>(&nw_v);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 g = __bfloat1622float2(nw_b2[j]);
+                        out_b2[j] = __floats2bfloat162_rn(
+                            vals[it][2 * j] * inv_rms * (1.0f + g.x),
+                            vals[it][2 * j + 1] * inv_rms * (1.0f + g.y));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        out_b2[j] = __floats2bfloat162_rn(vals[it][2 * j], vals[it][2 * j + 1]);
+                    }
+                }
+                out_u4[v] = out_vec;
+            }
+        }
+        return;
     }
 
+    float local_sum = 0.0f;
     if (norm_weight) {
+        for (int v = lane; v < vecs; v += blockDim.x) {
+            const uint4 own_u4 = input_u4[v];
+            const uint4 peer_u4 = load_peer_u4(local_row + v);
+            const uint4 res_v = res_u4 ? res_u4[v] : uint4{0u, 0u, 0u, 0u};
+            const auto* own_b2 = reinterpret_cast<const __nv_bfloat162*>(&own_u4);
+            const auto* peer_b2 = reinterpret_cast<const __nv_bfloat162*>(&peer_u4);
+            const auto* res_b2 = reinterpret_cast<const __nv_bfloat162*>(&res_v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f_own = __bfloat1622float2(own_b2[j]);
+                const float2 f_peer = __bfloat1622float2(peer_b2[j]);
+                float v0 = (rank == 0) ? (f_own.x + f_peer.x) : (f_peer.x + f_own.x);
+                float v1 = (rank == 0) ? (f_own.y + f_peer.y) : (f_peer.y + f_own.y);
+                if (res_u4) {
+                    const float2 f_res = __bfloat1622float2(res_b2[j]);
+                    v0 += f_res.x;
+                    v1 += f_res.y;
+                }
+                local_sum = fmaf(v0, v0, local_sum);
+                local_sum = fmaf(v1, v1, local_sum);
+            }
+        }
         float sum = warp_sum(local_sum);
         const int warp = lane >> 5;
         const int lane_in_warp = lane & 31;
@@ -120,73 +240,89 @@ __global__ void all_reduce_kernel(const __nv_bfloat16* input,
     }
 
     const float inv_rms = norm_weight ? warp_sums[0] : 1.0f;
-    for (int column = lane; column < hidden_size; column += blockDim.x) {
-        const int packet = column / kValuesPerPacket;
-        const int item = column % kValuesPerPacket;
-        const float own = __bfloat162float(input[token * hidden_size + column]);
-        const float peer = __bfloat162float(local_row[packet].values[item]);
-        const float rank0 = rank == 0 ? own : peer;
-        const float rank1 = rank == 0 ? peer : own;
-        float value = rank0 + rank1;
-        if (residual) value += __bfloat162float(residual[token * hidden_size + column]);
-        if (pre_norm_output) pre_norm_output[token * hidden_size + column] = __float2bfloat16_rn(value);
-        if (norm_weight) {
-            const float gain = 1.0f + __bfloat162float(norm_weight[column]);
-            value *= inv_rms * gain;
+    for (int v = lane; v < vecs; v += blockDim.x) {
+        const uint4 own_u4 = input_u4[v];
+        const uint4 peer_u4 = load_peer_u4(local_row + v);
+        const uint4 res_v = res_u4 ? res_u4[v] : uint4{0u, 0u, 0u, 0u};
+        const auto* own_b2 = reinterpret_cast<const __nv_bfloat162*>(&own_u4);
+        const auto* peer_b2 = reinterpret_cast<const __nv_bfloat162*>(&peer_u4);
+        const auto* res_b2 = reinterpret_cast<const __nv_bfloat162*>(&res_v);
+        uint4 pre_vec, out_vec;
+        auto* pre_b2 = reinterpret_cast<__nv_bfloat162*>(&pre_vec);
+        auto* out_b2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+        const uint4 nw_v = nw_u4 ? nw_u4[v] : uint4{0u, 0u, 0u, 0u};
+        const auto* nw_b2 = reinterpret_cast<const __nv_bfloat162*>(&nw_v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f_own = __bfloat1622float2(own_b2[j]);
+            const float2 f_peer = __bfloat1622float2(peer_b2[j]);
+            float v0 = (rank == 0) ? (f_own.x + f_peer.x) : (f_peer.x + f_own.x);
+            float v1 = (rank == 0) ? (f_own.y + f_peer.y) : (f_peer.y + f_own.y);
+            if (res_u4) {
+                const float2 f_res = __bfloat1622float2(res_b2[j]);
+                v0 += f_res.x;
+                v1 += f_res.y;
+            }
+            if (pre_u4) pre_b2[j] = __floats2bfloat162_rn(v0, v1);
+            if (nw_u4) {
+                const float2 g = __bfloat1622float2(nw_b2[j]);
+                v0 *= inv_rms * (1.0f + g.x);
+                v1 *= inv_rms * (1.0f + g.y);
+            }
+            out_b2[j] = __floats2bfloat162_rn(v0, v1);
         }
-        output[token * hidden_size + column] = __float2bfloat16_rn(value);
+        if (pre_u4) pre_u4[v] = pre_vec;
+        out_u4[v] = out_vec;
     }
 }
 
-__global__ void all_gather_kernel(const __nv_bfloat16* input,
-                                 __nv_bfloat16* output,
-                                 Packet* peer_mailbox,
-                                 const Packet* local_mailbox,
-                                 std::uint32_t* token_sequences,
-                                 int shard_width,
-                                 int tokens,
-                                 int rank) {
+__global__ void all_gather_kernel(const __nv_bfloat16* __restrict__ input,
+                                  __nv_bfloat16* __restrict__ output,
+                                  uint4* __restrict__ peer_mailbox,
+                                  const uint4* __restrict__ local_mailbox,
+                                  std::uint32_t* __restrict__ token_sequences,
+                                  int shard_width,
+                                  int tokens,
+                                  int max_tokens,
+                                  int slot_stride_u4,
+                                  int rank) {
     const int token = static_cast<int>(blockIdx.x);
     if (token >= tokens) return;
-    const std::uint32_t sequence = atomicAdd(&token_sequences[token], 1u) + 1u;
-    const int packets = (shard_width + kValuesPerPacket - 1) / kValuesPerPacket;
-    Packet* peer_row = peer_mailbox + static_cast<std::size_t>(token) * packets;
-    const Packet* local_row = local_mailbox + static_cast<std::size_t>(token) * packets;
     const int lane = static_cast<int>(threadIdx.x);
+    __shared__ std::uint32_t shared_sequence;
+    if (lane == 0) {
+        shared_sequence = atomicAdd(&token_sequences[token], 1u) + 1u;
+    }
+    __syncthreads();
+    const std::uint32_t sequence = shared_sequence;
+    const int vecs = shard_width >> 3;
+    const std::size_t row_index =
+        (static_cast<std::size_t>(sequence & 1u) * static_cast<std::size_t>(max_tokens) +
+         static_cast<std::size_t>(token)) *
+        static_cast<std::size_t>(slot_stride_u4);
+    uint4* peer_row = peer_mailbox + row_index;
+    const uint4* local_row = local_mailbox + row_index;
 
-    for (int packet = lane; packet < packets; packet += blockDim.x) {
-        Packet value{};
-        const int base = packet * kValuesPerPacket;
-        #pragma unroll
-        for (int j = 0; j < kValuesPerPacket; ++j) {
-            const int column = base + j;
-            if (column < shard_width) value.values[j] = input[token * shard_width + column];
+    const auto* input_u4 =
+        reinterpret_cast<const uint4*>(input + static_cast<std::size_t>(token) * shard_width);
+    for (int v = lane; v < vecs; v += blockDim.x) {
+        store_peer_u4(peer_row + v, input_u4[v]);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (lane == 0) {
+        publish_sequence(reinterpret_cast<std::uint32_t*>(peer_row + vecs), sequence);
+        while (load_sequence(reinterpret_cast<const std::uint32_t*>(local_row + vecs)) != sequence) {
         }
-        peer_row[packet].values[0] = value.values[0];
-        peer_row[packet].values[1] = value.values[1];
-        peer_row[packet].values[2] = value.values[2];
-        peer_row[packet].values[3] = value.values[3];
-        peer_row[packet].values[4] = value.values[4];
-        peer_row[packet].values[5] = value.values[5];
-        __threadfence_system();
-        publish_sequence(&peer_row[packet].sequence, sequence);
     }
     __syncthreads();
 
-    for (int packet = lane; packet < packets; packet += blockDim.x) {
-        while (load_sequence(&local_row[packet].sequence) != sequence) {
-        }
-    }
-    __syncthreads();
-
-    for (int column = lane; column < shard_width; column += blockDim.x) {
-        const int remote_column = column;
-        const int packet = remote_column / kValuesPerPacket;
-        const int item = remote_column % kValuesPerPacket;
-        const int local_start = rank * shard_width;
-        const int peer_start = (1 - rank) * shard_width;
-        output[token * (2 * shard_width) + local_start + column] = input[token * shard_width + column];
-        output[token * (2 * shard_width) + peer_start + column] = local_row[packet].values[item];
+    auto* out_base = reinterpret_cast<uint4*>(output + static_cast<std::size_t>(token) * (2 * shard_width));
+    auto* out_local = out_base + static_cast<std::size_t>(rank) * vecs;
+    auto* out_peer = out_base + static_cast<std::size_t>(1 - rank) * vecs;
+    for (int v = lane; v < vecs; v += blockDim.x) {
+        out_local[v] = input_u4[v];
+        out_peer[v] = load_peer_u4(local_row + v);
     }
 }
 
@@ -244,7 +380,9 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
     const int max_payload = std::max(config_.hidden_size, config_.max_shard_elements);
     const std::size_t packets_per_token =
         (static_cast<std::size_t>(max_payload) + kValuesPerPacket - 1) / kValuesPerPacket;
-    const std::size_t packets = packets_per_token * static_cast<std::size_t>(config_.max_tokens);
+    if (packets_per_token > std::numeric_limits<std::size_t>::max() / (2ull * static_cast<std::size_t>(config_.max_tokens)))
+        throw std::overflow_error("AllReduce mailbox packets overflow size_t");
+    const std::size_t packets = 2ull * packets_per_token * static_cast<std::size_t>(config_.max_tokens);
     if (packets > std::numeric_limits<std::size_t>::max() / sizeof(Packet))
         throw std::overflow_error("AllReduce mailbox size overflows size_t");
     const std::size_t mailbox_bytes = packets * sizeof(Packet);
@@ -284,12 +422,13 @@ void NvlinkAllReduceBf16::all_reduce(const std::array<const void*, 2>& inputs,
         throw std::invalid_argument("fused AllReduce epilogue must be enabled consistently on both ranks");
     }
 
+    const int slot_stride_u4 = (std::max(config_.hidden_size, config_.max_shard_elements) >> 3) + 1;
     for (int rank = 0; rank < 2; ++rank) {
         const int device = config_.devices[static_cast<std::size_t>(rank)];
         const int peer_rank = 1 - rank;
         DeviceGuard guard(device);
-        auto* local_mailbox = static_cast<Packet*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
-        auto* peer_mailbox = static_cast<Packet*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
+        auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
+        auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
         all_reduce_kernel<<<tokens, config_.block_threads, 0, streams[static_cast<std::size_t>(rank)]>>>(
             static_cast<const __nv_bfloat16*>(inputs[static_cast<std::size_t>(rank)]),
             static_cast<__nv_bfloat16*>(outputs[static_cast<std::size_t>(rank)]),
@@ -298,7 +437,7 @@ void NvlinkAllReduceBf16::all_reduce(const std::array<const void*, 2>& inputs,
             static_cast<__nv_bfloat16*>(pre_norm_outputs[static_cast<std::size_t>(rank)]),
             peer_mailbox, local_mailbox,
             static_cast<std::uint32_t*>(impl_->sequences[static_cast<std::size_t>(rank)].data()),
-            config_.hidden_size, tokens, rank, rms_norm_eps);
+            config_.hidden_size, tokens, config_.max_tokens, slot_stride_u4, rank, rms_norm_eps);
         cuda_check(cudaGetLastError(), "launch self-synchronizing NVLink AllReduce");
     }
 }
@@ -315,18 +454,19 @@ void NvlinkAllReduceBf16::all_gather(const std::array<const void*, 2>& inputs,
     if (!inputs[0] || !inputs[1] || !outputs[0] || !outputs[1]) {
         throw std::invalid_argument("AllGather input/output pointers must be non-null");
     }
+    const int slot_stride_u4 = (std::max(config_.hidden_size, config_.max_shard_elements) >> 3) + 1;
     for (int rank = 0; rank < 2; ++rank) {
         const int device = config_.devices[static_cast<std::size_t>(rank)];
         const int peer_rank = 1 - rank;
         DeviceGuard guard(device);
-        auto* local_mailbox = static_cast<Packet*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
-        auto* peer_mailbox = static_cast<Packet*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
+        auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
+        auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
         all_gather_kernel<<<tokens, config_.block_threads, 0, streams[static_cast<std::size_t>(rank)]>>>(
             static_cast<const __nv_bfloat16*>(inputs[static_cast<std::size_t>(rank)]),
             static_cast<__nv_bfloat16*>(outputs[static_cast<std::size_t>(rank)]),
             peer_mailbox, local_mailbox,
             static_cast<std::uint32_t*>(impl_->sequences[static_cast<std::size_t>(rank)].data()),
-            shard_width, tokens, rank);
+            shard_width, tokens, config_.max_tokens, slot_stride_u4, rank);
         cuda_check(cudaGetLastError(), "launch self-synchronizing NVLink AllGather");
     }
 }

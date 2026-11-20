@@ -89,6 +89,102 @@ void gdn_causal_conv1d_silu_kernel(const __nv_bfloat16* __restrict__ mixed_qkv,
     state_ptr[3] = __float2bfloat16(h3);
 }
 
+// Prefill kernel (seq_len > 4): computes 4 consecutive output tokens per thread
+// across a 2D (channel, token-tile, batch) grid so all SMs run in parallel.
+// Must run before gdn_causal_conv1d_update_state_kernel so t = 0..2 can safely
+// read the previous conv_state without hazard.
+__global__ __launch_bounds__(256)
+void gdn_causal_conv1d_silu_prefill_kernel(const __nv_bfloat16* __restrict__ mixed_qkv,
+                                           const __nv_bfloat16* __restrict__ conv_weight,
+                                           const __nv_bfloat16* __restrict__ conv_state,
+                                           __nv_bfloat16* __restrict__ out_q,
+                                           __nv_bfloat16* __restrict__ out_k,
+                                           __nv_bfloat16* __restrict__ out_v,
+                                           int batch_size,
+                                           int seq_len,
+                                           int conv_dim,
+                                           int key_dim,
+                                           int value_dim,
+                                           bool has_previous_state) {
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int t_base = static_cast<int>(blockIdx.y) * 4;
+    const int b = static_cast<int>(blockIdx.z);
+    if (c >= conv_dim || t_base >= seq_len || b >= batch_size) return;
+
+    const __nv_bfloat16* w_ptr = conv_weight + static_cast<std::size_t>(c) * 4;
+    const float w0 = __bfloat162float(w_ptr[0]);
+    const float w1 = __bfloat162float(w_ptr[1]);
+    const float w2 = __bfloat162float(w_ptr[2]);
+    const float w3 = __bfloat162float(w_ptr[3]);
+
+    const __nv_bfloat16* state_ptr =
+        conv_state + (static_cast<std::size_t>(b) * conv_dim + c) * 4;
+    const std::size_t b_offset = static_cast<std::size_t>(b) * seq_len;
+
+    auto load_hist = [&](int offset_from_t_base) -> float {
+        const int idx = t_base - offset_from_t_base;
+        if (idx >= 0) {
+            return __bfloat162float(
+                mixed_qkv[(b_offset + static_cast<std::size_t>(idx)) * conv_dim + c]);
+        }
+        if (has_previous_state) {
+            return __bfloat162float(state_ptr[4 + idx]);
+        }
+        return 0.0f;
+    };
+
+    float h1 = load_hist(3);
+    float h2 = load_hist(2);
+    float h3 = load_hist(1);
+
+    #pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        const int t = t_base + dt;
+        if (t >= seq_len) break;
+
+        const std::size_t bt = b_offset + static_cast<std::size_t>(t);
+        const float xt = __bfloat162float(mixed_qkv[bt * conv_dim + c]);
+
+        const float h0 = h1;
+        h1 = h2;
+        h2 = h3;
+        h3 = xt;
+
+        const float conv_acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * h3;
+        const float conv_bf = __bfloat162float(__float2bfloat16(conv_acc));
+        const float act = conv_bf / (1.0f + expf(-conv_bf));
+        const __nv_bfloat16 out_val = __float2bfloat16(act);
+
+        if (c < key_dim) {
+            out_q[bt * key_dim + c] = out_val;
+        } else if (c < 2 * key_dim) {
+            out_k[bt * key_dim + (c - key_dim)] = out_val;
+        } else {
+            out_v[bt * value_dim + (c - 2 * key_dim)] = out_val;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void gdn_causal_conv1d_update_state_kernel(const __nv_bfloat16* __restrict__ mixed_qkv,
+                                           __nv_bfloat16* __restrict__ conv_state,
+                                           int batch_size,
+                                           int seq_len,
+                                           int conv_dim) {
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int b = static_cast<int>(blockIdx.y);
+    if (c >= conv_dim || b >= batch_size) return;
+
+    __nv_bfloat16* state_ptr =
+        conv_state + (static_cast<std::size_t>(b) * conv_dim + c) * 4;
+    const std::size_t base = (static_cast<std::size_t>(b) * seq_len + (seq_len - 4)) * conv_dim + c;
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        state_ptr[j] = mixed_qkv[base + static_cast<std::size_t>(j) * conv_dim];
+    }
+}
+
 __global__ __launch_bounds__(256)
 void gdn_compute_gates_kernel(const __nv_bfloat16* __restrict__ in_b,
                               const __nv_bfloat16* __restrict__ in_a,
@@ -115,38 +211,11 @@ void gdn_compute_gates_kernel(const __nv_bfloat16* __restrict__ in_b,
     out_g[idx] = -expf(a_log_f) * sp;
 }
 
-__device__ __forceinline__ float block_sum_128(float val, float* sh_reduce) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffffu, val, offset);
-    }
-    if (lane == 0) {
-        sh_reduce[warp] = val;
-    }
-    __syncthreads();
-
-    float total = 0.0f;
-    if (warp == 0) {
-        float wv = (lane < 4) ? sh_reduce[lane] : 0.0f;
-        for (int offset = 2; offset > 0; offset >>= 1) {
-            wv += __shfl_xor_sync(0xffffffffu, wv, offset);
-        }
-        if (lane == 0) {
-            sh_reduce[0] = wv;
-        }
-    }
-    __syncthreads();
-    total = sh_reduce[0];
-    __syncthreads();
-    return total;
-}
-
-// Each block executes one (batch, v_head) pair across all seq_len steps with the
-// [128, 128] FP32 recurrent state S held in registers (`float s_col[128]`, thread d owns col d).
-__global__ __launch_bounds__(128)
+// Each block handles 32 columns of one (batch, v_head) [128, 128] FP32 recurrent state S
+// across 4 column-blocks (grid.z = 4). Within each 256-thread block, sub = tid & 7 (8 consecutive
+// lanes in the same warp) owns 16 rows of column d = blockIdx.z * 32 + (tid >> 3), so row
+// reductions run purely via warp XOR shuffles (1, 2, 4) over 8-token tiles with STACK=0.
+__global__ __launch_bounds__(256)
 void gdn_delta_rule_forward_kernel(const __nv_bfloat16* __restrict__ q_bf16,
                                    const __nv_bfloat16* __restrict__ k_bf16,
                                    const __nv_bfloat16* __restrict__ v_bf16,
@@ -159,76 +228,149 @@ void gdn_delta_rule_forward_kernel(const __nv_bfloat16* __restrict__ q_bf16,
                                    int num_v_heads,
                                    int head_dim,
                                    bool has_previous_state) {
+    (void)head_dim;
+    constexpr int kTileTokens = 8;
+    constexpr int kColsPerBlock = 32;
+
     const int v_head = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);  // 0..127
-    if (d >= head_dim) return;
+    const int d = static_cast<int>(blockIdx.z) * kColsPerBlock + (static_cast<int>(threadIdx.x) >> 3);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sub = tid & 7;  // 0..7, 16 rows each
+    const int row_base = sub * 16;
+    const int warp_id = tid >> 5;  // 0..7
+    const int lane = tid & 31;     // 0..31
 
     const int repeat_factor = num_v_heads / num_k_heads;
     const int k_head = v_head / repeat_factor;
-    const float q_scale = rsqrtf(static_cast<float>(head_dim));
+    const float q_scale = rsqrtf(128.0f);
 
-    __shared__ float sh_q[128];
-    __shared__ float sh_k[128];
-    __shared__ float sh_reduce[4];
+    __shared__ float sh_q[kTileTokens][136];
+    __shared__ float sh_k[kTileTokens][136];
+    __shared__ float sh_decay[kTileTokens];
+    __shared__ float sh_beta[kTileTokens];
 
-    float s_col[128];
+    float s_col[16];
     float* state_head = recurrent_state +
                         (static_cast<std::size_t>(b) * num_v_heads + v_head) *
-                            (static_cast<std::size_t>(head_dim) * head_dim);
+                            (static_cast<std::size_t>(128) * 128);
     if (has_previous_state) {
-        for (int i = 0; i < 128; ++i) {
-            s_col[i] = state_head[static_cast<std::size_t>(i) * head_dim + d];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            s_col[i] = state_head[static_cast<std::size_t>(row_base + i) * 128 + d];
         }
     } else {
-        for (int i = 0; i < 128; ++i) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
             s_col[i] = 0.0f;
         }
     }
 
-    for (int t = 0; t < seq_len; ++t) {
-        const std::size_t bt = static_cast<std::size_t>(b) * seq_len + t;
-        const std::size_t qk_off = (bt * num_k_heads + k_head) * head_dim + d;
-        const std::size_t v_off = (bt * num_v_heads + v_head) * head_dim + d;
-        const std::size_t gate_off = bt * num_v_heads + v_head;
+    const std::size_t v_stride = static_cast<std::size_t>(num_v_heads) * 128;
+    const int smem_off = sub * 17;
 
-        const float q_raw = __bfloat162float(q_bf16[qk_off]);
-        const float k_raw = __bfloat162float(k_bf16[qk_off]);
-        const float q_norm2 = block_sum_128(q_raw * q_raw, sh_reduce);
-        const float k_norm2 = block_sum_128(k_raw * k_raw, sh_reduce);
+    for (int t_base = 0; t_base < seq_len; t_base += kTileTokens) {
+        const int rem = seq_len - t_base;
+        const int tile_len = (rem < kTileTokens) ? rem : kTileTokens;
 
-        sh_q[d] = q_raw * rsqrtf(q_norm2 + 1e-6f) * q_scale;
-        sh_k[d] = k_raw * rsqrtf(k_norm2 + 1e-6f);
+        if (warp_id < tile_len) {
+            const std::size_t bt = static_cast<std::size_t>(b) * seq_len + (t_base + warp_id);
+            const std::size_t qk_base = (bt * num_k_heads + k_head) * 128;
+
+            {
+                float q_vals[4];
+                float q2 = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float val = __bfloat162float(q_bf16[qk_base + lane * 4 + c]);
+                    q_vals[c] = val;
+                    q2 += val * val;
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    q2 += __shfl_xor_sync(0xffffffffu, q2, off);
+                }
+                const float inv_q = rsqrtf(q2 + 1e-6f) * q_scale;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int r = lane * 4 + c;
+                    sh_q[warp_id][r + (r >> 4)] = q_vals[c] * inv_q;
+                }
+            }
+
+            {
+                float k_vals[4];
+                float k2 = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float val = __bfloat162float(k_bf16[qk_base + lane * 4 + c]);
+                    k_vals[c] = val;
+                    k2 += val * val;
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    k2 += __shfl_xor_sync(0xffffffffu, k2, off);
+                }
+                const float inv_k = rsqrtf(k2 + 1e-6f);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int r = lane * 4 + c;
+                    sh_k[warp_id][r + (r >> 4)] = k_vals[c] * inv_k;
+                }
+            }
+        }
+        if (warp_id == 0 && lane < tile_len) {
+            const std::size_t bt = static_cast<std::size_t>(b) * seq_len + (t_base + lane);
+            const std::size_t gate_off = bt * num_v_heads + v_head;
+            sh_decay[lane] = expf(g_f32[gate_off]);
+            sh_beta[lane] = beta_f32[gate_off];
+        }
         __syncthreads();
 
-        const float decay_t = expf(g_f32[gate_off]);
-        const float beta_t = beta_f32[gate_off];
-        const float v_d = __bfloat162float(v_bf16[v_off]);
+        std::size_t v_off =
+            ((static_cast<std::size_t>(b) * seq_len + t_base) * num_v_heads + v_head) * 128 + d;
+        for (int m = 0; m < tile_len; ++m) {
+            const float decay_t = sh_decay[m];
+            const float beta_t = sh_beta[m];
+            const float v_d = __bfloat162float(v_bf16[v_off]);
+            const float* __restrict__ k_m = &sh_k[m][smem_off];
+            const float* __restrict__ q_m = &sh_q[m][smem_off];
 
-        float kv_mem = 0.0f;
-#pragma unroll 8
-        for (int i = 0; i < 128; ++i) {
-            const float sk = s_col[i] * decay_t;
-            s_col[i] = sk;
-            kv_mem += sk * sh_k[i];
+            float kv_part = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float sk = s_col[i] * decay_t;
+                s_col[i] = sk;
+                kv_part += sk * k_m[i];
+            }
+            kv_part += __shfl_xor_sync(0xffffffffu, kv_part, 1);
+            kv_part += __shfl_xor_sync(0xffffffffu, kv_part, 2);
+            kv_part += __shfl_xor_sync(0xffffffffu, kv_part, 4);
+
+            const float delta_d = (v_d - kv_part) * beta_t;
+
+            float out_part = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float sk_new = s_col[i] + k_m[i] * delta_d;
+                s_col[i] = sk_new;
+                out_part += sk_new * q_m[i];
+            }
+            out_part += __shfl_xor_sync(0xffffffffu, out_part, 1);
+            out_part += __shfl_xor_sync(0xffffffffu, out_part, 2);
+            out_part += __shfl_xor_sync(0xffffffffu, out_part, 4);
+
+            if (sub == 0) {
+                out_bf16[v_off] = __float2bfloat16(out_part);
+            }
+            v_off += v_stride;
         }
-
-        const float delta_d = (v_d - kv_mem) * beta_t;
-
-        float out_d = 0.0f;
-#pragma unroll 8
-        for (int i = 0; i < 128; ++i) {
-            const float sk_new = s_col[i] + sh_k[i] * delta_d;
-            s_col[i] = sk_new;
-            out_d += sk_new * sh_q[i];
-        }
-
-        out_bf16[v_off] = __float2bfloat16(out_d);
         __syncthreads();
     }
 
-    for (int i = 0; i < 128; ++i) {
-        state_head[static_cast<std::size_t>(i) * head_dim + d] = s_col[i];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        state_head[static_cast<std::size_t>(row_base + i) * 128 + d] = s_col[i];
     }
 }
 
@@ -245,7 +387,41 @@ void launch_causal_conv1d_silu(const void* mixed_qkv_bf16,
                                int value_dim,
                                bool has_previous_state,
                                cudaStream_t stream) {
+    if (batch_size <= 0 || seq_len <= 0 || conv_dim <= 0) {
+        return;
+    }
     const dim3 block(256);
+    if (seq_len > 4) {
+        const dim3 grid_prefill(static_cast<unsigned int>((conv_dim + 255) / 256),
+                                static_cast<unsigned int>((seq_len + 3) / 4),
+                                static_cast<unsigned int>(batch_size));
+        gdn_causal_conv1d_silu_prefill_kernel<<<grid_prefill, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(mixed_qkv_bf16),
+            static_cast<const __nv_bfloat16*>(conv_weight_bf16),
+            static_cast<const __nv_bfloat16*>(conv_state_bf16),
+            static_cast<__nv_bfloat16*>(out_q_bf16),
+            static_cast<__nv_bfloat16*>(out_k_bf16),
+            static_cast<__nv_bfloat16*>(out_v_bf16),
+            batch_size,
+            seq_len,
+            conv_dim,
+            key_dim,
+            value_dim,
+            has_previous_state);
+        cuda::cuda_check(cudaGetLastError(), "gdn_causal_conv1d_silu_prefill_kernel");
+
+        const dim3 grid_state(static_cast<unsigned int>((conv_dim + 255) / 256),
+                              static_cast<unsigned int>(batch_size));
+        gdn_causal_conv1d_update_state_kernel<<<grid_state, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(mixed_qkv_bf16),
+            static_cast<__nv_bfloat16*>(conv_state_bf16),
+            batch_size,
+            seq_len,
+            conv_dim);
+        cuda::cuda_check(cudaGetLastError(), "gdn_causal_conv1d_update_state_kernel");
+        return;
+    }
+
     const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256),
                     static_cast<unsigned int>(batch_size));
     gdn_causal_conv1d_silu_kernel<<<grid, block, 0, stream>>>(
@@ -304,9 +480,15 @@ void launch_gdn_delta_rule(const void* q_bf16,
     if (head_dim != 128) {
         throw std::invalid_argument("gdn_delta_rule_forward_kernel requires head_dim == 128");
     }
+    if (batch_size <= 0 || seq_len <= 0 || num_v_heads <= 0) {
+        return;
+    }
+
+    constexpr int kColBlocks = 4;
     const dim3 grid(static_cast<unsigned int>(num_v_heads),
-                    static_cast<unsigned int>(batch_size));
-    const dim3 block(128);
+                    static_cast<unsigned int>(batch_size),
+                    static_cast<unsigned int>(kColBlocks));
+    const dim3 block(256);
     gdn_delta_rule_forward_kernel<<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_bf16),
         static_cast<const __nv_bfloat16*>(k_bf16),

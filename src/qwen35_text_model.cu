@@ -1,10 +1,13 @@
 #include "homeengine/qwen35_text_model.hpp"
 
 #include "homeengine/exl3_kernel.hpp"
-#include "homeengine/qsa_attention.hpp"
+#include "homeengine/nvlink_all_reduce.hpp"
+#include "homeengine/nvtx_profile.hpp"
+#include "homeengine/ops.hpp"
 #include "homeengine/paged_kv_cache.hpp"
-#include "homeengine/sage_attention_sm86.hpp"
+#include "homeengine/qsa_attention.hpp"
 #include "homeengine/qwen35_hybrid_ops.hpp"
+#include "homeengine/sage_attention_sm86.hpp"
 #include "homeengine/w4a16_expert.hpp"
 
 #include <cuda_bf16.h>
@@ -12,14 +15,39 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace homeengine::runtime {
 namespace {
+
+void dump_bf16_if_env(const char* tag,
+                      const void* dev_ptr,
+                      std::size_t elems,
+                      int layer,
+                      int m,
+                      cudaStream_t stream) {
+    const char* dir = std::getenv("HOMEENGINE_DUMP_DIR");
+    if (!dir) return;
+    std::vector<std::uint16_t> host(elems);
+    cuda::cuda_check(cudaMemcpyAsync(host.data(), dev_ptr, elems * sizeof(std::uint16_t),
+                                     cudaMemcpyDeviceToHost, stream),
+                     "dump activation D2H");
+    cuda::cuda_check(cudaStreamSynchronize(stream), "dump activation sync");
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/%s_l%d_m%d.bf16", dir, tag, layer, m);
+    std::ofstream f(path, std::ios::binary);
+    if (f) f.write(reinterpret_cast<const char*>(host.data()), host.size() * sizeof(std::uint16_t));
+}
 
 constexpr std::size_t kGemmWorkspaceBytes = 8ull * 1024 * 1024;
 constexpr int kGdnConvDim = 10240;
@@ -29,6 +57,7 @@ constexpr int kGdnHeads = 48;
 constexpr int kGdnHeadDim = 128;
 constexpr int kRotaryDim = 64;
 constexpr int kDenseAttentionMaxSplits = 64;
+constexpr int kMinLogitsGatherChunk = 32;
 
 std::string text_key(const std::string& suffix) {
     return "model.language_model." + suffix;
@@ -58,61 +87,28 @@ struct Exl3Projection {
     cuda::DeviceTensor trellis;
     cuda::DeviceTensor suh;
     cuda::DeviceTensor svh;
-    cuda::Exl3GpuPtrs ptrs;
+    cuda::DeviceTensor w_scales_f32;
+    cuda::Exl3GpuPtrs ptrs{};
 };
 
-Exl3Projection load_exl3(const CheckpointStore& store,
+void compute_projection_w_scales(Exl3Projection& proj,
+                                 int n,
+                                 cuda::DeviceBufferPool& pool,
+                                 cudaStream_t stream) {
+    proj.w_scales_f32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32,
+                                                     {static_cast<std::int64_t>(n)});
+    cuda::exl3_compute_w_scales_f32(proj.ptrs, proj.w_scales_f32.data_as<float>(), stream);
+    proj.ptrs.w_scales_f32 = proj.w_scales_f32.data_as<const float>();
+}
+
+void validate_exl3_header(const CheckpointStore& store,
                           const std::string& base,
                           int k,
                           int n,
-                          cuda::DeviceBufferPool& pool) {
+                          int& out_k2,
+                          int& out_tile_u16) {
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % 128) != 0) {
         throw std::runtime_error("EXL3 projection dimensions must be positive multiples of 128: " + base);
-    }
-
-    const std::string mul_key = base + ".mul1";
-    store.validate_tensor(mul_key, safetensors::DType::I32, {});
-    const auto mul_bytes = store.load_cpu(mul_key);
-    if (mul_bytes.size() != sizeof(std::uint32_t)) {
-        throw std::runtime_error("invalid EXL3 mul1 tensor size for " + base);
-    }
-    std::uint32_t mul = 0;
-    std::memcpy(&mul, mul_bytes.data(), sizeof(mul));
-    if (mul != cuda::kExl3Mul1Constant) {
-        throw std::runtime_error("unsupported EXL3 codebook for " + base);
-    }
-
-    const std::string trellis_key = base + ".trellis";
-    const auto& trellis_info = store.info(trellis_key);
-    if (trellis_info.dtype != safetensors::DType::I16 || trellis_info.shape.size() != 3 ||
-        trellis_info.shape[0] != static_cast<std::uint64_t>(k / 16) ||
-        trellis_info.shape[1] != static_cast<std::uint64_t>(n / 16)) {
-        throw std::runtime_error("invalid EXL3 trellis geometry for " + base);
-    }
-
-    const std::string suh_key = base + ".suh";
-    const std::string svh_key = base + ".svh";
-    validate_dtype_shape(store, suh_key, safetensors::DType::F16,
-                         {static_cast<std::uint64_t>(k)});
-    validate_dtype_shape(store, svh_key, safetensors::DType::F16,
-                         {static_cast<std::uint64_t>(n)});
-
-    Exl3Projection result;
-    result.trellis = store.load_device(trellis_key, pool);
-    result.suh = store.load_device(suh_key, pool);
-    result.svh = store.load_device(svh_key, pool);
-    result.ptrs = {result.trellis.data_as<const std::uint16_t>(), result.suh.data(),
-                   result.svh.data(), k, n,
-                   cuda::exl3_k2_from_tile_width(static_cast<int>(trellis_info.shape[2]))};
-    return result;
-}
-
-void validate_exl3_metadata(const CheckpointStore& store,
-                            const std::string& base,
-                            int k,
-                            int n) {
-    if ((k % 128) != 0 || (n % 128) != 0) {
-        throw std::runtime_error("unaligned tensor must remain unquantized: " + base);
     }
     const std::string mul_key = base + ".mul1";
     store.validate_tensor(mul_key, safetensors::DType::I32, {});
@@ -129,69 +125,365 @@ void validate_exl3_metadata(const CheckpointStore& store,
     if (t.dtype != safetensors::DType::I16 || t.shape.size() != 3 ||
         t.shape[0] != static_cast<std::uint64_t>(k / 16) ||
         t.shape[1] != static_cast<std::uint64_t>(n / 16)) {
-        throw std::runtime_error("invalid EXL3 trellis shape for " + base);
+        throw std::runtime_error("invalid EXL3 trellis geometry for " + base);
     }
     validate_dtype_shape(store, base + ".suh", safetensors::DType::F16,
                          {static_cast<std::uint64_t>(k)});
     validate_dtype_shape(store, base + ".svh", safetensors::DType::F16,
                          {static_cast<std::uint64_t>(n)});
-    (void)cuda::exl3_k2_from_tile_width(static_cast<int>(t.shape[2]));
+    out_tile_u16 = static_cast<int>(t.shape[2]);
+    out_k2 = cuda::exl3_k2_from_tile_width(out_tile_u16);
+}
+
+Exl3Projection load_exl3_full(const CheckpointStore& store,
+                              const std::string& base,
+                              int k,
+                              int n,
+                              cuda::DeviceBufferPool& pool,
+                              bool compute_scales,
+                              cudaStream_t stream) {
+    int k2 = 0;
+    int tile_u16 = 0;
+    validate_exl3_header(store, base, k, n, k2, tile_u16);
+    Exl3Projection result;
+    result.trellis = store.load_device(base + ".trellis", pool);
+    result.suh = store.load_device(base + ".suh", pool);
+    result.svh = store.load_device(base + ".svh", pool);
+    result.ptrs = {result.trellis.data_as<const std::uint16_t>(), result.suh.data(),
+                   result.svh.data(), k, n, k2};
+    if (compute_scales) {
+        compute_projection_w_scales(result, n, pool, stream);
+    }
+    return result;
+}
+
+Exl3Projection load_exl3_input_shard(const CheckpointStore& store,
+                                     const std::string& base,
+                                     int full_k,
+                                     int n,
+                                     int rank,
+                                     cuda::DeviceBufferPool& pool,
+                                     bool compute_scales,
+                                     cudaStream_t stream) {
+    int k2 = 0;
+    int tile_u16 = 0;
+    validate_exl3_header(store, base, full_k, n, k2, tile_u16);
+    const int shard_k = full_k / 2;
+    const int k_offset = rank * shard_k;
+    if ((shard_k % 128) != 0) {
+        throw std::runtime_error("TP=2 InputK shard must align to 128: " + base);
+    }
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(n / 16) * static_cast<std::size_t>(tile_u16) * sizeof(std::uint16_t);
+    const std::size_t trellis_bytes = static_cast<std::size_t>(shard_k / 16) * row_bytes;
+    const std::uint64_t trellis_off = static_cast<std::uint64_t>(k_offset / 16) * row_bytes;
+
+    Exl3Projection result;
+    result.trellis = store.load_device_range(
+        base + ".trellis", safetensors::DType::I16,
+        {shard_k / 16, n / 16, tile_u16}, trellis_off, trellis_bytes, pool);
+    result.suh = store.load_device_range(
+        base + ".suh", safetensors::DType::F16,
+        {shard_k}, static_cast<std::uint64_t>(k_offset) * sizeof(std::uint16_t),
+        static_cast<std::size_t>(shard_k) * sizeof(std::uint16_t), pool);
+    result.svh = store.load_device(base + ".svh", pool);
+    result.ptrs = {result.trellis.data_as<const std::uint16_t>(), result.suh.data(),
+                   result.svh.data(), shard_k, n, k2};
+    if (compute_scales) {
+        compute_projection_w_scales(result, n, pool, stream);
+    }
+    return result;
+}
+
+std::array<Exl3Projection, 2> load_exl3_output_shards_pair(
+    const CheckpointStore& store,
+    const std::string& base,
+    int k,
+    int full_n,
+    const std::array<int, 2>& devices,
+    const std::array<cuda::DeviceBufferPool*, 2>& pools,
+    const std::array<cudaStream_t, 2>& streams,
+    bool compute_scales) {
+    int k2 = 0;
+    int tile_u16 = 0;
+    validate_exl3_header(store, base, k, full_n, k2, tile_u16);
+    const int shard_n = full_n / 2;
+    if ((shard_n % 128) != 0) {
+        throw std::runtime_error("TP=2 OutputN shard must align to 128: " + base);
+    }
+    const auto trellis_cpu = store.load_cpu(base + ".trellis");
+    const int k_tiles = k / 16;
+    const int full_n_tiles = full_n / 16;
+    const int shard_n_tiles = shard_n / 16;
+    const std::size_t tile_bytes = static_cast<std::size_t>(tile_u16) * sizeof(std::uint16_t);
+    const std::size_t src_pitch = static_cast<std::size_t>(full_n_tiles) * tile_bytes;
+    const std::size_t dst_pitch = static_cast<std::size_t>(shard_n_tiles) * tile_bytes;
+
+    std::array<Exl3Projection, 2> res;
+    for (int rank = 0; rank < 2; ++rank) {
+        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
+        auto& pool = *pools[static_cast<std::size_t>(rank)];
+        const cudaStream_t stream = streams[static_cast<std::size_t>(rank)];
+        auto& out = res[static_cast<std::size_t>(rank)];
+        out.trellis = cuda::DeviceTensor::allocate(pool, safetensors::DType::I16,
+                                                   {k_tiles, shard_n_tiles, tile_u16});
+        const std::byte* src_ptr =
+            trellis_cpu.data() + static_cast<std::size_t>(rank) * dst_pitch;
+        cuda::cuda_check(cudaMemcpy2DAsync(out.trellis.data(), dst_pitch, src_ptr, src_pitch,
+                                           dst_pitch, static_cast<std::size_t>(k_tiles),
+                                           cudaMemcpyHostToDevice, stream),
+                         "upload TP=2 OutputN trellis shard");
+        out.suh = store.load_device(base + ".suh", pool);
+        out.svh = store.load_device_range(
+            base + ".svh", safetensors::DType::F16, {shard_n},
+            static_cast<std::uint64_t>(rank * shard_n) * sizeof(std::uint16_t),
+            static_cast<std::size_t>(shard_n) * sizeof(std::uint16_t), pool);
+        out.ptrs = {out.trellis.data_as<const std::uint16_t>(), out.suh.data(),
+                    out.svh.data(), k, shard_n, k2};
+        if (compute_scales) {
+            compute_projection_w_scales(out, shard_n, pool, stream);
+        }
+        cuda::cuda_check(cudaStreamSynchronize(stream), "sync TP=2 OutputN shard upload");
+    }
+    return res;
+}
+
+std::array<Exl3Projection, 2> load_exl3_qkv_shards_pair(
+    const CheckpointStore& store,
+    const std::string& base,
+    int k,
+    const std::array<int, 2>& devices,
+    const std::array<cuda::DeviceBufferPool*, 2>& pools,
+    const std::array<cudaStream_t, 2>& streams,
+    bool compute_scales) {
+    int k2 = 0;
+    int tile_u16 = 0;
+    validate_exl3_header(store, base, k, kGdnConvDim, k2, tile_u16);
+    const int shard_n = kGdnConvDim / 2;  // 5120
+    const int k_tiles = k / 16;
+    const int full_n_tiles = kGdnConvDim / 16;  // 640
+    const int shard_n_tiles = shard_n / 16;     // 320
+    const std::size_t tile_bytes = static_cast<std::size_t>(tile_u16) * sizeof(std::uint16_t);
+    const std::size_t src_pitch = static_cast<std::size_t>(full_n_tiles) * tile_bytes;
+    const std::size_t dst_pitch = static_cast<std::size_t>(shard_n_tiles) * tile_bytes;
+
+    const auto trellis_cpu = store.load_cpu(base + ".trellis");
+    const auto svh_cpu = store.load_cpu(base + ".svh");
+    const int q_shard = kGdnKeyDim / 2;      // 1024 (64 N-tiles)
+    const int k_shard = kGdnKeyDim / 2;      // 1024 (64 N-tiles)
+    const int v_shard = kGdnValueDim / 2;    // 3072 (192 N-tiles)
+    const int q_tiles = q_shard / 16;        // 64
+    const int k_slice_tiles = k_shard / 16;  // 64
+    const int v_tiles = v_shard / 16;        // 192
+    const int k_tile_off = kGdnKeyDim / 16;  // 128
+    const int v_tile_off = (2 * kGdnKeyDim) / 16;  // 256
+
+    std::array<Exl3Projection, 2> res;
+    std::vector<std::byte> svh_stage(static_cast<std::size_t>(shard_n) * sizeof(std::uint16_t));
+    for (int rank = 0; rank < 2; ++rank) {
+        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
+        auto& pool = *pools[static_cast<std::size_t>(rank)];
+        const cudaStream_t stream = streams[static_cast<std::size_t>(rank)];
+        auto& out = res[static_cast<std::size_t>(rank)];
+        out.trellis = cuda::DeviceTensor::allocate(pool, safetensors::DType::I16,
+                                                   {k_tiles, shard_n_tiles, tile_u16});
+        auto* dst_ptr = static_cast<std::byte*>(out.trellis.data());
+        const auto copy_slice = [&](int src_n_tile, int dst_n_tile, int count_tiles) {
+            cuda::cuda_check(cudaMemcpy2DAsync(
+                dst_ptr + static_cast<std::size_t>(dst_n_tile) * tile_bytes,
+                dst_pitch,
+                trellis_cpu.data() + static_cast<std::size_t>(src_n_tile) * tile_bytes,
+                src_pitch,
+                static_cast<std::size_t>(count_tiles) * tile_bytes,
+                static_cast<std::size_t>(k_tiles),
+                cudaMemcpyHostToDevice,
+                stream),
+                "upload TP=2 in_proj_qkv trellis shard");
+        };
+        copy_slice(rank * q_tiles, 0, q_tiles);
+        copy_slice(k_tile_off + rank * k_slice_tiles, q_tiles, k_slice_tiles);
+        copy_slice(v_tile_off + rank * v_tiles, q_tiles + k_slice_tiles, v_tiles);
+
+        out.suh = store.load_device(base + ".suh", pool);
+        std::memcpy(svh_stage.data(),
+                    svh_cpu.data() + static_cast<std::size_t>(rank * q_shard) * 2,
+                    static_cast<std::size_t>(q_shard) * 2);
+        std::memcpy(svh_stage.data() + static_cast<std::size_t>(q_shard) * 2,
+                    svh_cpu.data() + static_cast<std::size_t>(kGdnKeyDim + rank * k_shard) * 2,
+                    static_cast<std::size_t>(k_shard) * 2);
+        std::memcpy(svh_stage.data() + static_cast<std::size_t>(q_shard + k_shard) * 2,
+                    svh_cpu.data() + static_cast<std::size_t>(2 * kGdnKeyDim + rank * v_shard) * 2,
+                    static_cast<std::size_t>(v_shard) * 2);
+        out.svh = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {shard_n});
+        cuda::cuda_check(cudaMemcpyAsync(out.svh.data(), svh_stage.data(), svh_stage.size(),
+                                         cudaMemcpyHostToDevice, stream),
+                         "upload TP=2 in_proj_qkv svh shard");
+        out.ptrs = {out.trellis.data_as<const std::uint16_t>(), out.suh.data(),
+                    out.svh.data(), k, shard_n, k2};
+        if (compute_scales) {
+            compute_projection_w_scales(out, shard_n, pool, stream);
+        }
+        cuda::cuda_check(cudaStreamSynchronize(stream), "sync TP=2 qkv shard upload");
+    }
+    return res;
+}
+
+std::array<cuda::DeviceTensor, 2> load_conv1d_qkv_shards_pair(
+    const CheckpointStore& store,
+    const std::string& key,
+    int kernel_dim,
+    const std::array<int, 2>& devices,
+    const std::array<cuda::DeviceBufferPool*, 2>& pools) {
+    validate_dtype_shape(store, key, safetensors::DType::BF16,
+                         {kGdnConvDim, 1, static_cast<std::uint64_t>(kernel_dim)});
+    const auto full_cpu = store.load_cpu(key);
+    const std::size_t ch_bytes = static_cast<std::size_t>(kernel_dim) * sizeof(std::uint16_t);
+    const int shard_ch = kGdnConvDim / 2;
+    const int q_shard = kGdnKeyDim / 2;
+    const int k_shard = kGdnKeyDim / 2;
+    const int v_shard = kGdnValueDim / 2;
+    std::vector<std::byte> stage(static_cast<std::size_t>(shard_ch) * ch_bytes);
+
+    std::array<cuda::DeviceTensor, 2> out;
+    for (int rank = 0; rank < 2; ++rank) {
+        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
+        std::memcpy(stage.data(),
+                    full_cpu.data() + static_cast<std::size_t>(rank * q_shard) * ch_bytes,
+                    static_cast<std::size_t>(q_shard) * ch_bytes);
+        std::memcpy(stage.data() + static_cast<std::size_t>(q_shard) * ch_bytes,
+                    full_cpu.data() + static_cast<std::size_t>(kGdnKeyDim + rank * k_shard) * ch_bytes,
+                    static_cast<std::size_t>(k_shard) * ch_bytes);
+        std::memcpy(stage.data() + static_cast<std::size_t>(q_shard + k_shard) * ch_bytes,
+                    full_cpu.data() + static_cast<std::size_t>(2 * kGdnKeyDim + rank * v_shard) * ch_bytes,
+                    static_cast<std::size_t>(v_shard) * ch_bytes);
+        auto& dst = out[static_cast<std::size_t>(rank)];
+        dst = cuda::DeviceTensor::allocate(
+            *pools[static_cast<std::size_t>(rank)], safetensors::DType::BF16,
+            {shard_ch, 1, kernel_dim});
+        cuda::cuda_check(cudaMemcpy(dst.data(), stage.data(), stage.size(), cudaMemcpyHostToDevice),
+                         "upload TP=2 conv1d shard");
+    }
+    return out;
+}
+
+void validate_exl3_metadata(const CheckpointStore& store,
+                            const std::string& base,
+                            int k,
+                            int n) {
+    int k2 = 0;
+    int tile_u16 = 0;
+    validate_exl3_header(store, base, k, n, k2, tile_u16);
 }
 
 void append_projection_sizes(const CheckpointStore& store,
                              const std::string& base,
+                             int n,
+                             int tp_div,
+                             bool include_w_scales,
                              std::vector<std::size_t>& sizes) {
     for (const char* suffix : {".trellis", ".suh", ".svh"}) {
-        sizes.push_back(static_cast<std::size_t>(store.info(base + suffix).byte_size));
+        const auto byte_size = static_cast<std::size_t>(store.info(base + suffix).byte_size);
+        sizes.push_back((tp_div == 2 && (std::string_view(suffix) == ".trellis")) ? byte_size / 2 : byte_size);
     }
+    if (include_w_scales) {
+        sizes.push_back(static_cast<std::size_t>(n / tp_div) * sizeof(float));
+    }
+}
+
+void append_tp2_proj_sizes(const CheckpointStore& store,
+                           const std::string& base,
+                           int k,
+                           int n,
+                           bool shard_n,
+                           bool include_w_scales,
+                           std::vector<std::size_t>& sizes) {
+    const auto trellis_bytes = static_cast<std::size_t>(store.info(base + ".trellis").byte_size);
+    const auto suh_bytes = static_cast<std::size_t>(store.info(base + ".suh").byte_size);
+    const auto svh_bytes = static_cast<std::size_t>(store.info(base + ".svh").byte_size);
+    sizes.push_back(trellis_bytes / 2);
+    sizes.push_back(shard_n ? suh_bytes : suh_bytes / 2);
+    sizes.push_back(shard_n ? svh_bytes / 2 : svh_bytes);
+    if (include_w_scales) {
+        sizes.push_back(static_cast<std::size_t>(shard_n ? n / 2 : n) * sizeof(float));
+    }
+    (void)k;
 }
 
 void append_layer_sizes(const CheckpointStore& store,
                         const Qwen35DenseTextConfig& cfg,
                         int layer,
+                        bool tp2,
+                        bool w6a8_otf,
                         std::vector<std::size_t>& sizes) {
-    const auto add_raw = [&](const std::string& key) {
-        sizes.push_back(static_cast<std::size_t>(store.info(key).byte_size));
+    const auto add_raw = [&](const std::string& key, int div = 1) {
+        sizes.push_back(static_cast<std::size_t>(store.info(key).byte_size) / static_cast<std::size_t>(div));
     };
+    const int H = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
     if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-        for (const char* p : {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
-                              "linear_attn.out_proj"}) {
-            append_projection_sizes(store, layer_key(layer, p), sizes);
+        if (tp2) {
+            append_tp2_proj_sizes(store, layer_key(layer, "linear_attn.in_proj_qkv"), H, kGdnConvDim, true, w6a8_otf, sizes);
+            append_tp2_proj_sizes(store, layer_key(layer, "linear_attn.in_proj_z"), H, kGdnValueDim, true, w6a8_otf, sizes);
+            append_tp2_proj_sizes(store, layer_key(layer, "linear_attn.out_proj"), kGdnValueDim, H, false, w6a8_otf, sizes);
+            add_raw(layer_key(layer, "linear_attn.in_proj_a.weight"), 2);
+            add_raw(layer_key(layer, "linear_attn.in_proj_b.weight"), 2);
+            add_raw(layer_key(layer, "linear_attn.conv1d.weight"), 2);
+            add_raw(layer_key(layer, "linear_attn.A_log"), 2);
+            add_raw(layer_key(layer, "linear_attn.dt_bias"), 2);
+        } else {
+            append_projection_sizes(store, layer_key(layer, "linear_attn.in_proj_qkv"), kGdnConvDim, 1, w6a8_otf, sizes);
+            append_projection_sizes(store, layer_key(layer, "linear_attn.in_proj_z"), kGdnValueDim, 1, w6a8_otf, sizes);
+            append_projection_sizes(store, layer_key(layer, "linear_attn.out_proj"), H, 1, w6a8_otf, sizes);
+            add_raw(layer_key(layer, "linear_attn.in_proj_a.weight"));
+            add_raw(layer_key(layer, "linear_attn.in_proj_b.weight"));
+            add_raw(layer_key(layer, "linear_attn.conv1d.weight"));
+            add_raw(layer_key(layer, "linear_attn.A_log"));
+            add_raw(layer_key(layer, "linear_attn.dt_bias"));
         }
-        add_raw(layer_key(layer, "linear_attn.in_proj_a.weight"));
-        add_raw(layer_key(layer, "linear_attn.in_proj_b.weight"));
-        add_raw(layer_key(layer, "linear_attn.conv1d.weight"));
-        add_raw(layer_key(layer, "linear_attn.A_log"));
-        add_raw(layer_key(layer, "linear_attn.dt_bias"));
         add_raw(layer_key(layer, "linear_attn.norm.weight"));
     } else {
-        for (const char* p : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
-                              "self_attn.o_proj"}) {
-            append_projection_sizes(store, layer_key(layer, p), sizes);
+        const int Q2 = cfg.num_attention_heads * 2 * cfg.head_dim;
+        const int KV = cfg.num_key_value_heads * cfg.head_dim;
+        if (tp2) {
+            append_tp2_proj_sizes(store, layer_key(layer, "self_attn.q_proj"), H, Q2, true, w6a8_otf, sizes);
+            append_tp2_proj_sizes(store, layer_key(layer, "self_attn.k_proj"), H, KV, true, w6a8_otf, sizes);
+            append_tp2_proj_sizes(store, layer_key(layer, "self_attn.v_proj"), H, KV, true, w6a8_otf, sizes);
+            append_tp2_proj_sizes(store, layer_key(layer, "self_attn.o_proj"), Q2 / 2, H, false, w6a8_otf, sizes);
+        } else {
+            append_projection_sizes(store, layer_key(layer, "self_attn.q_proj"), Q2, 1, w6a8_otf, sizes);
+            append_projection_sizes(store, layer_key(layer, "self_attn.k_proj"), KV, 1, w6a8_otf, sizes);
+            append_projection_sizes(store, layer_key(layer, "self_attn.v_proj"), KV, 1, w6a8_otf, sizes);
+            append_projection_sizes(store, layer_key(layer, "self_attn.o_proj"), H, 1, w6a8_otf, sizes);
         }
         add_raw(layer_key(layer, "self_attn.q_norm.weight"));
         add_raw(layer_key(layer, "self_attn.k_norm.weight"));
     }
-    for (const char* p : {"mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"}) {
-        append_projection_sizes(store, layer_key(layer, p), sizes);
+    if (tp2) {
+        append_tp2_proj_sizes(store, layer_key(layer, "mlp.gate_proj"), H, I, true, w6a8_otf, sizes);
+        append_tp2_proj_sizes(store, layer_key(layer, "mlp.up_proj"), H, I, true, w6a8_otf, sizes);
+        append_tp2_proj_sizes(store, layer_key(layer, "mlp.down_proj"), I, H, false, w6a8_otf, sizes);
+    } else {
+        append_projection_sizes(store, layer_key(layer, "mlp.gate_proj"), I, 1, w6a8_otf, sizes);
+        append_projection_sizes(store, layer_key(layer, "mlp.up_proj"), I, 1, w6a8_otf, sizes);
+        append_projection_sizes(store, layer_key(layer, "mlp.down_proj"), H, 1, w6a8_otf, sizes);
     }
     add_raw(layer_key(layer, "input_layernorm.weight"));
     add_raw(layer_key(layer, "post_attention_layernorm.weight"));
 }
 
-std::vector<std::size_t> layer_pool_capacities(const CheckpointStore& store,
-                                               const Qwen35DenseTextConfig& cfg) {
+std::vector<std::size_t> single_gpu_layer_pool_capacities(const CheckpointStore& store,
+                                                          const Qwen35DenseTextConfig& cfg,
+                                                          bool w6a8_otf) {
     std::vector<std::vector<std::size_t>> layer_sizes;
     layer_sizes.reserve(static_cast<std::size_t>(cfg.num_hidden_layers));
     std::size_t max_count = 0;
     for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
         layer_sizes.emplace_back();
-        append_layer_sizes(store, cfg, layer, layer_sizes.back());
+        append_layer_sizes(store, cfg, layer, false, w6a8_otf, layer_sizes.back());
         auto& sizes = layer_sizes.back();
         std::sort(sizes.begin(), sizes.end(), std::greater<>());
         max_count = std::max(max_count, sizes.size());
     }
-
     std::vector<std::size_t> capacities(max_count, 0);
     for (const auto& sizes : layer_sizes) {
         for (std::size_t i = 0; i < sizes.size(); ++i) {
@@ -251,60 +543,163 @@ cuda::DeviceTensor load_bf16(const CheckpointStore& store,
     return store.load_device(key, pool);
 }
 
-cuda::DeviceTensor load_ab(const CheckpointStore& store,
-                           const std::string& key,
-                           std::initializer_list<std::uint64_t> shape,
-                           cuda::DeviceBufferPool& pool) {
+cuda::DeviceTensor load_ab_range(const CheckpointStore& store,
+                                 const std::string& key,
+                                 std::initializer_list<std::uint64_t> full_shape,
+                                 int rows,
+                                 int cols,
+                                 int row_offset,
+                                 cuda::DeviceBufferPool& pool) {
     const auto& info = store.info(key);
-    if (info.dtype == safetensors::DType::F16) {
-        store.validate_tensor(key, safetensors::DType::F16, shape);
-    } else if (info.dtype == safetensors::DType::BF16) {
-        store.validate_tensor(key, safetensors::DType::BF16, shape);
-    } else {
+    if (info.dtype != safetensors::DType::F16 && info.dtype != safetensors::DType::BF16) {
         throw std::runtime_error("GDN in_proj_a/b must be F16 or BF16: " + key);
     }
-    return store.load_device(key, pool);
+    store.validate_tensor(key, info.dtype, full_shape);
+    const std::size_t off = static_cast<std::size_t>(row_offset) * cols * sizeof(std::uint16_t);
+    const std::size_t bytes = static_cast<std::size_t>(rows) * cols * sizeof(std::uint16_t);
+    return store.load_device_range(key, info.dtype, {rows, cols}, off, bytes, pool);
 }
 
-LayerWeights load_layer(const CheckpointStore& store,
-                        const Qwen35DenseTextConfig& cfg,
-                        int layer,
-                        cuda::DeviceBufferPool& pool) {
+LayerWeights load_layer_single(const CheckpointStore& store,
+                               const Qwen35DenseTextConfig& cfg,
+                               int layer,
+                               cuda::DeviceBufferPool& pool,
+                               bool compute_w_scales,
+                               cudaStream_t stream) {
     const int H = cfg.hidden_size;
     const int I = cfg.intermediate_size;
     LayerWeights w;
     if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-        w.qkv = load_exl3(store, layer_key(layer, "linear_attn.in_proj_qkv"), H, kGdnConvDim, pool);
-        w.z = load_exl3(store, layer_key(layer, "linear_attn.in_proj_z"), H, kGdnValueDim, pool);
-        w.gdn_out = load_exl3(store, layer_key(layer, "linear_attn.out_proj"), kGdnValueDim, H, pool);
-        w.in_proj_a = load_ab(store, layer_key(layer, "linear_attn.in_proj_a.weight"),
-                              {kGdnHeads, static_cast<std::uint64_t>(H)}, pool);
-        w.in_proj_b = load_ab(store, layer_key(layer, "linear_attn.in_proj_b.weight"),
-                              {kGdnHeads, static_cast<std::uint64_t>(H)}, pool);
+        w.qkv = load_exl3_full(store, layer_key(layer, "linear_attn.in_proj_qkv"), H, kGdnConvDim, pool, compute_w_scales, stream);
+        w.z = load_exl3_full(store, layer_key(layer, "linear_attn.in_proj_z"), H, kGdnValueDim, pool, compute_w_scales, stream);
+        w.gdn_out = load_exl3_full(store, layer_key(layer, "linear_attn.out_proj"), kGdnValueDim, H, pool, compute_w_scales, stream);
+        w.in_proj_a = load_ab_range(store, layer_key(layer, "linear_attn.in_proj_a.weight"),
+                                    {kGdnHeads, static_cast<std::uint64_t>(H)}, kGdnHeads, H, 0, pool);
+        w.in_proj_b = load_ab_range(store, layer_key(layer, "linear_attn.in_proj_b.weight"),
+                                    {kGdnHeads, static_cast<std::uint64_t>(H)}, kGdnHeads, H, 0, pool);
         w.conv1d = load_bf16(store, layer_key(layer, "linear_attn.conv1d.weight"),
                              {kGdnConvDim, 1, static_cast<std::uint64_t>(cfg.linear_conv_kernel_dim)}, pool);
         w.a_log = load_bf16(store, layer_key(layer, "linear_attn.A_log"), {kGdnHeads}, pool);
         w.dt_bias = load_bf16(store, layer_key(layer, "linear_attn.dt_bias"), {kGdnHeads}, pool);
         w.gdn_norm = load_bf16(store, layer_key(layer, "linear_attn.norm.weight"), {kGdnHeadDim}, pool);
     } else {
-        w.q = load_exl3(store, layer_key(layer, "self_attn.q_proj"), H,
-                        cfg.num_attention_heads * 2 * cfg.head_dim, pool);
-        w.k = load_exl3(store, layer_key(layer, "self_attn.k_proj"), H,
-                        cfg.num_key_value_heads * cfg.head_dim, pool);
-        w.v = load_exl3(store, layer_key(layer, "self_attn.v_proj"), H,
-                        cfg.num_key_value_heads * cfg.head_dim, pool);
-        w.attn_out = load_exl3(store, layer_key(layer, "self_attn.o_proj"),
-                               cfg.num_attention_heads * cfg.head_dim, H, pool);
+        w.q = load_exl3_full(store, layer_key(layer, "self_attn.q_proj"), H,
+                             cfg.num_attention_heads * 2 * cfg.head_dim, pool, compute_w_scales, stream);
+        w.k = load_exl3_full(store, layer_key(layer, "self_attn.k_proj"), H,
+                             cfg.num_key_value_heads * cfg.head_dim, pool, compute_w_scales, stream);
+        w.v = load_exl3_full(store, layer_key(layer, "self_attn.v_proj"), H,
+                             cfg.num_key_value_heads * cfg.head_dim, pool, compute_w_scales, stream);
+        w.attn_out = load_exl3_full(store, layer_key(layer, "self_attn.o_proj"),
+                                    cfg.num_attention_heads * cfg.head_dim, H, pool, compute_w_scales, stream);
         w.q_norm = load_bf16(store, layer_key(layer, "self_attn.q_norm.weight"),
                              {static_cast<std::uint64_t>(cfg.head_dim)}, pool);
         w.k_norm = load_bf16(store, layer_key(layer, "self_attn.k_norm.weight"),
                              {static_cast<std::uint64_t>(cfg.head_dim)}, pool);
     }
-    w.mlp_gate = load_exl3(store, layer_key(layer, "mlp.gate_proj"), H, I, pool);
-    w.mlp_up = load_exl3(store, layer_key(layer, "mlp.up_proj"), H, I, pool);
-    w.mlp_down = load_exl3(store, layer_key(layer, "mlp.down_proj"), I, H, pool);
+    w.mlp_gate = load_exl3_full(store, layer_key(layer, "mlp.gate_proj"), H, I, pool, compute_w_scales, stream);
+    w.mlp_up = load_exl3_full(store, layer_key(layer, "mlp.up_proj"), H, I, pool, compute_w_scales, stream);
+    w.mlp_down = load_exl3_full(store, layer_key(layer, "mlp.down_proj"), I, H, pool, compute_w_scales, stream);
     w.input_norm = load_bf16(store, layer_key(layer, "input_layernorm.weight"), {static_cast<std::uint64_t>(H)}, pool);
     w.post_norm = load_bf16(store, layer_key(layer, "post_attention_layernorm.weight"), {static_cast<std::uint64_t>(H)}, pool);
+    return w;
+}
+
+std::array<LayerWeights, 2> load_layer_tp2(
+    const CheckpointStore& store,
+    const Qwen35DenseTextConfig& cfg,
+    int layer,
+    const std::array<int, 2>& devices,
+    const std::array<cuda::DeviceBufferPool*, 2>& pools,
+    const std::array<cudaStream_t, 2>& streams,
+    bool compute_w_scales) {
+    const int H = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    std::array<LayerWeights, 2> w;
+
+    auto assign_pair = [&](auto member_ptr, std::array<Exl3Projection, 2>&& pair) {
+        w[0].*member_ptr = std::move(pair[0]);
+        w[1].*member_ptr = std::move(pair[1]);
+    };
+
+    if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
+        assign_pair(&LayerWeights::qkv,
+                    load_exl3_qkv_shards_pair(store, layer_key(layer, "linear_attn.in_proj_qkv"),
+                                              H, devices, pools, streams, compute_w_scales));
+        assign_pair(&LayerWeights::z,
+                    load_exl3_output_shards_pair(store, layer_key(layer, "linear_attn.in_proj_z"),
+                                                 H, kGdnValueDim, devices, pools, streams, compute_w_scales));
+        auto conv_pair = load_conv1d_qkv_shards_pair(
+            store, layer_key(layer, "linear_attn.conv1d.weight"),
+            cfg.linear_conv_kernel_dim, devices, pools);
+        for (int rank = 0; rank < 2; ++rank) {
+            cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
+            auto& pool = *pools[static_cast<std::size_t>(rank)];
+            const cudaStream_t s = streams[static_cast<std::size_t>(rank)];
+            const int heads_r = kGdnHeads / 2;
+            w[static_cast<std::size_t>(rank)].gdn_out = load_exl3_input_shard(
+                store, layer_key(layer, "linear_attn.out_proj"), kGdnValueDim, H, rank, pool, compute_w_scales, s);
+            w[static_cast<std::size_t>(rank)].in_proj_a = load_ab_range(
+                store, layer_key(layer, "linear_attn.in_proj_a.weight"),
+                {kGdnHeads, static_cast<std::uint64_t>(H)}, heads_r, H, rank * heads_r, pool);
+            w[static_cast<std::size_t>(rank)].in_proj_b = load_ab_range(
+                store, layer_key(layer, "linear_attn.in_proj_b.weight"),
+                {kGdnHeads, static_cast<std::uint64_t>(H)}, heads_r, H, rank * heads_r, pool);
+            w[static_cast<std::size_t>(rank)].conv1d = std::move(conv_pair[static_cast<std::size_t>(rank)]);
+            w[static_cast<std::size_t>(rank)].a_log = store.load_device_range(
+                layer_key(layer, "linear_attn.A_log"), safetensors::DType::BF16, {heads_r},
+                static_cast<std::uint64_t>(rank * heads_r) * sizeof(std::uint16_t),
+                static_cast<std::size_t>(heads_r) * sizeof(std::uint16_t), pool);
+            w[static_cast<std::size_t>(rank)].dt_bias = store.load_device_range(
+                layer_key(layer, "linear_attn.dt_bias"), safetensors::DType::BF16, {heads_r},
+                static_cast<std::uint64_t>(rank * heads_r) * sizeof(std::uint16_t),
+                static_cast<std::size_t>(heads_r) * sizeof(std::uint16_t), pool);
+            w[static_cast<std::size_t>(rank)].gdn_norm = load_bf16(
+                store, layer_key(layer, "linear_attn.norm.weight"), {kGdnHeadDim}, pool);
+        }
+    } else {
+        const int Q2 = cfg.num_attention_heads * 2 * cfg.head_dim;
+        const int KV = cfg.num_key_value_heads * cfg.head_dim;
+        assign_pair(&LayerWeights::q,
+                    load_exl3_output_shards_pair(store, layer_key(layer, "self_attn.q_proj"),
+                                                 H, Q2, devices, pools, streams, compute_w_scales));
+        assign_pair(&LayerWeights::k,
+                    load_exl3_output_shards_pair(store, layer_key(layer, "self_attn.k_proj"),
+                                                 H, KV, devices, pools, streams, compute_w_scales));
+        assign_pair(&LayerWeights::v,
+                    load_exl3_output_shards_pair(store, layer_key(layer, "self_attn.v_proj"),
+                                                 H, KV, devices, pools, streams, compute_w_scales));
+        for (int rank = 0; rank < 2; ++rank) {
+            cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
+            auto& pool = *pools[static_cast<std::size_t>(rank)];
+            const cudaStream_t s = streams[static_cast<std::size_t>(rank)];
+            w[static_cast<std::size_t>(rank)].attn_out = load_exl3_input_shard(
+                store, layer_key(layer, "self_attn.o_proj"), Q2 / 2, H, rank, pool, compute_w_scales, s);
+            w[static_cast<std::size_t>(rank)].q_norm = load_bf16(
+                store, layer_key(layer, "self_attn.q_norm.weight"),
+                {static_cast<std::uint64_t>(cfg.head_dim)}, pool);
+            w[static_cast<std::size_t>(rank)].k_norm = load_bf16(
+                store, layer_key(layer, "self_attn.k_norm.weight"),
+                {static_cast<std::uint64_t>(cfg.head_dim)}, pool);
+        }
+    }
+
+    assign_pair(&LayerWeights::mlp_gate,
+                load_exl3_output_shards_pair(store, layer_key(layer, "mlp.gate_proj"),
+                                             H, I, devices, pools, streams, compute_w_scales));
+    assign_pair(&LayerWeights::mlp_up,
+                load_exl3_output_shards_pair(store, layer_key(layer, "mlp.up_proj"),
+                                             H, I, devices, pools, streams, compute_w_scales));
+    for (int rank = 0; rank < 2; ++rank) {
+        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
+        auto& pool = *pools[static_cast<std::size_t>(rank)];
+        const cudaStream_t s = streams[static_cast<std::size_t>(rank)];
+        w[static_cast<std::size_t>(rank)].mlp_down = load_exl3_input_shard(
+            store, layer_key(layer, "mlp.down_proj"), I, H, rank, pool, compute_w_scales, s);
+        w[static_cast<std::size_t>(rank)].input_norm = load_bf16(
+            store, layer_key(layer, "input_layernorm.weight"), {static_cast<std::uint64_t>(H)}, pool);
+        w[static_cast<std::size_t>(rank)].post_norm = load_bf16(
+            store, layer_key(layer, "post_attention_layernorm.weight"), {static_cast<std::uint64_t>(H)}, pool);
+    }
     return w;
 }
 
@@ -360,23 +755,19 @@ void validate_checkpoint(const CheckpointStore& store, const Qwen35DenseTextConf
     }
 }
 
-}  // namespace
-
-struct Qwen35DenseTextModel::Impl {
-    explicit Impl(const Qwen35DenseTextModelConfig& cfg)
-        : gemm(cfg.device_id, kGemmWorkspaceBytes) {}
-
-    std::unique_ptr<CheckpointStore> store;
+struct RankRuntime {
+    int device_id = 0;
+    bool active = false;
+    cudaStream_t stream = nullptr;
     std::unique_ptr<cuda::DeviceBufferPool> model_pool;
     std::unique_ptr<cuda::DeviceBufferPool> layer_pool;
     std::unique_ptr<cuda::DeviceBufferPool> scratch_pool;
-    std::unique_ptr<cuda::DeviceBufferPool> state_pool;
-    cuda::CublasBf16Gemm gemm;
-    bool loaded = false;
+    std::unique_ptr<cuda::CublasBf16Gemm> gemm;
 
     cuda::DeviceTensor embedding;
     cuda::DeviceTensor final_norm;
     Exl3Projection lm_head;
+    std::vector<LayerWeights> resident_layers;
 
     cuda::DeviceTensor ids;
     cuda::DeviceTensor x;
@@ -385,6 +776,9 @@ struct Qwen35DenseTextModel::Impl {
     cuda::DeviceTensor branch;
     cuda::DeviceTensor linear_a_had;
     cuda::DeviceTensor split_c;
+    cuda::DeviceTensor w6a8_a_had_i8;
+    cuda::DeviceTensor w6a8_act_scales_f32;
+    cuda::DeviceTensor w6a8_split_c_i32;
     cuda::DeviceTensor input_f16;
     cuda::DeviceTensor a_f16;
     cuda::DeviceTensor b_f16;
@@ -414,16 +808,146 @@ struct Qwen35DenseTextModel::Impl {
     cuda::DeviceTensor attention_split_lse;
     cuda::DeviceTensor k_step;
     cuda::DeviceTensor v_step;
+    cuda::DeviceTensor lm_head_logits_shard;
+    cuda::DeviceTensor lm_head_logits_full_peer;
+    cuda::DeviceTensor sage_i8_q;
+    cuda::DeviceTensor sage_i8_q_scales;
+    cuda::DeviceTensor sage_i8_k;
+    cuda::DeviceTensor sage_i8_k_scales;
+    cuda::DeviceTensor sage_i8_k_mean;
+    cuda::DeviceTensor sage_i8_k_mean_partial;
+
+    void init_stream() {
+        if (!stream) {
+            cuda::DeviceGuard guard(device_id);
+            cuda::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                             "create Qwen35 rank stream");
+        }
+    }
+
+    ~RankRuntime() {
+        // Release DeviceTensors and pools before destroying stream and device context.
+        resident_layers.clear();
+        lm_head = {};
+        embedding = {};
+        final_norm = {};
+        ids = {};
+        x = {};
+        residual = {};
+        normalized = {};
+        branch = {};
+        linear_a_had = {};
+        split_c = {};
+        w6a8_a_had_i8 = {};
+        w6a8_act_scales_f32 = {};
+        w6a8_split_c_i32 = {};
+        input_f16 = {};
+        a_f16 = {};
+        b_f16 = {};
+        a_bf16 = {};
+        b_bf16 = {};
+        qkv = {};
+        z = {};
+        q = {};
+        k = {};
+        v = {};
+        beta = {};
+        g = {};
+        core = {};
+        gated = {};
+        q_raw = {};
+        k_raw = {};
+        v_raw = {};
+        q_states = {};
+        gate_states = {};
+        attn_out = {};
+        mlp_gate = {};
+        mlp_up = {};
+        mlp_mid = {};
+        pos_cos = {};
+        pos_sin = {};
+        attention_split_output = {};
+        attention_split_lse = {};
+        k_step = {};
+        v_step = {};
+        lm_head_logits_shard = {};
+        lm_head_logits_full_peer = {};
+        sage_i8_q = {};
+        sage_i8_q_scales = {};
+        sage_i8_k = {};
+        sage_i8_k_scales = {};
+        sage_i8_k_mean = {};
+        sage_i8_k_mean_partial = {};
+        gemm.reset();
+        scratch_pool.reset();
+        layer_pool.reset();
+        model_pool.reset();
+        if (stream) {
+            cuda::DeviceGuard guard(device_id);
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+    }
+};
+
+float event_elapsed_ms(cudaEvent_t a, cudaEvent_t b) {
+    float ms = 0.0f;
+    cuda::cuda_check(cudaEventSynchronize(b), "sync profile event");
+    cuda::cuda_check(cudaEventElapsedTime(&ms, a, b), "elapsed profile time");
+    return ms;
+}
+
+}  // namespace
+
+struct Qwen35DenseTextModel::Impl {
+    explicit Impl(const Qwen35DenseTextModelConfig& cfg) {
+        const int num_ranks = cfg.enable_tp2 ? 2 : 1;
+        for (int r = 0; r < num_ranks; ++r) {
+            ranks[static_cast<std::size_t>(r)].device_id =
+                cfg.enable_tp2 ? cfg.tp_devices[static_cast<std::size_t>(r)] : cfg.device_id;
+            ranks[static_cast<std::size_t>(r)].active = true;
+            ranks[static_cast<std::size_t>(r)].gemm = std::make_unique<cuda::CublasBf16Gemm>(
+                ranks[static_cast<std::size_t>(r)].device_id, kGemmWorkspaceBytes);
+        }
+    }
+
+    ~Impl() {
+        if (prof_start) {
+            cuda::DeviceGuard guard(ranks[0].device_id);
+            cudaEventDestroy(prof_start);
+            cudaEventDestroy(prof_end);
+        }
+    }
+
+    std::unique_ptr<CheckpointStore> store;
+    std::array<RankRuntime, 2> ranks;
+    std::unique_ptr<cuda::NvlinkAllReduceBf16> ar_hidden;
+    std::unique_ptr<cuda::NvlinkAllReduceBf16> ar_logits;
+    int max_gather_tokens = kMinLogitsGatherChunk;
+    bool loaded = false;
+    std::array<std::size_t, 2> weight_bytes_per_rank{0, 0};
+    Qwen35StageTimingsMs last_timings{};
+    cudaEvent_t prof_start = nullptr;
+    cudaEvent_t prof_end = nullptr;
 };
 
 void Qwen35DenseTextState::reset(cudaStream_t stream) {
-    for (auto& state : gdn_conv_states) state.zero_async(stream);
-    for (auto& state : gdn_recurrent_states) state.zero_async(stream);
-    for (std::size_t i = 0; i < attention_paged_kv_caches.size(); ++i) {
-        auto& cache = *attention_paged_kv_caches[i];
-        const int sequence_id = attention_paged_sequence_ids.at(i);
-        cache.release_sequence(sequence_id, stream);
-        attention_paged_sequence_ids[i] = cache.create_sequence();
+    {
+        cuda::DeviceGuard guard(tp_devices[0]);
+        for (auto& state : gdn_conv_states) state.zero_async(stream);
+        for (auto& state : gdn_recurrent_states) state.zero_async(stream);
+        for (std::size_t i = 0; i < attention_paged_kv_caches.size(); ++i) {
+            auto& cache = *attention_paged_kv_caches[i];
+            const int sequence_id = attention_paged_sequence_ids.at(i);
+            cache.release_sequence(sequence_id, stream);
+            attention_paged_sequence_ids[i] = cache.create_sequence();
+        }
+    }
+    if (enable_tp2) {
+        cuda::DeviceGuard guard(tp_devices[1]);
+        for (auto& state : tp1_gdn_conv_states) state.zero_async(nullptr);
+        for (auto& state : tp1_gdn_recurrent_states) state.zero_async(nullptr);
+        cuda::cuda_check(cudaDeviceSynchronize(), "reset TP=2 rank 1 states");
     }
     sequence_length = 0;
 }
@@ -433,9 +957,24 @@ Qwen35DenseTextModel::Qwen35DenseTextModel(Qwen35DenseTextModelConfig config)
     config_.model.validate();
     if (config_.model.checkpoint_dir.empty() || config_.max_seq_len <= 0 ||
         config_.max_forward_tokens <= 0 || config_.max_forward_tokens > config_.max_seq_len ||
+        config_.max_batch_size <= 0 ||
         config_.kv_page_size <= 0 || config_.max_kv_physical_pages < 0 ||
         (config_.enable_sage_sm86_prefill && config_.enable_paged_int8_kv)) {
         throw std::invalid_argument("Qwen35DenseTextModel requires valid sequence/cache settings");
+    }
+    if (config_.enable_tp2) {
+        if (config_.tp_devices[0] < 0 || config_.tp_devices[1] < 0 ||
+            config_.tp_devices[0] == config_.tp_devices[1]) {
+            throw std::invalid_argument("Qwen35DenseTextModel TP=2 requires two distinct valid GPU device IDs");
+        }
+        if (config_.enable_paged_int8_kv) {
+            throw std::invalid_argument("Qwen35DenseTextModel TP=2 currently requires contiguous BF16 KV cache");
+        }
+        if ((config_.model.hidden_size % 128) != 0 ||
+            ((config_.model.vocab_size / 2) % 128) != 0 ||
+            ((config_.model.intermediate_size / 2) % 128) != 0) {
+            throw std::invalid_argument("Qwen35DenseTextModel TP=2 requires 128-aligned local tensor dimensions");
+        }
     }
 }
 
@@ -443,209 +982,363 @@ Qwen35DenseTextModel::~Qwen35DenseTextModel() = default;
 
 void Qwen35DenseTextModel::load() {
     if (impl_->loaded) return;
-    cuda::DeviceGuard guard(config_.device_id);
     impl_->store = std::make_unique<CheckpointStore>(config_.model.checkpoint_dir);
     const auto& store = *impl_->store;
     validate_checkpoint(store, config_.model);
 
-    std::vector<std::size_t> model_caps{
-        static_cast<std::size_t>(store.info(text_key("embed_tokens.weight")).byte_size),
-        static_cast<std::size_t>(store.info(text_key("norm.weight")).byte_size),
-        static_cast<std::size_t>(store.info("lm_head.trellis").byte_size),
-        static_cast<std::size_t>(store.info("lm_head.suh").byte_size),
-        static_cast<std::size_t>(store.info("lm_head.svh").byte_size),
-    };
-    impl_->model_pool = std::make_unique<cuda::DeviceBufferPool>(config_.device_id, model_caps);
-    impl_->embedding = store.load_device(text_key("embed_tokens.weight"), *impl_->model_pool);
-    impl_->final_norm = load_bf16(store, text_key("norm.weight"),
-                                  {static_cast<std::uint64_t>(config_.model.hidden_size)}, *impl_->model_pool);
-    impl_->lm_head = load_exl3(store, "lm_head", config_.model.hidden_size,
-                               config_.model.vocab_size, *impl_->model_pool);
+    const int num_ranks = config_.enable_tp2 ? 2 : 1;
+    const int tp_div = config_.enable_tp2 ? 2 : 1;
+    const int H = config_.model.hidden_size;
+    const int I = config_.model.intermediate_size;
+    const int V = config_.model.vocab_size;
+    const int local_I = I / tp_div;
+    const int local_V = V / tp_div;
+    const int gdn_conv_local = kGdnConvDim / tp_div;
+    const int gdn_key_local = kGdnKeyDim / tp_div;
+    const int gdn_val_local = kGdnValueDim / tp_div;
+    const int gdn_heads_local = kGdnHeads / tp_div;
+    const int full_q = config_.model.num_attention_heads * config_.model.head_dim;
+    const int full_kv = config_.model.num_key_value_heads * config_.model.head_dim;
+    const int local_q = full_q / tp_div;
+    const int local_kv = full_kv / tp_div;
+    const int local_q_heads = config_.model.num_attention_heads / tp_div;
 
-    impl_->layer_pool = std::make_unique<cuda::DeviceBufferPool>(config_.device_id,
-        layer_pool_capacities(store, config_.model));
+    const int M_int = std::max(config_.max_forward_tokens, config_.max_batch_size);
+    const std::size_t M = static_cast<std::size_t>(M_int);
+    impl_->max_gather_tokens = std::max(kMinLogitsGatherChunk, config_.max_batch_size);
+    const std::size_t M_gather = static_cast<std::size_t>(impl_->max_gather_tokens);
 
-    const std::size_t M = static_cast<std::size_t>(config_.max_forward_tokens);
-    const std::size_t H = static_cast<std::size_t>(config_.model.hidden_size);
-    const std::size_t I = static_cast<std::size_t>(config_.model.intermediate_size);
-    const std::size_t V = static_cast<std::size_t>(config_.model.vocab_size);
-    const std::size_t Q = static_cast<std::size_t>(config_.model.num_attention_heads * config_.model.head_dim);
-    const std::size_t KV = static_cast<std::size_t>(config_.model.num_key_value_heads * config_.model.head_dim);
-    const std::size_t max_linear = std::max({H, I, static_cast<std::size_t>(kGdnValueDim)});
-    const auto split_elems = cuda::exl3_max_split_c_elements(
-        config_.max_forward_tokens,
-        {{static_cast<int>(H), static_cast<int>(kGdnConvDim)},
-         {static_cast<int>(H), kGdnValueDim}, {kGdnValueDim, static_cast<int>(H)},
-         {static_cast<int>(H), static_cast<int>(Q * 2)}, {static_cast<int>(H), static_cast<int>(KV)},
-         {static_cast<int>(KV), static_cast<int>(H)}, {static_cast<int>(H), static_cast<int>(I)},
-         {static_cast<int>(I), static_cast<int>(H)}, {static_cast<int>(H), static_cast<int>(V)}}, 16);
-    std::vector<std::size_t> scratch_caps{
-        M * sizeof(std::int32_t), M * H * 2, M * H * 2, M * H * 2, M * H * 2,
-        M * max_linear * 2, split_elems * sizeof(float),
-        M * H * 2, M * kGdnHeads * 2, M * kGdnHeads * 2,
-        M * kGdnHeads * 2, M * kGdnHeads * 2,
-        M * kGdnConvDim * 2, M * kGdnValueDim * 2,
-        M * kGdnKeyDim * 2, M * kGdnKeyDim * 2, M * kGdnValueDim * 2,
-        M * kGdnHeads * sizeof(float), M * kGdnHeads * sizeof(float),
-        M * kGdnValueDim * 2, M * kGdnValueDim * 2,
-        M * (Q * 2) * 2, M * KV * 2, M * KV * 2,
-        M * Q * 2, M * Q * 2, M * Q * 2,
-        M * I * 2, M * I * 2, M * I * 2,
-        static_cast<std::size_t>(config_.max_seq_len) * (kRotaryDim / 2) * 2,
-        static_cast<std::size_t>(config_.max_seq_len) * (kRotaryDim / 2) * 2,
-    };
-    if (config_.enable_splitkv_decode) {
-        scratch_caps.push_back(static_cast<std::size_t>(config_.model.num_attention_heads) *
-            kDenseAttentionMaxSplits * config_.model.head_dim * sizeof(float));
-        scratch_caps.push_back(static_cast<std::size_t>(config_.model.num_attention_heads) *
-            kDenseAttentionMaxSplits * sizeof(float));
+    if (config_.enable_stage_profiling) {
+        cuda::DeviceGuard guard(impl_->ranks[0].device_id);
+        cuda::cuda_check(cudaEventCreate(&impl_->prof_start), "create prof_start event");
+        cuda::cuda_check(cudaEventCreate(&impl_->prof_end), "create prof_end event");
     }
-    if (config_.enable_paged_int8_kv) {
-        scratch_caps.push_back(M * KV * 2);
-        scratch_caps.push_back(M * KV * 2);
+
+    for (int r = 0; r < num_ranks; ++r) {
+        auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+        rank.init_stream();
+        cuda::DeviceGuard guard(rank.device_id);
+
+        std::vector<std::size_t> model_caps{
+            static_cast<std::size_t>(store.info(text_key("embed_tokens.weight")).byte_size),
+            static_cast<std::size_t>(store.info(text_key("norm.weight")).byte_size),
+        };
+        if (config_.enable_tp2) {
+            append_tp2_proj_sizes(store, "lm_head", H, V, true, config_.enable_w6a8_otf, model_caps);
+            for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
+                append_layer_sizes(store, config_.model, layer, true, config_.enable_w6a8_otf, model_caps);
+            }
+        } else {
+            append_projection_sizes(store, "lm_head", V, 1, config_.enable_w6a8_otf, model_caps);
+        }
+        rank.model_pool = std::make_unique<cuda::DeviceBufferPool>(rank.device_id, model_caps);
+        rank.embedding = store.load_device(text_key("embed_tokens.weight"), *rank.model_pool);
+        rank.final_norm = load_bf16(store, text_key("norm.weight"),
+                                    {static_cast<std::uint64_t>(H)}, *rank.model_pool);
+        if (!config_.enable_tp2) {
+            rank.lm_head = load_exl3_full(store, "lm_head", H, V, *rank.model_pool,
+                                          config_.enable_w6a8_otf, rank.stream);
+            rank.layer_pool = std::make_unique<cuda::DeviceBufferPool>(
+                rank.device_id, single_gpu_layer_pool_capacities(store, config_.model, config_.enable_w6a8_otf));
+            impl_->weight_bytes_per_rank[0] = rank.model_pool->reserved_bytes();
+        }
     }
-    impl_->scratch_pool = std::make_unique<cuda::DeviceBufferPool>(config_.device_id, scratch_caps);
-    impl_->ids = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::I32,
-                                              {static_cast<std::int64_t>(M)});
-    impl_->x = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-                                            {static_cast<std::int64_t>(M), static_cast<std::int64_t>(H)});
-    impl_->residual = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-                                                   {static_cast<std::int64_t>(M), static_cast<std::int64_t>(H)});
-    impl_->normalized = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-                                                     {static_cast<std::int64_t>(M), static_cast<std::int64_t>(H)});
-    impl_->branch = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-                                                 {static_cast<std::int64_t>(M), static_cast<std::int64_t>(H)});
-    impl_->linear_a_had = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(max_linear)});
-    impl_->split_c = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F32,
-        {static_cast<std::int64_t>(split_elems)});
-    impl_->input_f16 = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(H)});
-    impl_->a_f16 = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F16,
-        {static_cast<std::int64_t>(M), kGdnHeads});
-    impl_->b_f16 = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F16,
-        {static_cast<std::int64_t>(M), kGdnHeads});
-    impl_->a_bf16 = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnHeads});
-    impl_->b_bf16 = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnHeads});
-    impl_->qkv = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnConvDim});
-    impl_->z = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnValueDim});
-    impl_->q = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnKeyDim});
-    impl_->k = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnKeyDim});
-    impl_->v = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnValueDim});
-    impl_->beta = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F32,
-        {static_cast<std::int64_t>(M), kGdnHeads});
-    impl_->g = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F32,
-        {static_cast<std::int64_t>(M), kGdnHeads});
-    impl_->core = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnValueDim});
-    impl_->gated = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), kGdnValueDim});
-    impl_->q_raw = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(Q * 2)});
-    impl_->k_raw = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(KV)});
-    impl_->v_raw = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(KV)});
-    impl_->q_states = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(Q)});
-    impl_->gate_states = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(Q)});
-    impl_->attn_out = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(Q)});
-    impl_->mlp_gate = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(I)});
-    impl_->mlp_up = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(I)});
-    impl_->mlp_mid = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {static_cast<std::int64_t>(M), static_cast<std::int64_t>(I)});
-    impl_->pos_cos = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {config_.max_seq_len, kRotaryDim / 2});
-    impl_->pos_sin = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-        {config_.max_seq_len, kRotaryDim / 2});
-    if (config_.enable_splitkv_decode) {
-        impl_->attention_split_output = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F32,
-            {config_.model.num_attention_heads, kDenseAttentionMaxSplits, config_.model.head_dim});
-        impl_->attention_split_lse = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::F32,
-            {config_.model.num_attention_heads, kDenseAttentionMaxSplits});
+
+    if (config_.enable_tp2) {
+        std::array<cuda::DeviceBufferPool*, 2> m_pools{
+            impl_->ranks[0].model_pool.get(), impl_->ranks[1].model_pool.get()};
+        std::array<cudaStream_t, 2> streams{
+            impl_->ranks[0].stream, impl_->ranks[1].stream};
+        auto lm_pair = load_exl3_output_shards_pair(
+            store, "lm_head", H, V, config_.tp_devices, m_pools, streams, config_.enable_w6a8_otf);
+        impl_->ranks[0].lm_head = std::move(lm_pair[0]);
+        impl_->ranks[1].lm_head = std::move(lm_pair[1]);
+
+        impl_->ranks[0].resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
+        impl_->ranks[1].resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
+        for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
+            auto layer_pair = load_layer_tp2(
+                store, config_.model, layer, config_.tp_devices, m_pools, streams, config_.enable_w6a8_otf);
+            impl_->ranks[0].resident_layers.push_back(std::move(layer_pair[0]));
+            impl_->ranks[1].resident_layers.push_back(std::move(layer_pair[1]));
+        }
+        impl_->weight_bytes_per_rank[0] = impl_->ranks[0].model_pool->reserved_bytes();
+        impl_->weight_bytes_per_rank[1] = impl_->ranks[1].model_pool->reserved_bytes();
     }
-    if (config_.enable_paged_int8_kv) {
-        impl_->k_step = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-            {static_cast<std::int64_t>(M), config_.model.num_key_value_heads, config_.model.head_dim});
-        impl_->v_step = cuda::DeviceTensor::allocate(*impl_->scratch_pool, safetensors::DType::BF16,
-            {static_cast<std::int64_t>(M), config_.model.num_key_value_heads, config_.model.head_dim});
+
+    const std::initializer_list<std::pair<int, int>> local_shapes = {
+        {H, gdn_conv_local}, {H, gdn_val_local}, {gdn_val_local, H},
+        {H, local_q * 2},    {H, local_kv},      {local_q, H},
+        {H, local_I},        {local_I, H},       {H, local_V}};
+    const std::size_t max_linear = static_cast<std::size_t>(
+        std::max({H, local_I, gdn_val_local, local_q}));
+
+    std::size_t split_f32_elems = 0;
+    std::size_t split_i32_elems = 0;
+    if (config_.enable_w6a8_otf) {
+        split_i32_elems = cuda::exl3_w6a8_max_split_i32_elements(M_int, local_shapes, 16);
+    } else {
+        split_f32_elems = cuda::exl3_max_split_c_elements(M_int, local_shapes, 16);
     }
-    launch_compute_mrope_cos_sin(nullptr, impl_->pos_cos.data(), impl_->pos_sin.data(), 1,
-        config_.max_seq_len, 0, config_.max_seq_len, kRotaryDim, config_.model.rope_theta, nullptr);
-    cuda::cuda_check(cudaDeviceSynchronize(), "initialize Qwen3.8-27B RoPE tables");
+
+    for (int r = 0; r < num_ranks; ++r) {
+        auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+        cuda::DeviceGuard guard(rank.device_id);
+        std::vector<std::size_t> scratch_caps{
+            M * sizeof(std::int32_t),                                // ids
+            M * H * 2, M * H * 2, M * H * 2, M * H * 2,              // x, residual, normalized, branch
+            M * H * 2,                                               // input_f16
+            M * gdn_heads_local * 2, M * gdn_heads_local * 2,        // a_f16, b_f16
+            M * gdn_heads_local * 2, M * gdn_heads_local * 2,        // a_bf16, b_bf16
+            M * gdn_conv_local * 2, M * gdn_val_local * 2,           // qkv, z
+            M * gdn_key_local * 2, M * gdn_key_local * 2, M * gdn_val_local * 2,  // q, k, v
+            M * gdn_heads_local * sizeof(float), M * gdn_heads_local * sizeof(float),  // beta, g
+            M * gdn_val_local * 2, M * gdn_val_local * 2,            // core, gated
+            M * (local_q * 2) * 2, M * local_kv * 2, M * local_kv * 2,  // q_raw, k_raw, v_raw
+            M * local_q * 2, M * local_q * 2, M * local_q * 2,       // q_states, gate_states, attn_out
+            M * local_I * 2, M * local_I * 2, M * local_I * 2,       // mlp_gate, mlp_up, mlp_mid
+            static_cast<std::size_t>(config_.max_batch_size) * config_.max_seq_len * (kRotaryDim / 2) * 2,
+            static_cast<std::size_t>(config_.max_batch_size) * config_.max_seq_len * (kRotaryDim / 2) * 2,
+        };
+        if (config_.enable_w6a8_otf) {
+            scratch_caps.push_back(M * max_linear * sizeof(std::int8_t));
+            scratch_caps.push_back(M * sizeof(float));
+            scratch_caps.push_back(split_i32_elems * sizeof(std::int32_t));
+        } else {
+            scratch_caps.push_back(M * max_linear * 2);
+            scratch_caps.push_back(split_f32_elems * sizeof(float));
+        }
+        if (config_.enable_splitkv_decode) {
+            scratch_caps.push_back(static_cast<std::size_t>(config_.max_batch_size) * local_q_heads *
+                                   kDenseAttentionMaxSplits * config_.model.head_dim * sizeof(float));
+            scratch_caps.push_back(static_cast<std::size_t>(config_.max_batch_size) * local_q_heads *
+                                   kDenseAttentionMaxSplits * sizeof(float));
+        }
+        if (config_.enable_paged_int8_kv) {
+            scratch_caps.push_back(M * local_kv * 2);
+            scratch_caps.push_back(M * local_kv * 2);
+        }
+        if (config_.enable_sage_int8_sm86_prefill) {
+            const std::size_t kvh = static_cast<std::size_t>(config_.model.num_key_value_heads / tp_div);
+            const std::size_t hd = static_cast<std::size_t>(config_.model.head_dim);
+            const std::size_t max_seq = static_cast<std::size_t>(config_.max_seq_len);
+            scratch_caps.push_back(static_cast<std::size_t>(local_q_heads) * M * hd * sizeof(std::int8_t));
+            scratch_caps.push_back(static_cast<std::size_t>(local_q_heads) * M * sizeof(float));
+            scratch_caps.push_back(kvh * max_seq * hd * sizeof(std::int8_t));
+            scratch_caps.push_back(kvh * max_seq * sizeof(float));
+            scratch_caps.push_back(kvh * hd * sizeof(float));
+            scratch_caps.push_back(kvh * 64 * hd * sizeof(float));
+        }
+        if (config_.enable_tp2) {
+            scratch_caps.push_back(M_gather * static_cast<std::size_t>(local_V) * 2);
+            if (r == 1) {
+                scratch_caps.push_back(M_gather * static_cast<std::size_t>(V) * 2);
+            }
+        }
+
+        rank.scratch_pool = std::make_unique<cuda::DeviceBufferPool>(rank.device_id, scratch_caps);
+        rank.ids = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::I32, {M_int});
+        rank.x = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, H});
+        rank.residual = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, H});
+        rank.normalized = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, H});
+        rank.branch = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, H});
+        if (config_.enable_w6a8_otf) {
+            rank.w6a8_a_had_i8 = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I8, {M_int, static_cast<std::int64_t>(max_linear)});
+            rank.w6a8_act_scales_f32 = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32, {M_int});
+            rank.w6a8_split_c_i32 = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I32, {static_cast<std::int64_t>(split_i32_elems)});
+        } else {
+            rank.linear_a_had = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F16, {M_int, static_cast<std::int64_t>(max_linear)});
+            rank.split_c = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32, {static_cast<std::int64_t>(split_f32_elems)});
+        }
+        rank.input_f16 = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::F16, {M_int, H});
+        rank.a_f16 = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::F16, {M_int, gdn_heads_local});
+        rank.b_f16 = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::F16, {M_int, gdn_heads_local});
+        rank.a_bf16 = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_heads_local});
+        rank.b_bf16 = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_heads_local});
+        rank.qkv = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_conv_local});
+        rank.z = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_val_local});
+        rank.q = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_key_local});
+        rank.k = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_key_local});
+        rank.v = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_val_local});
+        rank.beta = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::F32, {M_int, gdn_heads_local});
+        rank.g = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::F32, {M_int, gdn_heads_local});
+        rank.core = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_val_local});
+        rank.gated = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, gdn_val_local});
+        rank.q_raw = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_q * 2});
+        rank.k_raw = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_kv});
+        rank.v_raw = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_kv});
+        rank.q_states = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_q});
+        rank.gate_states = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_q});
+        rank.attn_out = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_q});
+        rank.mlp_gate = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_I});
+        rank.mlp_up = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_I});
+        rank.mlp_mid = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_I});
+        rank.pos_cos = cuda::DeviceTensor::allocate(
+            *rank.scratch_pool, safetensors::DType::BF16,
+            {config_.max_batch_size, config_.max_seq_len, kRotaryDim / 2});
+        rank.pos_sin = cuda::DeviceTensor::allocate(
+            *rank.scratch_pool, safetensors::DType::BF16,
+            {config_.max_batch_size, config_.max_seq_len, kRotaryDim / 2});
+        if (config_.enable_splitkv_decode) {
+            rank.attention_split_output = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32,
+                {config_.max_batch_size, local_q_heads, kDenseAttentionMaxSplits, config_.model.head_dim});
+            rank.attention_split_lse = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32,
+                {config_.max_batch_size, local_q_heads, kDenseAttentionMaxSplits});
+        }
+        if (config_.enable_paged_int8_kv) {
+            rank.k_step = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16,
+                {M_int, config_.model.num_key_value_heads / tp_div, config_.model.head_dim});
+            rank.v_step = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16,
+                {M_int, config_.model.num_key_value_heads / tp_div, config_.model.head_dim});
+        }
+        if (config_.enable_sage_int8_sm86_prefill) {
+            const int local_kv_heads = config_.model.num_key_value_heads / tp_div;
+            const int hd = config_.model.head_dim;
+            rank.sage_i8_q = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I8, {local_q_heads, M_int, hd});
+            rank.sage_i8_q_scales = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32, {local_q_heads, M_int});
+            rank.sage_i8_k = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I8, {local_kv_heads, config_.max_seq_len, hd});
+            rank.sage_i8_k_scales = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32, {local_kv_heads, config_.max_seq_len});
+            rank.sage_i8_k_mean = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32, {local_kv_heads, hd});
+            rank.sage_i8_k_mean_partial = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32, {local_kv_heads, 64, hd});
+        }
+        if (config_.enable_tp2) {
+            rank.lm_head_logits_shard = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16, {impl_->max_gather_tokens, local_V});
+            if (r == 1) {
+                rank.lm_head_logits_full_peer = cuda::DeviceTensor::allocate(
+                    *rank.scratch_pool, safetensors::DType::BF16, {impl_->max_gather_tokens, V});
+            }
+        }
+        launch_compute_mrope_cos_sin(nullptr, rank.pos_cos.data(), rank.pos_sin.data(),
+                                     config_.max_batch_size, config_.max_seq_len, 0,
+                                     config_.max_seq_len, kRotaryDim, config_.model.rope_theta,
+                                     rank.stream);
+        cuda::cuda_check(cudaStreamSynchronize(rank.stream), "initialize Qwen3.8-27B RoPE tables");
+    }
+
+    if (config_.enable_tp2) {
+        impl_->ar_hidden = std::make_unique<cuda::NvlinkAllReduceBf16>(cuda::NvlinkAllReduceConfig{
+            config_.tp_devices, H, H, M_int, 128});
+        impl_->ar_logits = std::make_unique<cuda::NvlinkAllReduceBf16>(cuda::NvlinkAllReduceConfig{
+            config_.tp_devices, H, local_V, impl_->max_gather_tokens, 128});
+    }
+
     impl_->loaded = true;
 }
 
 Qwen35DenseTextState Qwen35DenseTextModel::create_state() const {
+    return create_state(1, config_.max_seq_len);
+}
+
+Qwen35DenseTextState Qwen35DenseTextModel::create_state(int batch_size, int max_seq_len_override) const {
     if (!impl_->loaded) throw std::logic_error("Qwen35DenseTextModel::create_state called before load()");
-    const auto& cfg = config_.model;
-    std::vector<std::size_t> caps;
-    for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
-        if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-            caps.push_back(static_cast<std::size_t>(kGdnConvDim) * 4 * 2);
-            caps.push_back(static_cast<std::size_t>(kGdnHeads) * kGdnHeadDim * kGdnHeadDim * sizeof(float));
-        } else if (!config_.enable_paged_int8_kv) {
-            const std::size_t kv = static_cast<std::size_t>(config_.max_seq_len) *
-                cfg.num_key_value_heads * cfg.head_dim * sizeof(std::uint16_t);
-            caps.push_back(kv);
-            caps.push_back(kv);
-        }
+    if (batch_size <= 0 || batch_size > config_.max_batch_size) {
+        throw std::invalid_argument("Qwen35DenseTextModel::create_state batch_size out of bounds");
     }
-    impl_->state_pool = std::make_unique<cuda::DeviceBufferPool>(config_.device_id, caps);
+    const int seq_len_cap = (max_seq_len_override > 0) ? max_seq_len_override : config_.max_seq_len;
+    if (seq_len_cap <= 0 || seq_len_cap > config_.max_seq_len) {
+        throw std::invalid_argument("Qwen35DenseTextModel::create_state max_seq_len out of bounds");
+    }
+    const auto& cfg = config_.model;
+    const int tp_div = config_.enable_tp2 ? 2 : 1;
+    const int conv_dim_local = kGdnConvDim / tp_div;
+    const int gdn_heads_local = kGdnHeads / tp_div;
+    const int kv_heads_local = cfg.num_key_value_heads / tp_div;
+
     Qwen35DenseTextState state;
+    state.batch_size = batch_size;
+    state.max_seq_len = seq_len_cap;
+    state.enable_tp2 = config_.enable_tp2;
+    state.tp_devices = config_.enable_tp2 ? config_.tp_devices : std::array<int, 2>{config_.device_id, config_.device_id};
     state.gdn_conv_states.reserve(48);
     state.gdn_recurrent_states.reserve(48);
     state.attention_k_caches.reserve(16);
     state.attention_v_caches.reserve(16);
-    state.attention_paged_kv_caches.reserve(config_.enable_paged_int8_kv ? 16 : 0);
-    state.attention_paged_sequence_ids.reserve(config_.enable_paged_int8_kv ? 16 : 0);
-    for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
-        if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-            state.gdn_conv_states.push_back(cuda::DeviceTensor::allocate(*impl_->state_pool,
-                safetensors::DType::BF16, {kGdnConvDim, 4}));
-            state.gdn_recurrent_states.push_back(cuda::DeviceTensor::allocate(*impl_->state_pool,
-                safetensors::DType::F32, {kGdnHeads, kGdnHeadDim, kGdnHeadDim}));
-            state.gdn_conv_states.back().zero_async(nullptr);
-            state.gdn_recurrent_states.back().zero_async(nullptr);
-        } else {
-            if (config_.enable_paged_int8_kv) {
-                const int full_pages = static_cast<int>(
-                    (static_cast<std::int64_t>(config_.max_seq_len) + config_.kv_page_size - 1) /
-                    config_.kv_page_size);
-                PagedKvCacheConfig kv_config;
-                kv_config.device_id = config_.device_id;
-                kv_config.max_sequences = 1;
-                kv_config.max_seq_len = config_.max_seq_len;
-                kv_config.page_size = config_.kv_page_size;
-                kv_config.max_physical_pages = config_.max_kv_physical_pages == 0
-                    ? full_pages : config_.max_kv_physical_pages;
-                kv_config.num_kv_heads = cfg.num_key_value_heads;
-                kv_config.head_dim = cfg.head_dim;
-                state.attention_paged_kv_caches.push_back(std::make_shared<PagedKvCache>(std::move(kv_config)));
-                state.attention_paged_sequence_ids.push_back(
-                    state.attention_paged_kv_caches.back()->create_sequence());
-            } else {
-                state.attention_k_caches.push_back(cuda::DeviceTensor::allocate(*impl_->state_pool,
-                    safetensors::DType::BF16,
-                    {config_.max_seq_len, cfg.num_key_value_heads, cfg.head_dim}));
-                state.attention_v_caches.push_back(cuda::DeviceTensor::allocate(*impl_->state_pool,
-                    safetensors::DType::BF16,
-                    {config_.max_seq_len, cfg.num_key_value_heads, cfg.head_dim}));
+    if (config_.enable_tp2) {
+        state.tp1_gdn_conv_states.reserve(48);
+        state.tp1_gdn_recurrent_states.reserve(48);
+        state.tp1_attention_k_caches.reserve(16);
+        state.tp1_attention_v_caches.reserve(16);
+    } else {
+        state.attention_paged_kv_caches.reserve(config_.enable_paged_int8_kv ? 16 : 0);
+        state.attention_paged_sequence_ids.reserve(config_.enable_paged_int8_kv ? 16 : 0);
+    }
+
+    const int num_ranks = config_.enable_tp2 ? 2 : 1;
+    for (int r = 0; r < num_ranks; ++r) {
+        const int dev = state.tp_devices[static_cast<std::size_t>(r)];
+        cuda::DeviceGuard guard(dev);
+        std::vector<std::size_t> caps;
+        for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+            if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
+                caps.push_back(static_cast<std::size_t>(batch_size) * conv_dim_local * 4 * 2);
+                caps.push_back(static_cast<std::size_t>(batch_size) * gdn_heads_local *
+                               kGdnHeadDim * kGdnHeadDim * sizeof(float));
+            } else if (!config_.enable_paged_int8_kv) {
+                const std::size_t kv = static_cast<std::size_t>(batch_size) * seq_len_cap *
+                                       kv_heads_local * cfg.head_dim * sizeof(std::uint16_t);
+                caps.push_back(kv);
+                caps.push_back(kv);
             }
         }
+        auto pool = std::make_shared<cuda::DeviceBufferPool>(dev, caps);
+        auto& conv_vec = (r == 0) ? state.gdn_conv_states : state.tp1_gdn_conv_states;
+        auto& rec_vec = (r == 0) ? state.gdn_recurrent_states : state.tp1_gdn_recurrent_states;
+        auto& k_vec = (r == 0) ? state.attention_k_caches : state.tp1_attention_k_caches;
+        auto& v_vec = (r == 0) ? state.attention_v_caches : state.tp1_attention_v_caches;
+
+        for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+            if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
+                conv_vec.push_back(cuda::DeviceTensor::allocate(
+                    *pool, safetensors::DType::BF16, {batch_size, conv_dim_local, 4}));
+                rec_vec.push_back(cuda::DeviceTensor::allocate(
+                    *pool, safetensors::DType::F32, {batch_size, gdn_heads_local, kGdnHeadDim, kGdnHeadDim}));
+                conv_vec.back().zero_async(nullptr);
+                rec_vec.back().zero_async(nullptr);
+            } else {
+                if (config_.enable_paged_int8_kv) {
+                    const int full_pages = static_cast<int>(
+                        (static_cast<std::int64_t>(seq_len_cap) + config_.kv_page_size - 1) /
+                        config_.kv_page_size);
+                    PagedKvCacheConfig kv_config;
+                    kv_config.device_id = dev;
+                    kv_config.max_sequences = 1;
+                    kv_config.max_seq_len = seq_len_cap;
+                    kv_config.page_size = config_.kv_page_size;
+                    kv_config.max_physical_pages = config_.max_kv_physical_pages == 0
+                        ? full_pages : config_.max_kv_physical_pages;
+                    kv_config.num_kv_heads = kv_heads_local;
+                    kv_config.head_dim = cfg.head_dim;
+                    state.attention_paged_kv_caches.push_back(std::make_shared<PagedKvCache>(std::move(kv_config)));
+                    state.attention_paged_sequence_ids.push_back(
+                        state.attention_paged_kv_caches.back()->create_sequence());
+                } else {
+                    k_vec.push_back(cuda::DeviceTensor::allocate(
+                        *pool, safetensors::DType::BF16,
+                        {batch_size, seq_len_cap, kv_heads_local, cfg.head_dim}));
+                    v_vec.push_back(cuda::DeviceTensor::allocate(
+                        *pool, safetensors::DType::BF16,
+                        {batch_size, seq_len_cap, kv_heads_local, cfg.head_dim}));
+                }
+            }
+        }
+        cuda::cuda_check(cudaDeviceSynchronize(), "initialize Qwen3.8-27B state");
     }
-    cuda::cuda_check(cudaDeviceSynchronize(), "initialize Qwen3.8-27B recurrent and KV state");
     return state;
 }
 
@@ -653,14 +1346,30 @@ void Qwen35DenseTextModel::forward(std::span<const std::int32_t> token_ids,
                                    Qwen35DenseTextState& state,
                                    void* logits_bf16,
                                    cudaStream_t stream) {
+    forward_batched(token_ids, 1, static_cast<int>(token_ids.size()), state, logits_bf16, false, stream);
+}
+
+void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_ids,
+                                           int batch_size,
+                                           int seq_len,
+                                           Qwen35DenseTextState& state,
+                                           void* logits_bf16,
+                                           bool last_token_logits_only,
+                                           cudaStream_t stream) {
     if (!impl_->loaded) throw std::logic_error("Qwen35DenseTextModel::forward called before load()");
-    if (token_ids.empty() || token_ids.size() > static_cast<std::size_t>(config_.max_forward_tokens) ||
+    if (batch_size <= 0 || seq_len <= 0 || batch_size != state.batch_size ||
+        token_ids.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len) ||
         state.sequence_length < 0 ||
-        state.sequence_length > config_.max_seq_len - static_cast<int>(token_ids.size()) ||
+        state.sequence_length > state.max_seq_len - seq_len ||
+        (batch_size > 1 && static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len) >
+             static_cast<std::size_t>(std::max(config_.max_forward_tokens, config_.max_batch_size))) ||
+        state.enable_tp2 != config_.enable_tp2 ||
         state.gdn_conv_states.size() != 48 || state.gdn_recurrent_states.size() != 48 ||
+        (config_.enable_tp2 &&
+            (state.tp1_gdn_conv_states.size() != 48 || state.tp1_gdn_recurrent_states.size() != 48 ||
+             state.tp1_attention_k_caches.size() != 16 || state.tp1_attention_v_caches.size() != 16)) ||
         (config_.enable_paged_int8_kv &&
-            (state.attention_paged_kv_caches.size() != 16 ||
-             state.attention_paged_sequence_ids.size() != 16)) ||
+            (state.attention_paged_kv_caches.size() != 16 || state.attention_paged_sequence_ids.size() != 16)) ||
         (!config_.enable_paged_int8_kv &&
             (state.attention_k_caches.size() != 16 || state.attention_v_caches.size() != 16)) ||
         !logits_bf16) {
@@ -671,177 +1380,616 @@ void Qwen35DenseTextModel::forward(std::span<const std::int32_t> token_ids,
         })) {
         throw std::invalid_argument("Qwen35DenseTextModel::forward received an out-of-range token ID");
     }
-    const int M = static_cast<int>(token_ids.size());
+
+    const int num_ranks = config_.enable_tp2 ? 2 : 1;
+    const int tp_div = config_.enable_tp2 ? 2 : 1;
     const int H = config_.model.hidden_size;
-    const std::size_t Hbytes = static_cast<std::size_t>(M) * H * sizeof(std::uint16_t);
-    cuda::DeviceGuard guard(config_.device_id);
-    cuda::cuda_check(cudaMemcpyAsync(impl_->ids.data(), token_ids.data(),
-        token_ids.size_bytes(), cudaMemcpyHostToDevice, stream), "copy Qwen3.8-27B token IDs");
-    embedding_lookup_bf16<<<(M * H + 255) / 256, 256, 0, stream>>>(
-        impl_->embedding.data_as<const __nv_bfloat16>(), impl_->ids.data_as<const std::int32_t>(),
-        impl_->x.data_as<__nv_bfloat16>(), M, H, config_.model.vocab_size);
-    cuda::cuda_check(cudaGetLastError(), "Qwen3.8-27B embedding lookup");
+    const int V = config_.model.vocab_size;
+    const int local_V = V / tp_div;
+    const int gdn_conv_local = kGdnConvDim / tp_div;
+    const int gdn_key_local = kGdnKeyDim / tp_div;
+    const int gdn_val_local = kGdnValueDim / tp_div;
+    const int gdn_heads_local = kGdnHeads / tp_div;
+    const int gdn_k_heads_local = config_.model.linear_num_key_heads / tp_div;
+    const int local_q_heads = config_.model.num_attention_heads / tp_div;
+    const int local_kv_heads = config_.model.num_key_value_heads / tp_div;
+    const int local_I = config_.model.intermediate_size / tp_div;
 
-    cuda::Exl3LinearScratch exl3_scratch{
-        impl_->linear_a_had.data(), impl_->split_c.data_as<float>(), 16};
-    std::size_t gdn_index = 0;
-    std::size_t attn_index = 0;
-    for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
-        LayerWeights w = load_layer(*impl_->store, config_.model, layer, *impl_->layer_pool);
-        cuda::grouped_rms_norm_zero_centered_bf16(impl_->x.data(), w.input_norm.data(),
-            impl_->normalized.data(), M, H, H, config_.model.rms_norm_eps, stream);
+    impl_->last_timings = {};
+    const bool prof = config_.enable_stage_profiling && impl_->prof_start != nullptr;
+    auto& r0 = impl_->ranks[0];
+    cudaEvent_t sync_ev = nullptr;
+    if (stream != nullptr && config_.enable_tp2) {
+        cuda::DeviceGuard guard(r0.device_id);
+        cuda::cuda_check(cudaEventCreateWithFlags(&sync_ev, cudaEventDisableTiming), "create caller sync event");
+        cuda::cuda_check(cudaEventRecord(sync_ev, stream), "record caller stream event");
+        cuda::cuda_check(cudaStreamWaitEvent(r0.stream, sync_ev, 0), "wait caller stream on rank 0");
+    }
+    const auto rank_stream = [&](int r) -> cudaStream_t {
+        if (!config_.enable_tp2 && stream != nullptr) return stream;
+        return impl_->ranks[static_cast<std::size_t>(r)].stream;
+    };
 
-        if (config_.model.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-            cuda::exl3_linear_bf16(impl_->normalized.data(), w.qkv.ptrs, exl3_scratch,
-                                    impl_->qkv.data(), M, stream);
-            cuda::exl3_linear_bf16(impl_->normalized.data(), w.z.ptrs, exl3_scratch,
-                                    impl_->z.data(), M, stream);
-            if (w.in_proj_a.dtype() == safetensors::DType::F16 ||
-                w.in_proj_b.dtype() == safetensors::DType::F16) {
-                cuda::bf16_to_f16(impl_->normalized.data(), impl_->input_f16.data(), Hbytes / 2, stream);
+    const auto run_chunk = [&](std::span<const std::int32_t> chunk_tokens,
+                               int chunk_b,
+                               int chunk_t,
+                               bool compute_logits,
+                               void* dst_logits_bf16) {
+        const int M = chunk_b * chunk_t;
+        const std::size_t Hbytes = static_cast<std::size_t>(M) * H * sizeof(std::uint16_t);
+        const auto start_prof = [&]() {
+            if (prof) {
+                cuda::DeviceGuard guard(r0.device_id);
+                cuda::cuda_check(cudaEventRecord(impl_->prof_start, rank_stream(0)), "record prof start");
             }
-            const auto linear_ab = [&](const cuda::DeviceTensor& weight,
-                                       cuda::DeviceTensor& out_f16,
-                                       cuda::DeviceTensor& out_bf16) {
-                if (weight.dtype() == safetensors::DType::F16) {
-                    impl_->gemm.linear_f16(impl_->input_f16.data(), weight.data(), out_f16.data(),
-                                           M, kGdnHeads, H, stream);
-                    cuda::f16_to_bf16(out_f16.data(), out_bf16.data(),
-                                      static_cast<std::size_t>(M) * kGdnHeads, stream);
-                } else {
-                    impl_->gemm.linear(impl_->normalized.data(), weight.data(), out_bf16.data(),
-                                       M, kGdnHeads, H, stream);
-                }
-            };
-            linear_ab(w.in_proj_a, impl_->a_f16, impl_->a_bf16);
-            linear_ab(w.in_proj_b, impl_->b_f16, impl_->b_bf16);
+        };
+        const auto end_prof = [&](double& accum) {
+            if (prof) {
+                cuda::DeviceGuard guard(r0.device_id);
+                cuda::cuda_check(cudaEventRecord(impl_->prof_end, rank_stream(0)), "record prof end");
+                accum += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+            }
+        };
 
-            auto& conv_state = state.gdn_conv_states[gdn_index];
-            auto& recurrent_state = state.gdn_recurrent_states[gdn_index];
-            conv_state.wait_for_uses_on(stream);
-            recurrent_state.wait_for_uses_on(stream);
-            qwen35_gdn_causal_conv1d_silu(impl_->qkv.data(), w.conv1d.data(), conv_state.data(),
-                impl_->q.data(), impl_->k.data(), impl_->v.data(), 1, M, kGdnConvDim,
-                kGdnKeyDim, kGdnValueDim, state.sequence_length != 0, stream);
-            qwen35_gdn_compute_gates(impl_->b_bf16.data(), impl_->a_bf16.data(),
-                w.dt_bias.data(), w.a_log.data(), impl_->beta.data_as<float>(), impl_->g.data_as<float>(),
-                M, kGdnHeads, stream);
-            qwen35_gdn_delta_rule(impl_->q.data(), impl_->k.data(), impl_->v.data(),
-                impl_->beta.data_as<const float>(), impl_->g.data_as<const float>(),
-                recurrent_state.data_as<float>(), impl_->core.data(), 1, M,
-                config_.model.linear_num_key_heads, config_.model.linear_num_value_heads,
-                config_.model.linear_value_head_dim, state.sequence_length != 0, stream);
-            cuda::gated_rms_norm_silu_bf16(impl_->core.data(), impl_->z.data(), w.gdn_norm.data(),
-                impl_->gated.data(), M * kGdnHeads, kGdnHeadDim, config_.model.rms_norm_eps, stream);
-            cuda::exl3_linear_bf16(impl_->gated.data(), w.gdn_out.ptrs, exl3_scratch,
-                                    impl_->branch.data(), M, stream);
-            conv_state.record_use(stream);
-            recurrent_state.record_use(stream);
-            ++gdn_index;
-        } else {
-            cuda::exl3_linear_bf16(impl_->normalized.data(), w.q.ptrs, exl3_scratch,
-                                    impl_->q_raw.data(), M, stream);
-            cuda::exl3_linear_bf16(impl_->normalized.data(), w.k.ptrs, exl3_scratch,
-                                    impl_->k_raw.data(), M, stream);
-            cuda::exl3_linear_bf16(impl_->normalized.data(), w.v.ptrs, exl3_scratch,
-                                    impl_->v_raw.data(), M, stream);
-            const int visible_len = state.sequence_length + M;
-            if (config_.enable_paged_int8_kv) {
-                auto& cache = *state.attention_paged_kv_caches[attn_index];
-                const int sequence_id = state.attention_paged_sequence_ids[attn_index];
-                if (cache.sequence_length(sequence_id) != state.sequence_length) {
-                    throw std::logic_error("paged KV length does not match model sequence length");
+        NvtxRange chunk_nvtx("chunk");
+        start_prof();
+        {
+            NvtxRange nvtx("embed");
+            for (int r = 0; r < num_ranks; ++r) {
+                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                const cudaStream_t s = rank_stream(r);
+                cuda::DeviceGuard guard(rank.device_id);
+                cuda::cuda_check(cudaMemcpyAsync(rank.ids.data(), chunk_tokens.data(),
+                                                 chunk_tokens.size_bytes(), cudaMemcpyHostToDevice, s),
+                                 "copy Qwen3.8-27B token IDs");
+                embedding_lookup_bf16<<<(M * H + 255) / 256, 256, 0, s>>>(
+                    rank.embedding.data_as<const __nv_bfloat16>(),
+                    rank.ids.data_as<const std::int32_t>(),
+                    rank.x.data_as<__nv_bfloat16>(), M, H, V);
+                cuda::cuda_check(cudaGetLastError(), "Qwen3.8-27B embedding lookup");
+            }
+        }
+        end_prof(impl_->last_timings.embed_ms);
+
+        const auto run_linear = [&](int r,
+                                    const void* in_bf16,
+                                    const Exl3Projection& proj,
+                                    void* out_bf16,
+                                    int m_rows) {
+            auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+            const cudaStream_t s = rank_stream(r);
+            cuda::DeviceGuard guard(rank.device_id);
+            if (config_.enable_w6a8_otf) {
+                if (prof && r == 0) {
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof quant start");
+                    {
+                        NvtxRange nvtx("hadamard_quant");
+                        cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                            in_bf16, proj.ptrs.suh_f16, rank.w6a8_a_had_i8.data_as<std::int8_t>(),
+                            rank.w6a8_act_scales_f32.data_as<float>(), m_rows, proj.ptrs.k, s);
+                    }
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof quant end");
+                    impl_->last_timings.input_quant_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof gemm start");
+                    {
+                        NvtxRange nvtx("w6a8_gemm");
+                        cuda::exl3_w6a8_gemm_only_bf16(
+                            rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
+                            rank.w6a8_act_scales_f32.data_as<const float>(),
+                            proj.ptrs, rank.w6a8_split_c_i32.data_as<std::int32_t>(), 16, out_bf16, m_rows, s);
+                    }
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof gemm end");
+                    impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+                } else {
+                    {
+                        NvtxRange nvtx("hadamard_quant");
+                        cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                            in_bf16, proj.ptrs.suh_f16, rank.w6a8_a_had_i8.data_as<std::int8_t>(),
+                            rank.w6a8_act_scales_f32.data_as<float>(), m_rows, proj.ptrs.k, s);
+                    }
+                    {
+                        NvtxRange nvtx("w6a8_gemm");
+                        cuda::exl3_w6a8_gemm_only_bf16(
+                            rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
+                            rank.w6a8_act_scales_f32.data_as<const float>(),
+                            proj.ptrs, rank.w6a8_split_c_i32.data_as<std::int32_t>(), 16, out_bf16, m_rows, s);
+                    }
                 }
-                launch_qsa_prep_qkv_rope_step(
-                    impl_->q_raw.data(), impl_->k_raw.data(), impl_->v_raw.data(),
-                    w.q_norm.data(), w.k_norm.data(), impl_->pos_cos.data(), impl_->pos_sin.data(),
-                    impl_->q_states.data(), impl_->gate_states.data(), impl_->k_step.data(), impl_->v_step.data(),
-                    1, M, state.sequence_length, config_.max_seq_len,
-                    config_.model.num_attention_heads, config_.model.num_key_value_heads,
-                    config_.model.head_dim, kRotaryDim, config_.model.rms_norm_eps, stream);
-                cache.append(sequence_id, impl_->k_step.data(), impl_->v_step.data(), M, stream);
-                const int splits = config_.enable_splitkv_decode && M == 1 && visible_len >= 512
-                    ? std::min(kDenseAttentionMaxSplits, std::max(4, (visible_len + 511) / 512))
-                    : 1;
-                launch_dense_causal_gqa_paged_int8_splitkv_forward(
-                    impl_->q_states.data(), impl_->gate_states.data(), cache.key_data(), cache.value_data(),
-                    cache.key_scales(), cache.value_scales(),
-                    cache.page_table() + static_cast<std::size_t>(sequence_id) * cache.pages_per_sequence(),
-                    splits > 1 ? impl_->attention_split_output.data_as<float>() : nullptr,
-                    splits > 1 ? impl_->attention_split_lse.data_as<float>() : nullptr,
-                    impl_->attn_out.data(), 1, M, state.sequence_length, config_.max_seq_len,
-                    config_.model.num_attention_heads, config_.model.num_key_value_heads,
-                    config_.model.head_dim, cache.page_size(), splits, stream);
             } else {
-                auto& k_cache = state.attention_k_caches[attn_index];
-                auto& v_cache = state.attention_v_caches[attn_index];
-                k_cache.wait_for_uses_on(stream);
-                v_cache.wait_for_uses_on(stream);
-                launch_qsa_prep_qkv_rope_cache(
-                    impl_->q_raw.data(), impl_->k_raw.data(), impl_->v_raw.data(),
-                    w.q_norm.data(), w.k_norm.data(), impl_->pos_cos.data(), impl_->pos_sin.data(),
-                    impl_->q_states.data(), impl_->gate_states.data(), k_cache.data(), v_cache.data(),
-                    1, M, state.sequence_length, config_.max_seq_len,
-                    config_.model.num_attention_heads, config_.model.num_key_value_heads,
-                    config_.model.head_dim, kRotaryDim, config_.model.rms_norm_eps, stream);
-                if (config_.enable_sage_sm86_prefill && M > 1) {
-                    launch_sage_sm86_prefill_gqa(
-                        impl_->q_states.data(), impl_->gate_states.data(), k_cache.data(), v_cache.data(),
-                        impl_->attn_out.data(), M, state.sequence_length, config_.max_seq_len,
-                        config_.model.num_attention_heads, config_.model.num_key_value_heads,
-                        config_.model.head_dim, stream);
-                } else if (config_.enable_splitkv_decode && M == 1 && visible_len >= 512) {
-                    const int splits = std::min(kDenseAttentionMaxSplits,
-                        std::max(4, (visible_len + 511) / 512));
-                    launch_dense_causal_gqa_splitkv_forward(
-                        impl_->q_states.data(), impl_->gate_states.data(), k_cache.data(), v_cache.data(), nullptr,
-                        impl_->attention_split_output.data_as<float>(), impl_->attention_split_lse.data_as<float>(),
-                        impl_->attn_out.data(), 1, state.sequence_length, config_.max_seq_len,
-                        config_.model.num_attention_heads, config_.model.num_key_value_heads,
-                        config_.model.head_dim, splits, stream);
+                cuda::Exl3LinearScratch fp16_scratch{
+                    rank.linear_a_had.data(), rank.split_c.data_as<float>(), 16};
+                if (prof && r == 0) {
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof exl3 start");
+                    {
+                        NvtxRange nvtx("exl3_fp16_gemm");
+                        cuda::exl3_linear_bf16(in_bf16, proj.ptrs, fp16_scratch, out_bf16, m_rows, s);
+                    }
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof exl3 end");
+                    impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
                 } else {
-                    launch_dense_causal_gqa_forward(
-                        impl_->q_states.data(), impl_->gate_states.data(), k_cache.data(), v_cache.data(), nullptr,
-                        impl_->attn_out.data(), 1, M, state.sequence_length, config_.max_seq_len,
-                        config_.model.num_attention_heads, config_.model.num_key_value_heads,
-                        config_.model.head_dim, stream);
+                    NvtxRange nvtx("exl3_fp16_gemm");
+                    cuda::exl3_linear_bf16(in_bf16, proj.ptrs, fp16_scratch, out_bf16, m_rows, s);
                 }
-                k_cache.record_use(stream);
-                v_cache.record_use(stream);
             }
-            cuda::exl3_linear_bf16(impl_->attn_out.data(), w.attn_out.ptrs, exl3_scratch,
-                                    impl_->branch.data(), M, stream);
-            ++attn_index;
+        };
+
+        std::array<LayerWeights, 2> streamed_layers;
+        LayerWeights single_streamed;
+        const auto get_layer = [&](int r, int layer) -> const LayerWeights& {
+            if (config_.enable_tp2) {
+                return impl_->ranks[static_cast<std::size_t>(r)].resident_layers[static_cast<std::size_t>(layer)];
+            }
+            if (r == 0) return single_streamed;
+            return streamed_layers[static_cast<std::size_t>(r)];
+        };
+
+        if (!config_.enable_tp2) {
+            auto& rank = impl_->ranks[0];
+            cuda::DeviceGuard guard(rank.device_id);
+            single_streamed = load_layer_single(
+                *impl_->store, config_.model, 0, *rank.layer_pool, config_.enable_w6a8_otf, rank_stream(0));
         }
 
-        cuda::residual_add_bf16(impl_->x.data(), impl_->branch.data(), impl_->residual.data(), M * H, stream);
-        cuda::grouped_rms_norm_zero_centered_bf16(impl_->residual.data(), w.post_norm.data(),
-            impl_->normalized.data(), M, H, H, config_.model.rms_norm_eps, stream);
-        cuda::exl3_linear_bf16(impl_->normalized.data(), w.mlp_gate.ptrs, exl3_scratch,
-                                impl_->mlp_gate.data(), M, stream);
-        cuda::exl3_linear_bf16(impl_->normalized.data(), w.mlp_up.ptrs, exl3_scratch,
-                                impl_->mlp_up.data(), M, stream);
-        cuda::swiglu_bf16_raw(impl_->mlp_gate.data(), impl_->mlp_up.data(), impl_->mlp_mid.data(),
-                              M * config_.model.intermediate_size, stream);
-        cuda::exl3_linear_bf16(impl_->mlp_mid.data(), w.mlp_down.ptrs, exl3_scratch,
-                                impl_->branch.data(), M, stream);
-        cuda::residual_add_bf16(impl_->residual.data(), impl_->branch.data(), impl_->x.data(), M * H, stream);
-        cuda::cuda_check(cudaStreamSynchronize(stream), "finish Qwen3.8-27B layer");
+        // Layer 0 input RMSNorm into normalized (in TP=2 subsequent layers fuse input_norm into MLP all_reduce).
+        start_prof();
+        {
+            NvtxRange nvtx("rms_norm");
+            for (int r = 0; r < num_ranks; ++r) {
+                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                const cudaStream_t s = rank_stream(r);
+                cuda::DeviceGuard guard(rank.device_id);
+                cuda::grouped_rms_norm_zero_centered_bf16(
+                    rank.x.data(), get_layer(r, 0).input_norm.data(), rank.normalized.data(),
+                    M, H, H, config_.model.rms_norm_eps, s);
+            }
+        }
+        end_prof(impl_->last_timings.other_ms);
+
+        std::size_t gdn_index = 0;
+        std::size_t attn_index = 0;
+        for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
+            if (!config_.enable_tp2 && layer > 0) {
+                auto& rank = impl_->ranks[0];
+                cuda::DeviceGuard guard(rank.device_id);
+                single_streamed = {};
+                single_streamed = load_layer_single(
+                    *impl_->store, config_.model, layer, *rank.layer_pool, config_.enable_w6a8_otf, rank_stream(0));
+                start_prof();
+                {
+                    NvtxRange nvtx("rms_norm");
+                    cuda::grouped_rms_norm_zero_centered_bf16(
+                        rank.x.data(), single_streamed.input_norm.data(), rank.normalized.data(),
+                        M, H, H, config_.model.rms_norm_eps, rank_stream(0));
+                }
+                end_prof(impl_->last_timings.other_ms);
+            }
+            if (layer == 0 && !config_.enable_tp2) {
+                dump_bf16_if_env("norm_in", r0.normalized.data(), static_cast<std::size_t>(M) * H, layer, M, rank_stream(0));
+            }
+
+            if (config_.model.layer_kind(layer) == Qwen35LayerKind::Gdn) {
+                for (int r = 0; r < num_ranks; ++r) {
+                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                    const auto& w = get_layer(r, layer);
+                    const cudaStream_t s = rank_stream(r);
+                    cuda::DeviceGuard guard(rank.device_id);
+
+                    run_linear(r, rank.normalized.data(), w.qkv, rank.qkv.data(), M);
+                    if (layer == 0 && r == 0 && !config_.enable_tp2) {
+                        dump_bf16_if_env("qkv_out", rank.qkv.data(), static_cast<std::size_t>(M) * gdn_conv_local, layer, M, s);
+                    }
+                    run_linear(r, rank.normalized.data(), w.z, rank.z.data(), M);
+                    if (layer == 0 && r == 0 && !config_.enable_tp2) {
+                        dump_bf16_if_env("z_out", rank.z.data(), static_cast<std::size_t>(M) * gdn_val_local, layer, M, s);
+                    }
+
+                    if (r == 0) start_prof();
+                    {
+                        NvtxRange nvtx("gdn_proj_ab");
+                        if (w.in_proj_a.dtype() == safetensors::DType::F16 ||
+                            w.in_proj_b.dtype() == safetensors::DType::F16) {
+                            cuda::bf16_to_f16(rank.normalized.data(), rank.input_f16.data(), Hbytes / 2, s);
+                        }
+                        const auto linear_ab = [&](const cuda::DeviceTensor& weight,
+                                                   cuda::DeviceTensor& out_f16,
+                                                   cuda::DeviceTensor& out_bf16) {
+                            if (weight.dtype() == safetensors::DType::F16) {
+                                rank.gemm->linear_f16(rank.input_f16.data(), weight.data(), out_f16.data(),
+                                                      M, gdn_heads_local, H, s);
+                                cuda::f16_to_bf16(out_f16.data(), out_bf16.data(),
+                                                  static_cast<std::size_t>(M) * gdn_heads_local, s);
+                            } else {
+                                rank.gemm->linear(rank.normalized.data(), weight.data(), out_bf16.data(),
+                                                  M, gdn_heads_local, H, s);
+                            }
+                        };
+                        linear_ab(w.in_proj_a, rank.a_f16, rank.a_bf16);
+                        linear_ab(w.in_proj_b, rank.b_f16, rank.b_bf16);
+                    }
+
+                    auto& conv_state = (r == 0) ? state.gdn_conv_states[gdn_index]
+                                                : state.tp1_gdn_conv_states[gdn_index];
+                    auto& recurrent_state = (r == 0) ? state.gdn_recurrent_states[gdn_index]
+                                                     : state.tp1_gdn_recurrent_states[gdn_index];
+                    conv_state.wait_for_uses_on(s);
+                    recurrent_state.wait_for_uses_on(s);
+                    {
+                        NvtxRange nvtx("gdn_conv1d");
+                        qwen35_gdn_causal_conv1d_silu(
+                            rank.qkv.data(), w.conv1d.data(), conv_state.data(),
+                            rank.q.data(), rank.k.data(), rank.v.data(),
+                            chunk_b, chunk_t, gdn_conv_local, gdn_key_local, gdn_val_local,
+                            state.sequence_length != 0, s);
+                    }
+                    {
+                        NvtxRange nvtx("gdn_gates");
+                        qwen35_gdn_compute_gates(
+                            rank.b_bf16.data(), rank.a_bf16.data(), w.dt_bias.data(), w.a_log.data(),
+                            rank.beta.data_as<float>(), rank.g.data_as<float>(), M, gdn_heads_local, s);
+                    }
+                    {
+                        NvtxRange nvtx("gdn_delta_rule");
+                        qwen35_gdn_delta_rule(
+                            rank.q.data(), rank.k.data(), rank.v.data(),
+                            rank.beta.data_as<const float>(), rank.g.data_as<const float>(),
+                            recurrent_state.data_as<float>(), rank.core.data(),
+                            chunk_b, chunk_t, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim,
+                            state.sequence_length != 0, s);
+                    }
+                    {
+                        NvtxRange nvtx("gdn_norm");
+                        cuda::gated_rms_norm_silu_bf16(
+                            rank.core.data(), rank.z.data(), w.gdn_norm.data(), rank.gated.data(),
+                            M * gdn_heads_local, kGdnHeadDim, config_.model.rms_norm_eps, s);
+                    }
+                    conv_state.record_use(s);
+                    recurrent_state.record_use(s);
+                    if (prof && r == 0) end_prof(impl_->last_timings.attn_gdn_ms);
+
+                    run_linear(r, rank.gated.data(), w.gdn_out, rank.branch.data(), M);
+                    if (layer == 0 && r == 0 && !config_.enable_tp2) {
+                        dump_bf16_if_env("gated_in", rank.gated.data(), static_cast<std::size_t>(M) * gdn_val_local, layer, M, s);
+                    }
+                }
+                ++gdn_index;
+            } else {
+                const int visible_len = state.sequence_length + chunk_t;
+                for (int r = 0; r < num_ranks; ++r) {
+                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                    const auto& w = get_layer(r, layer);
+                    const cudaStream_t s = rank_stream(r);
+                    cuda::DeviceGuard guard(rank.device_id);
+
+                    run_linear(r, rank.normalized.data(), w.q, rank.q_raw.data(), M);
+                    run_linear(r, rank.normalized.data(), w.k, rank.k_raw.data(), M);
+                    run_linear(r, rank.normalized.data(), w.v, rank.v_raw.data(), M);
+
+                    if (r == 0) start_prof();
+                    if (config_.enable_paged_int8_kv) {
+                        auto& cache = *state.attention_paged_kv_caches[attn_index];
+                        const int sequence_id = state.attention_paged_sequence_ids[attn_index];
+                        if (cache.sequence_length(sequence_id) != state.sequence_length) {
+                            throw std::logic_error("paged KV length does not match model sequence length");
+                        }
+                        {
+                            NvtxRange nvtx("full_attn_prep_rope");
+                            launch_qsa_prep_qkv_rope_step(
+                                rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
+                                w.q_norm.data(), w.k_norm.data(), rank.pos_cos.data(), rank.pos_sin.data(),
+                                rank.q_states.data(), rank.gate_states.data(), rank.k_step.data(), rank.v_step.data(),
+                                chunk_b, chunk_t, state.sequence_length, state.max_seq_len,
+                                local_q_heads, local_kv_heads, config_.model.head_dim, kRotaryDim,
+                                config_.model.rms_norm_eps, s);
+                            cache.append(sequence_id, rank.k_step.data(), rank.v_step.data(), chunk_t, s);
+                        }
+                        const int splits = config_.enable_splitkv_decode && chunk_t == 1 && visible_len >= 512
+                            ? std::min(kDenseAttentionMaxSplits, std::max(4, (visible_len + 511) / 512))
+                            : 1;
+                        {
+                            NvtxRange nvtx("full_attn_core");
+                            launch_dense_causal_gqa_paged_int8_splitkv_forward(
+                                rank.q_states.data(), rank.gate_states.data(), cache.key_data(), cache.value_data(),
+                                cache.key_scales(), cache.value_scales(),
+                                cache.page_table() + static_cast<std::size_t>(sequence_id) * cache.pages_per_sequence(),
+                                splits > 1 ? rank.attention_split_output.data_as<float>() : nullptr,
+                                splits > 1 ? rank.attention_split_lse.data_as<float>() : nullptr,
+                                rank.attn_out.data(), chunk_b, chunk_t, state.sequence_length, state.max_seq_len,
+                                local_q_heads, local_kv_heads, config_.model.head_dim, cache.page_size(), splits, s);
+                        }
+                    } else {
+                        auto& k_cache = (r == 0) ? state.attention_k_caches[attn_index]
+                                                 : state.tp1_attention_k_caches[attn_index];
+                        auto& v_cache = (r == 0) ? state.attention_v_caches[attn_index]
+                                                 : state.tp1_attention_v_caches[attn_index];
+                        k_cache.wait_for_uses_on(s);
+                        v_cache.wait_for_uses_on(s);
+                        {
+                            NvtxRange nvtx("full_attn_prep_rope");
+                            launch_qsa_prep_qkv_rope_cache(
+                                rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
+                                w.q_norm.data(), w.k_norm.data(), rank.pos_cos.data(), rank.pos_sin.data(),
+                                rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(),
+                                chunk_b, chunk_t, state.sequence_length, state.max_seq_len,
+                                local_q_heads, local_kv_heads, config_.model.head_dim, kRotaryDim,
+                                config_.model.rms_norm_eps, s);
+                        }
+                        {
+                            NvtxRange nvtx("full_attn_core");
+                            if (config_.enable_sage_int8_sm86_prefill &&
+                                chunk_b == 1 && chunk_t > 1) {
+                                const SageInt8Sm86Scratch i8_scratch{
+                                    rank.sage_i8_q.data_as<std::int8_t>(),
+                                    rank.sage_i8_q_scales.data_as<float>(),
+                                    rank.sage_i8_k.data_as<std::int8_t>(),
+                                    rank.sage_i8_k_scales.data_as<float>(),
+                                    rank.sage_i8_k_mean.data_as<float>(),
+                                    rank.sage_i8_k_mean_partial.data_as<float>(),
+                                };
+                                const auto pv_mode = (config_.sage_int8_pv_mode == 0)
+                                    ? SageInt8PvMode::Fp16TwoLevel
+                                    : SageInt8PvMode::Bf16Fp32;
+                                const auto k_smooth = (config_.sage_int8_k_smooth_mode == 1)
+                                    ? SageInt8KSmoothMode::None
+                                    : SageInt8KSmoothMode::GlobalMean;
+                                launch_sage_int8_sm86_prefill_gqa(
+                                    rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(),
+                                    i8_scratch, rank.attn_out.data(), chunk_t, state.sequence_length, state.max_seq_len,
+                                    local_q_heads, local_kv_heads, config_.model.head_dim, pv_mode, k_smooth, s);
+                            } else if (config_.enable_sage_sm86_prefill &&
+                                       chunk_b == 1 && chunk_t > 1) {
+                                launch_sage_sm86_prefill_gqa(
+                                    rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(),
+                                    rank.attn_out.data(), chunk_t, state.sequence_length, state.max_seq_len,
+                                    local_q_heads, local_kv_heads, config_.model.head_dim, s);
+                            } else if (config_.enable_splitkv_decode && chunk_t == 1 && visible_len >= 512) {
+                                const int splits = std::min(kDenseAttentionMaxSplits,
+                                                            std::max(4, (visible_len + 511) / 512));
+                                launch_dense_causal_gqa_splitkv_forward(
+                                    rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(), nullptr,
+                                    rank.attention_split_output.data_as<float>(), rank.attention_split_lse.data_as<float>(),
+                                    rank.attn_out.data(), chunk_b, state.sequence_length, state.max_seq_len,
+                                    local_q_heads, local_kv_heads, config_.model.head_dim, splits, s);
+                            } else {
+                                launch_dense_causal_gqa_forward(
+                                    rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(), nullptr,
+                                    rank.attn_out.data(), chunk_b, chunk_t, state.sequence_length, state.max_seq_len,
+                                    local_q_heads, local_kv_heads, config_.model.head_dim, s);
+                            }
+                        }
+                        k_cache.record_use(s);
+                        v_cache.record_use(s);
+                    }
+                    if (prof && r == 0) end_prof(impl_->last_timings.attn_gdn_ms);
+
+                    run_linear(r, rank.attn_out.data(), w.attn_out, rank.branch.data(), M);
+                    if (layer == 3 && r == 0 && !config_.enable_tp2) {
+                        dump_bf16_if_env("attn_out_in", rank.attn_out.data(), static_cast<std::size_t>(M) * 24 * 256, layer, M, s);
+                    }
+                }
+                ++attn_index;
+            }
+
+            if (config_.enable_tp2) {
+                start_prof();
+                {
+                    NvtxRange nvtx("nvlink_all_reduce");
+                    const std::array<const void*, 2> ar_in{impl_->ranks[0].branch.data(), impl_->ranks[1].branch.data()};
+                    const std::array<void*, 2> ar_out{impl_->ranks[0].normalized.data(), impl_->ranks[1].normalized.data()};
+                    const std::array<const void*, 2> ar_res{impl_->ranks[0].x.data(), impl_->ranks[1].x.data()};
+                    const std::array<const void*, 2> ar_nw{get_layer(0, layer).post_norm.data(), get_layer(1, layer).post_norm.data()};
+                    const std::array<void*, 2> ar_pre{impl_->ranks[0].residual.data(), impl_->ranks[1].residual.data()};
+                    impl_->ar_hidden->all_reduce(
+                        ar_in, ar_out, M, {rank_stream(0), rank_stream(1)},
+                        ar_res, ar_nw, config_.model.rms_norm_eps, ar_pre);
+                }
+                end_prof(impl_->last_timings.nvlink_comm_ms);
+            } else {
+                start_prof();
+                {
+                    NvtxRange nvtx("rms_norm");
+                    auto& rank = impl_->ranks[0];
+                    const cudaStream_t s = rank_stream(0);
+                    cuda::residual_add_bf16(rank.x.data(), rank.branch.data(), rank.residual.data(), M * H, s);
+                    cuda::grouped_rms_norm_zero_centered_bf16(
+                        rank.residual.data(), get_layer(0, layer).post_norm.data(), rank.normalized.data(),
+                        M, H, H, config_.model.rms_norm_eps, s);
+                }
+                end_prof(impl_->last_timings.other_ms);
+            }
+
+            for (int r = 0; r < num_ranks; ++r) {
+                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                const auto& w = get_layer(r, layer);
+                const cudaStream_t s = rank_stream(r);
+                cuda::DeviceGuard guard(rank.device_id);
+
+                run_linear(r, rank.normalized.data(), w.mlp_gate, rank.mlp_gate.data(), M);
+                run_linear(r, rank.normalized.data(), w.mlp_up, rank.mlp_up.data(), M);
+                if (r == 0) start_prof();
+                {
+                    NvtxRange nvtx("mlp_swiglu");
+                    cuda::swiglu_bf16_raw(rank.mlp_gate.data(), rank.mlp_up.data(), rank.mlp_mid.data(),
+                                          M * local_I, s);
+                }
+                if (prof && r == 0) end_prof(impl_->last_timings.other_ms);
+                if (layer == 0 && r == 0 && !config_.enable_tp2) {
+                    dump_bf16_if_env("mlp_mid_in", rank.mlp_mid.data(), static_cast<std::size_t>(M) * local_I, layer, M, s);
+                }
+                run_linear(r, rank.mlp_mid.data(), w.mlp_down, rank.branch.data(), M);
+            }
+
+            if (config_.enable_tp2) {
+                start_prof();
+                {
+                    NvtxRange nvtx("nvlink_all_reduce");
+                    const std::array<const void*, 2> ar_in{impl_->ranks[0].branch.data(), impl_->ranks[1].branch.data()};
+                    const std::array<void*, 2> ar_out{impl_->ranks[0].normalized.data(), impl_->ranks[1].normalized.data()};
+                    const std::array<const void*, 2> ar_res{impl_->ranks[0].residual.data(), impl_->ranks[1].residual.data()};
+                    const std::array<void*, 2> ar_pre{impl_->ranks[0].x.data(), impl_->ranks[1].x.data()};
+                    const std::array<const void*, 2> ar_nw = (layer + 1 < config_.model.num_hidden_layers)
+                        ? std::array<const void*, 2>{
+                              get_layer(0, layer + 1).input_norm.data(),
+                              get_layer(1, layer + 1).input_norm.data()}
+                        : std::array<const void*, 2>{
+                              impl_->ranks[0].final_norm.data(),
+                              impl_->ranks[1].final_norm.data()};
+                    impl_->ar_hidden->all_reduce(
+                        ar_in, ar_out, M, {rank_stream(0), rank_stream(1)},
+                        ar_res, ar_nw, config_.model.rms_norm_eps, ar_pre);
+                }
+                end_prof(impl_->last_timings.nvlink_comm_ms);
+            } else {
+                start_prof();
+                {
+                    NvtxRange nvtx("rms_norm");
+                    auto& rank = impl_->ranks[0];
+                    const cudaStream_t s = rank_stream(0);
+                    cuda::residual_add_bf16(rank.residual.data(), rank.branch.data(), rank.x.data(), M * H, s);
+                    cuda::cuda_check(cudaStreamSynchronize(s), "finish Qwen3.8-27B layer");
+                }
+                end_prof(impl_->last_timings.other_ms);
+            }
+        }
+
+        if (!config_.enable_tp2) {
+            start_prof();
+            {
+                NvtxRange nvtx("rms_norm");
+                cuda::grouped_rms_norm_zero_centered_bf16(
+                    r0.x.data(), r0.final_norm.data(), r0.normalized.data(),
+                    M, H, H, config_.model.rms_norm_eps, rank_stream(0));
+            }
+            dump_bf16_if_env("final_norm_in", r0.normalized.data(), static_cast<std::size_t>(M) * H, -1, M, rank_stream(0));
+            end_prof(impl_->last_timings.other_ms);
+        }
+
+        if (compute_logits) {
+            const int logit_rows = last_token_logits_only ? chunk_b : M;
+            const bool pack_batched_last = (last_token_logits_only && chunk_t > 1);
+            if (pack_batched_last) {
+                NvtxRange nvtx("other_logits_pack");
+                for (int r = 0; r < num_ranks; ++r) {
+                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                    const cudaStream_t s = rank_stream(r);
+                    cuda::DeviceGuard guard(rank.device_id);
+                    const auto* src_last = rank.normalized.data_as<const std::uint16_t>() +
+                                           static_cast<std::size_t>(chunk_t - 1) * H;
+                    if (chunk_b == 1) {
+                        cuda::cuda_check(
+                            cudaMemcpyAsync(rank.x.data(), src_last,
+                                            static_cast<std::size_t>(H) * sizeof(std::uint16_t),
+                                            cudaMemcpyDeviceToDevice, s),
+                            "pack last token normalized state");
+                    } else {
+                        cuda::cuda_check(
+                            cudaMemcpy2DAsync(rank.x.data(), static_cast<std::size_t>(H) * sizeof(std::uint16_t),
+                                              src_last, static_cast<std::size_t>(chunk_t) * H * sizeof(std::uint16_t),
+                                              static_cast<std::size_t>(H) * sizeof(std::uint16_t),
+                                              static_cast<std::size_t>(chunk_b),
+                                              cudaMemcpyDeviceToDevice, s),
+                            "pack batched last-token normalized states");
+                    }
+                }
+            }
+            const auto get_logits_src = [&](int r, int row_off) -> const std::uint16_t* {
+                const auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                return (pack_batched_last ? rank.x.data_as<const std::uint16_t>()
+                                          : rank.normalized.data_as<const std::uint16_t>()) +
+                       static_cast<std::size_t>(row_off) * H;
+            };
+            if (!config_.enable_tp2) {
+                run_linear(0, get_logits_src(0, 0), r0.lm_head, dst_logits_bf16, logit_rows);
+            } else {
+                const int gather_cap = impl_->max_gather_tokens;
+                auto* dst_base = static_cast<std::uint16_t*>(dst_logits_bf16);
+                for (int off = 0; off < logit_rows; off += gather_cap) {
+                    const int cnt = std::min(gather_cap, logit_rows - off);
+                    for (int r = 0; r < 2; ++r) {
+                        auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                        run_linear(r, get_logits_src(r, off), rank.lm_head, rank.lm_head_logits_shard.data(), cnt);
+                    }
+                    start_prof();
+                    {
+                        NvtxRange nvtx("nvlink_all_gather");
+                        impl_->ar_logits->all_gather(
+                            {impl_->ranks[0].lm_head_logits_shard.data(), impl_->ranks[1].lm_head_logits_shard.data()},
+                            {dst_base + static_cast<std::size_t>(off) * V,
+                             impl_->ranks[1].lm_head_logits_full_peer.data()},
+                            cnt, local_V, {rank_stream(0), rank_stream(1)});
+                        if (off + cnt < logit_rows) {
+                            for (int r = 0; r < 2; ++r) {
+                                cuda::DeviceGuard guard(impl_->ranks[static_cast<std::size_t>(r)].device_id);
+                                cuda::cuda_check(cudaStreamSynchronize(rank_stream(r)), "sync lm_head gather slice");
+                            }
+                        }
+                    }
+                    end_prof(impl_->last_timings.nvlink_comm_ms);
+                }
+            }
+        }
+        state.sequence_length += chunk_t;
+    };
+
+    const auto wall_start = std::chrono::steady_clock::now();
+    if (batch_size == 1 && seq_len > config_.max_forward_tokens) {
+        int offset = 0;
+        while (offset < seq_len) {
+            const int cnt = std::min(config_.max_forward_tokens, seq_len - offset);
+            const bool is_last = (offset + cnt >= seq_len);
+            const bool want_logits = is_last || !last_token_logits_only;
+            void* dst = nullptr;
+            if (want_logits) {
+                dst = last_token_logits_only
+                    ? logits_bf16
+                    : static_cast<void*>(static_cast<std::uint16_t*>(logits_bf16) +
+                                         static_cast<std::size_t>(offset) * V);
+            }
+            run_chunk(token_ids.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(cnt)),
+                      1, cnt, want_logits, dst);
+            offset += cnt;
+        }
+    } else {
+        if (batch_size * seq_len > std::max(config_.max_forward_tokens, config_.max_batch_size)) {
+            throw std::invalid_argument("Qwen35DenseTextModel::forward_batched exceeds configured scratch tokens");
+        }
+        run_chunk(token_ids, batch_size, seq_len, true, logits_bf16);
     }
 
-    if (gdn_index != 48 || attn_index != 16) {
-        throw std::runtime_error("Qwen3.8-27B state layout does not match the 48/16 layer pattern");
+    {
+        NvtxRange nvtx("forward_sync");
+        for (int r = 0; r < num_ranks; ++r) {
+            cuda::DeviceGuard guard(impl_->ranks[static_cast<std::size_t>(r)].device_id);
+            cuda::cuda_check(cudaStreamSynchronize(rank_stream(r)), "finish Qwen3.8-27B forward");
+        }
     }
-    cuda::grouped_rms_norm_zero_centered_bf16(impl_->x.data(), impl_->final_norm.data(),
-        impl_->normalized.data(), M, H, H, config_.model.rms_norm_eps, stream);
-    cuda::exl3_linear_bf16(impl_->normalized.data(), impl_->lm_head.ptrs, exl3_scratch,
-                            logits_bf16, M, stream);
-    cuda::cuda_check(cudaStreamSynchronize(stream), "finish Qwen3.8-27B forward");
-    state.sequence_length += M;
+    if (sync_ev) {
+        cuda::DeviceGuard guard(r0.device_id);
+        cudaEventDestroy(sync_ev);
+    }
+    impl_->last_timings.total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
 }
 
 const Qwen35DenseTextModelConfig& Qwen35DenseTextModel::config() const noexcept {
     return config_;
+}
+
+void Qwen35DenseTextModel::set_stage_profiling(bool enabled) {
+    config_.enable_stage_profiling = enabled;
+    if (enabled && !impl_->prof_start) {
+        cuda::DeviceGuard guard(impl_->ranks[0].device_id);
+        cuda::cuda_check(cudaEventCreate(&impl_->prof_start), "create prof_start event");
+        cuda::cuda_check(cudaEventCreate(&impl_->prof_end), "create prof_end event");
+    }
+}
+
+const Qwen35StageTimingsMs& Qwen35DenseTextModel::last_stage_timings() const noexcept {
+    return impl_->last_timings;
+}
+
+std::array<std::size_t, 2> Qwen35DenseTextModel::resident_weight_bytes_per_rank() const noexcept {
+    return impl_->weight_bytes_per_rank;
 }
 
 }  // namespace homeengine::runtime

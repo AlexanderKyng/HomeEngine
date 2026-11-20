@@ -595,13 +595,54 @@ void exl3_prepare_w8a8_6bpw(const Exl3ProjectionView& proj,
     }
 }
 
+inline float f16_to_f32_scalar(std::uint16_t h) noexcept
+{
+    const std::uint32_t sign = (h >> 15) & 1u;
+    const std::uint32_t exp = (h >> 10) & 0x1fu;
+    const std::uint32_t mant = h & 0x3ffu;
+    std::uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign << 31;
+        } else {
+            int e = -1;
+            std::uint32_t m = mant;
+            do { m <<= 1; --e; } while (!(m & 0x400u));
+            bits = (sign << 31) | (static_cast<std::uint32_t>(127 - 15 + 1 + e) << 23) |
+                   ((m & 0x3ffu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = (sign << 31) | 0x7f800000u | (mant << 13);
+    } else {
+        bits = (sign << 31) | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+// In-place normalized Walsh-Hadamard transform of 128 floats (1/sqrt(128) scaling).
+inline void fwht128_f32(float* v) noexcept
+{
+    constexpr float rsqrt = 0.08838834764831845f;
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 128; ++i) v[i] *= rsqrt;
+}
+
 static void exl3_prepare_w8a8_impl(const Exl3ProjectionView& proj,
                                   std::int8_t* weights_i8,
                                   float* weight_scales_f32,
                                   bool output_nk)
 {
     const bool format_supported = proj.half_bpw ? proj.bpw == 3
-                                                : (proj.bpw >= 2 && proj.bpw <= 6);
+                                                : (proj.bpw >= 2 && proj.bpw <= 8);
     if (!proj.trellis || proj.k <= 0 || proj.n <= 0 || (proj.k % 128) != 0 ||
         (proj.n % 128) != 0 || !format_supported) {
         throw std::invalid_argument("exl3_prepare_w8a8 requires a supported EXL3 projection");
@@ -668,6 +709,108 @@ void exl3_prepare_w8a8_prepared(const Exl3ProjectionView& proj,
                                 float* weight_scales_f32)
 {
     exl3_prepare_w8a8_impl(proj, weights_nk_i8, weight_scales_f32, true);
+}
+
+// Alternative W6A8 preparation: reconstruct the effective matrix in the original
+// basis, W = diag(suh) @ H128 @ q @ H128 @ diag(svh) (normalized H128 per 128
+// block), then symmetric per-output-column INT8. Runtime then needs no Hadamard
+// transforms at all. `output_nk` selects the W8A8Gemm prepared [N,K] layout.
+static void exl3_prepare_w8a8_orig_base_impl(const Exl3ProjectionView& proj,
+                                             std::int8_t* weights_i8,
+                                             float* weight_scales_f32,
+                                             bool output_nk)
+{
+    const bool format_supported = proj.half_bpw ? proj.bpw == 3
+                                                : (proj.bpw >= 2 && proj.bpw <= 8);
+    if (!proj.trellis || !proj.suh || !proj.svh || proj.k <= 0 || proj.n <= 0 ||
+        (proj.k % 128) != 0 || (proj.n % 128) != 0 || !format_supported) {
+        throw std::invalid_argument("exl3_prepare_w8a8_orig_base requires a supported EXL3 projection");
+    }
+    if (!weights_i8 || !weight_scales_f32) {
+        throw std::invalid_argument("exl3_prepare_w8a8_orig_base requires output buffers");
+    }
+    const int k = proj.k;
+    const int n = proj.n;
+    const int tiles_k = k / 16;
+    const int tiles_n = n / 16;
+    const std::size_t tile_u16 = proj.half_bpw ? 56u : static_cast<std::size_t>(16 * proj.bpw);
+
+    // Decode the rotated-basis q [K,N] once (FP32).
+    std::vector<float> q(static_cast<std::size_t>(k) * n);
+    #pragma omp parallel for schedule(static)
+    for (int tn = 0; tn < tiles_n; ++tn) {
+        for (int tk = 0; tk < tiles_k; ++tk) {
+            float decoded[16][16];
+            const auto* tile = proj.trellis +
+                (static_cast<std::size_t>(tk) * tiles_n + tn) * tile_u16;
+            decode_mul1_tile_scalar(tile, proj.bpw, proj.half_bpw, decoded);
+            for (int i = 0; i < 16; ++i)
+                for (int j = 0; j < 16; ++j)
+                    q[static_cast<std::size_t>(tk * 16 + i) * n + (tn * 16 + j)] = decoded[i][j];
+        }
+    }
+
+    std::vector<float> suh_f(k), svh_f(n);
+    for (int i = 0; i < k; ++i) suh_f[i] = f16_to_f32_scalar(proj.suh[i]);
+    for (int j = 0; j < n; ++j) svh_f[j] = f16_to_f32_scalar(proj.svh[j]);
+
+    // W = diag(suh) @ Hn @ q @ Hn @ diag(svh), applied per 128 block.
+    // Pass 1: Hn along K, then scale rows by suh.
+    #pragma omp parallel for schedule(static)
+    for (int kb = 0; kb < k / 128; ++kb) {
+        float buf[128];
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < 128; ++i) buf[i] = q[static_cast<std::size_t>(kb * 128 + i) * n + j];
+            fwht128_f32(buf);
+            for (int i = 0; i < 128; ++i)
+                q[static_cast<std::size_t>(kb * 128 + i) * n + j] = buf[i] * suh_f[kb * 128 + i];
+        }
+    }
+    // Pass 2: Hn along N per 128 block, then scale columns by svh. Column-major
+    // staging keeps the transform cache friendly.
+    #pragma omp parallel for schedule(static)
+    for (int nb = 0; nb < n / 128; ++nb) {
+        float buf[128];
+        for (int i = 0; i < k; ++i) {
+            for (int j = 0; j < 128; ++j) buf[j] = q[static_cast<std::size_t>(i) * n + (nb * 128 + j)];
+            fwht128_f32(buf);
+            for (int j = 0; j < 128; ++j)
+                q[static_cast<std::size_t>(i) * n + (nb * 128 + j)] = buf[j] * svh_f[nb * 128 + j];
+        }
+    }
+
+    // Per-output-column symmetric INT8.
+    #pragma omp parallel for schedule(static)
+    for (int nb = 0; nb < n; ++nb) {
+        float m = 0.0f;
+        for (int i = 0; i < k; ++i) m = std::max(m, std::fabs(q[static_cast<std::size_t>(i) * n + nb]));
+        weight_scales_f32[nb] = m == 0.0f ? 1.0f : m / 127.0f;
+    }
+    #pragma omp parallel for schedule(static)
+    for (int nb = 0; nb < n; ++nb) {
+        const float s = weight_scales_f32[nb];
+        for (int i = 0; i < k; ++i) {
+            const float v = q[static_cast<std::size_t>(i) * n + nb];
+            const int bounded = std::max(-127, std::min(127, static_cast<int>(std::nearbyint(v / s))));
+            const std::size_t offset = output_nk ? static_cast<std::size_t>(nb) * k + i
+                                                 : static_cast<std::size_t>(i) * n + nb;
+            weights_i8[offset] = static_cast<std::int8_t>(bounded);
+        }
+    }
+}
+
+void exl3_prepare_w8a8_orig_base(const Exl3ProjectionView& proj,
+                                 std::int8_t* weights_kn_i8,
+                                 float* weight_scales_f32)
+{
+    exl3_prepare_w8a8_orig_base_impl(proj, weights_kn_i8, weight_scales_f32, false);
+}
+
+void exl3_prepare_w8a8_orig_base_prepared(const Exl3ProjectionView& proj,
+                                          std::int8_t* weights_nk_i8,
+                                          float* weight_scales_f32)
+{
+    exl3_prepare_w8a8_orig_base_impl(proj, weights_nk_i8, weight_scales_f32, true);
 }
 
 void validate_exl3_projection(const Exl3ProjectionView& proj)
