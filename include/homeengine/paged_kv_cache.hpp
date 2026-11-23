@@ -1,5 +1,7 @@
 #pragma once
 
+#include "homeengine/kvarn_kv_cache.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <cstdint>

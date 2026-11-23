@@ -4,6 +4,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cstdint>
 #include <filesystem>
 
 namespace homeengine::runtime {
@@ -12,6 +13,19 @@ enum class Qwen35LayerKind {
     Gdn,
     FullAttention,
 };
+
+enum class RopeProfile : std::uint8_t {
+    Native = 0,  // default M-RoPE, max 262,144 tokens
+    Yarn2 = 1,   // static YaRN factor=2.0 M-RoPE, max 524,288 tokens
+};
+
+[[nodiscard]] inline const char* rope_profile_name(RopeProfile profile) noexcept {
+    return (profile == RopeProfile::Yarn2) ? "yarn2" : "native";
+}
+
+[[nodiscard]] inline int rope_profile_max_seq_len(RopeProfile profile) noexcept {
+    return (profile == RopeProfile::Yarn2) ? 524288 : 262144;
+}
 
 struct Qwen35DenseTextConfig {
     std::filesystem::path checkpoint_dir;

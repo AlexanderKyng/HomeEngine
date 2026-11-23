@@ -802,8 +802,12 @@ struct RankRuntime {
     cuda::DeviceTensor mlp_gate;
     cuda::DeviceTensor mlp_up;
     cuda::DeviceTensor mlp_mid;
-    cuda::DeviceTensor pos_cos;
-    cuda::DeviceTensor pos_sin;
+    cuda::DeviceTensor native_pos_cos;
+    cuda::DeviceTensor native_pos_sin;
+    cuda::DeviceTensor yarn2_pos_cos;
+    cuda::DeviceTensor yarn2_pos_sin;
+    int native_max_seq_len = 0;
+    int yarn2_max_seq_len = 0;
     cuda::DeviceTensor attention_split_output;
     cuda::DeviceTensor attention_split_lse;
     cuda::DeviceTensor k_step;
@@ -816,6 +820,11 @@ struct RankRuntime {
     cuda::DeviceTensor sage_i8_k_scales;
     cuda::DeviceTensor sage_i8_k_mean;
     cuda::DeviceTensor sage_i8_k_mean_partial;
+    cuda::DeviceTensor kvarn_q_i8;
+    cuda::DeviceTensor kvarn_q_scales;
+    cuda::DeviceTensor kvarn_seq_ids_dev;
+    cuda::DeviceTensor kvarn_past_lens_dev;
+    std::vector<std::shared_ptr<KvarnPagedKvCache>> kvarn_kv_caches;
 
     void init_stream() {
         if (!stream) {
@@ -864,8 +873,12 @@ struct RankRuntime {
         mlp_gate = {};
         mlp_up = {};
         mlp_mid = {};
-        pos_cos = {};
-        pos_sin = {};
+        native_pos_cos = {};
+        native_pos_sin = {};
+        yarn2_pos_cos = {};
+        yarn2_pos_sin = {};
+        native_max_seq_len = 0;
+        yarn2_max_seq_len = 0;
         attention_split_output = {};
         attention_split_lse = {};
         k_step = {};
@@ -878,6 +891,11 @@ struct RankRuntime {
         sage_i8_k_scales = {};
         sage_i8_k_mean = {};
         sage_i8_k_mean_partial = {};
+        kvarn_q_i8 = {};
+        kvarn_q_scales = {};
+        kvarn_seq_ids_dev = {};
+        kvarn_past_lens_dev = {};
+        kvarn_kv_caches.clear();
         gemm.reset();
         scratch_pool.reset();
         layer_pool.reset();
@@ -925,13 +943,56 @@ struct Qwen35DenseTextModel::Impl {
     std::unique_ptr<cuda::NvlinkAllReduceBf16> ar_logits;
     int max_gather_tokens = kMinLogitsGatherChunk;
     bool loaded = false;
+    bool resolved_sage_int8_prefill = false;
+    KvCacheBackend resolved_kv_backend = KvCacheBackend::ContiguousBf16;
     std::array<std::size_t, 2> weight_bytes_per_rank{0, 0};
     Qwen35StageTimingsMs last_timings{};
     cudaEvent_t prof_start = nullptr;
     cudaEvent_t prof_end = nullptr;
 };
 
+namespace {
+
+bool is_kvarn_backend(KvCacheBackend b) noexcept {
+    return b == KvCacheBackend::K8V2Kvarn || b == KvCacheBackend::K4V2Kvarn;
+}
+
+struct KvarnStateLease {
+    std::vector<std::weak_ptr<KvarnPagedKvCache>> c0;
+    std::vector<std::weak_ptr<KvarnPagedKvCache>> c1;
+    std::vector<int> s0;
+    std::vector<int> s1;
+    std::array<int, 2> devs{0, 1};
+    int batch_size = 1;
+    bool tp2 = false;
+
+    ~KvarnStateLease() {
+        const std::size_t bsz = static_cast<std::size_t>(std::max(1, batch_size));
+        for (std::size_t i = 0; i < s0.size(); ++i) {
+            const std::size_t layer = i / bsz;
+            if (layer < c0.size()) {
+                if (auto cache = c0[layer].lock()) {
+                    try { cache->release_sequence(s0[i], nullptr); } catch (...) {}
+                }
+            }
+        }
+        if (tp2) {
+            for (std::size_t i = 0; i < s1.size(); ++i) {
+                const std::size_t layer = i / bsz;
+                if (layer < c1.size()) {
+                    if (auto cache = c1[layer].lock()) {
+                        try { cache->release_sequence(s1[i], nullptr); } catch (...) {}
+                    }
+                }
+            }
+        }
+    }
+};
+
+}  // namespace
+
 void Qwen35DenseTextState::reset(cudaStream_t stream) {
+    const std::size_t bsz = static_cast<std::size_t>(std::max(1, batch_size));
     {
         cuda::DeviceGuard guard(tp_devices[0]);
         for (auto& state : gdn_conv_states) state.zero_async(stream);
@@ -942,11 +1003,19 @@ void Qwen35DenseTextState::reset(cudaStream_t stream) {
             cache.release_sequence(sequence_id, stream);
             attention_paged_sequence_ids[i] = cache.create_sequence();
         }
+        for (std::size_t i = 0; i < kvarn_r0_seq_ids.size(); ++i) {
+            const std::size_t layer = i / bsz;
+            attention_kvarn_kv_caches[layer]->reset_sequence(kvarn_r0_seq_ids[i], stream);
+        }
     }
     if (enable_tp2) {
         cuda::DeviceGuard guard(tp_devices[1]);
         for (auto& state : tp1_gdn_conv_states) state.zero_async(nullptr);
         for (auto& state : tp1_gdn_recurrent_states) state.zero_async(nullptr);
+        for (std::size_t i = 0; i < kvarn_r1_seq_ids.size(); ++i) {
+            const std::size_t layer = i / bsz;
+            tp1_attention_kvarn_kv_caches[layer]->reset_sequence(kvarn_r1_seq_ids[i], nullptr);
+        }
         cuda::cuda_check(cudaDeviceSynchronize(), "reset TP=2 rank 1 states");
     }
     sequence_length = 0;
@@ -955,11 +1024,24 @@ void Qwen35DenseTextState::reset(cudaStream_t stream) {
 Qwen35DenseTextModel::Qwen35DenseTextModel(Qwen35DenseTextModelConfig config)
     : config_(std::move(config)), impl_(std::make_unique<Impl>(config_)) {
     config_.model.validate();
+    impl_->resolved_kv_backend =
+        (config_.kv_cache_backend != KvCacheBackend::ContiguousBf16)
+            ? config_.kv_cache_backend
+            : (config_.enable_paged_int8_kv ? KvCacheBackend::PagedInt8
+                                             : KvCacheBackend::ContiguousBf16);
+    if (impl_->resolved_kv_backend == KvCacheBackend::PagedInt8) {
+        config_.enable_paged_int8_kv = true;
+    }
+    const bool use_kvarn = is_kvarn_backend(impl_->resolved_kv_backend);
     if (config_.model.checkpoint_dir.empty() || config_.max_seq_len <= 0 ||
         config_.max_forward_tokens <= 0 || config_.max_forward_tokens > config_.max_seq_len ||
         config_.max_batch_size <= 0 ||
         config_.kv_page_size <= 0 || config_.max_kv_physical_pages < 0 ||
-        (config_.enable_sage_sm86_prefill && config_.enable_paged_int8_kv)) {
+        (use_kvarn && (config_.kvarn_group_size != 128 || config_.kvarn_sink_tokens < 0 ||
+                       (config_.kvarn_sink_tokens % 128) != 0 || config_.kvarn_sinkhorn_iters <= 0)) ||
+        (config_.enable_sage_sm86_prefill && (config_.enable_paged_int8_kv || use_kvarn)) ||
+        ((config_.prefill_attention_backend == PrefillAttentionBackend::SageInt8 ||
+          config_.enable_sage_int8_sm86_prefill) && (config_.enable_paged_int8_kv || use_kvarn))) {
         throw std::invalid_argument("Qwen35DenseTextModel requires valid sequence/cache settings");
     }
     if (config_.enable_tp2) {
@@ -968,7 +1050,7 @@ Qwen35DenseTextModel::Qwen35DenseTextModel(Qwen35DenseTextModelConfig config)
             throw std::invalid_argument("Qwen35DenseTextModel TP=2 requires two distinct valid GPU device IDs");
         }
         if (config_.enable_paged_int8_kv) {
-            throw std::invalid_argument("Qwen35DenseTextModel TP=2 currently requires contiguous BF16 KV cache");
+            throw std::invalid_argument("Qwen35DenseTextModel TP=2 requires ContiguousBf16 or KVarN KV cache");
         }
         if ((config_.model.hidden_size % 128) != 0 ||
             ((config_.model.vocab_size / 2) % 128) != 0 ||
@@ -1008,10 +1090,55 @@ void Qwen35DenseTextModel::load() {
     impl_->max_gather_tokens = std::max(kMinLogitsGatherChunk, config_.max_batch_size);
     const std::size_t M_gather = static_cast<std::size_t>(impl_->max_gather_tokens);
 
+    if (config_.max_seq_len <= 0 || config_.max_seq_len > 524288) {
+        throw std::invalid_argument("Qwen35DenseTextModel max_seq_len must be in [1, 524288]");
+    }
+    if (config_.rope_profile == RopeProfile::Native &&
+        !config_.enable_concurrent_rope_profiles &&
+        config_.max_seq_len > rope_profile_max_seq_len(RopeProfile::Native)) {
+        throw std::invalid_argument(
+            "Native RoPE profile max_seq_len cannot exceed 262144; use RopeProfile::Yarn2 for 512K");
+    }
+    const bool need_native_rope =
+        (config_.rope_profile == RopeProfile::Native) || config_.enable_concurrent_rope_profiles;
+    const bool need_yarn2_rope =
+        (config_.rope_profile == RopeProfile::Yarn2) || config_.enable_concurrent_rope_profiles;
+    const int native_rope_max_seq = need_native_rope
+        ? std::min(config_.max_seq_len, rope_profile_max_seq_len(RopeProfile::Native))
+        : 0;
+    const int yarn2_rope_max_seq = need_yarn2_rope
+        ? std::min(config_.max_seq_len, rope_profile_max_seq_len(RopeProfile::Yarn2))
+        : 0;
+
     if (config_.enable_stage_profiling) {
         cuda::DeviceGuard guard(impl_->ranks[0].device_id);
         cuda::cuda_check(cudaEventCreate(&impl_->prof_start), "create prof_start event");
         cuda::cuda_check(cudaEventCreate(&impl_->prof_end), "create prof_end event");
+    }
+
+    bool all_sm86 = true;
+    for (int r = 0; r < num_ranks; ++r) {
+        cudaDeviceProp prop{};
+        cuda::cuda_check(cudaGetDeviceProperties(&prop, impl_->ranks[static_cast<std::size_t>(r)].device_id),
+                         "query device compute capability");
+        if (prop.major != 8 || prop.minor != 6) {
+            all_sm86 = false;
+        }
+    }
+    const bool use_kvarn = is_kvarn_backend(impl_->resolved_kv_backend);
+    const bool sage_int8_compatible =
+        all_sm86 && !config_.enable_paged_int8_kv && !use_kvarn && (config_.model.head_dim == 256);
+    if (config_.prefill_attention_backend == PrefillAttentionBackend::FlashAttn2Bf16 || use_kvarn) {
+        impl_->resolved_sage_int8_prefill = false;
+    } else if (config_.prefill_attention_backend == PrefillAttentionBackend::SageInt8 ||
+               config_.enable_sage_int8_sm86_prefill) {
+        if (!sage_int8_compatible) {
+            throw std::invalid_argument(
+                "SM86 SageAttention INT8 prefill requires SM86 GPUs, contiguous BF16 KV cache, and head_dim=256");
+        }
+        impl_->resolved_sage_int8_prefill = true;
+    } else {
+        impl_->resolved_sage_int8_prefill = config_.enable_w6a8_otf && sage_int8_compatible;
     }
 
     for (int r = 0; r < num_ranks; ++r) {
@@ -1084,6 +1211,7 @@ void Qwen35DenseTextModel::load() {
     for (int r = 0; r < num_ranks; ++r) {
         auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
         cuda::DeviceGuard guard(rank.device_id);
+        const int rope_batch_dim = use_kvarn ? 1 : config_.max_batch_size;
         std::vector<std::size_t> scratch_caps{
             M * sizeof(std::int32_t),                                // ids
             M * H * 2, M * H * 2, M * H * 2, M * H * 2,              // x, residual, normalized, branch
@@ -1097,9 +1225,19 @@ void Qwen35DenseTextModel::load() {
             M * (local_q * 2) * 2, M * local_kv * 2, M * local_kv * 2,  // q_raw, k_raw, v_raw
             M * local_q * 2, M * local_q * 2, M * local_q * 2,       // q_states, gate_states, attn_out
             M * local_I * 2, M * local_I * 2, M * local_I * 2,       // mlp_gate, mlp_up, mlp_mid
-            static_cast<std::size_t>(config_.max_batch_size) * config_.max_seq_len * (kRotaryDim / 2) * 2,
-            static_cast<std::size_t>(config_.max_batch_size) * config_.max_seq_len * (kRotaryDim / 2) * 2,
         };
+        if (native_rope_max_seq > 0) {
+            const std::size_t bytes =
+                static_cast<std::size_t>(rope_batch_dim) * native_rope_max_seq * (kRotaryDim / 2) * 2;
+            scratch_caps.push_back(bytes);
+            scratch_caps.push_back(bytes);
+        }
+        if (yarn2_rope_max_seq > 0) {
+            const std::size_t bytes =
+                static_cast<std::size_t>(rope_batch_dim) * yarn2_rope_max_seq * (kRotaryDim / 2) * 2;
+            scratch_caps.push_back(bytes);
+            scratch_caps.push_back(bytes);
+        }
         if (config_.enable_w6a8_otf) {
             scratch_caps.push_back(M * max_linear * sizeof(std::int8_t));
             scratch_caps.push_back(M * sizeof(float));
@@ -1108,7 +1246,7 @@ void Qwen35DenseTextModel::load() {
             scratch_caps.push_back(M * max_linear * 2);
             scratch_caps.push_back(split_f32_elems * sizeof(float));
         }
-        if (config_.enable_splitkv_decode) {
+        if (config_.enable_splitkv_decode || use_kvarn) {
             scratch_caps.push_back(static_cast<std::size_t>(config_.max_batch_size) * local_q_heads *
                                    kDenseAttentionMaxSplits * config_.model.head_dim * sizeof(float));
             scratch_caps.push_back(static_cast<std::size_t>(config_.max_batch_size) * local_q_heads *
@@ -1118,7 +1256,14 @@ void Qwen35DenseTextModel::load() {
             scratch_caps.push_back(M * local_kv * 2);
             scratch_caps.push_back(M * local_kv * 2);
         }
-        if (config_.enable_sage_int8_sm86_prefill) {
+        if (use_kvarn) {
+            const std::size_t hd = static_cast<std::size_t>(config_.model.head_dim);
+            scratch_caps.push_back(static_cast<std::size_t>(local_q_heads) * M * hd * sizeof(std::int8_t));
+            scratch_caps.push_back(static_cast<std::size_t>(local_q_heads) * M * sizeof(float));
+            scratch_caps.push_back(static_cast<std::size_t>(config_.max_batch_size) * sizeof(std::int32_t));
+            scratch_caps.push_back(static_cast<std::size_t>(config_.max_batch_size) * sizeof(std::int32_t));
+        }
+        if (impl_->resolved_sage_int8_prefill) {
             const std::size_t kvh = static_cast<std::size_t>(config_.model.num_key_value_heads / tp_div);
             const std::size_t hd = static_cast<std::size_t>(config_.model.head_dim);
             const std::size_t max_seq = static_cast<std::size_t>(config_.max_seq_len);
@@ -1178,13 +1323,25 @@ void Qwen35DenseTextModel::load() {
         rank.mlp_gate = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_I});
         rank.mlp_up = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_I});
         rank.mlp_mid = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, local_I});
-        rank.pos_cos = cuda::DeviceTensor::allocate(
-            *rank.scratch_pool, safetensors::DType::BF16,
-            {config_.max_batch_size, config_.max_seq_len, kRotaryDim / 2});
-        rank.pos_sin = cuda::DeviceTensor::allocate(
-            *rank.scratch_pool, safetensors::DType::BF16,
-            {config_.max_batch_size, config_.max_seq_len, kRotaryDim / 2});
-        if (config_.enable_splitkv_decode) {
+        rank.native_max_seq_len = native_rope_max_seq;
+        rank.yarn2_max_seq_len = yarn2_rope_max_seq;
+        if (native_rope_max_seq > 0) {
+            rank.native_pos_cos = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16,
+                {rope_batch_dim, native_rope_max_seq, kRotaryDim / 2});
+            rank.native_pos_sin = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16,
+                {rope_batch_dim, native_rope_max_seq, kRotaryDim / 2});
+        }
+        if (yarn2_rope_max_seq > 0) {
+            rank.yarn2_pos_cos = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16,
+                {rope_batch_dim, yarn2_rope_max_seq, kRotaryDim / 2});
+            rank.yarn2_pos_sin = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::BF16,
+                {rope_batch_dim, yarn2_rope_max_seq, kRotaryDim / 2});
+        }
+        if (config_.enable_splitkv_decode || use_kvarn) {
             rank.attention_split_output = cuda::DeviceTensor::allocate(
                 *rank.scratch_pool, safetensors::DType::F32,
                 {config_.max_batch_size, local_q_heads, kDenseAttentionMaxSplits, config_.model.head_dim});
@@ -1200,7 +1357,52 @@ void Qwen35DenseTextModel::load() {
                 *rank.scratch_pool, safetensors::DType::BF16,
                 {M_int, config_.model.num_key_value_heads / tp_div, config_.model.head_dim});
         }
-        if (config_.enable_sage_int8_sm86_prefill) {
+        if (use_kvarn) {
+            rank.kvarn_q_i8 = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I8,
+                {local_q_heads, M_int, config_.model.head_dim});
+            rank.kvarn_q_scales = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::F32,
+                {local_q_heads, M_int});
+            rank.kvarn_seq_ids_dev = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I32,
+                {config_.max_batch_size});
+            rank.kvarn_past_lens_dev = cuda::DeviceTensor::allocate(
+                *rank.scratch_pool, safetensors::DType::I32,
+                {config_.max_batch_size});
+
+            const int local_kv_heads = config_.model.num_key_value_heads / tp_div;
+            const int max_seqs = std::max({config_.max_kv_sequences, config_.max_batch_size, 1});
+            const int pages_per_seq =
+                (config_.max_seq_len + config_.kvarn_group_size - 1) / config_.kvarn_group_size;
+            const int max_phys_pages = (config_.max_kv_physical_pages > 0)
+                ? config_.max_kv_physical_pages
+                : (pages_per_seq * max_seqs);
+            rank.kvarn_kv_caches.clear();
+            for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
+                if (config_.model.layer_kind(layer) != Qwen35LayerKind::FullAttention) continue;
+                KvarnPagedKvCacheConfig kv_cfg;
+                kv_cfg.device_id = rank.device_id;
+                kv_cfg.max_sequences = max_seqs;
+                kv_cfg.max_seq_len = config_.max_seq_len;
+                kv_cfg.page_size = config_.kvarn_group_size;
+                kv_cfg.max_physical_pages = max_phys_pages;
+                kv_cfg.max_forward_tokens = M_int;
+                kv_cfg.num_kv_heads = local_kv_heads;
+                kv_cfg.head_dim = config_.model.head_dim;
+                kv_cfg.sink_tokens = config_.kvarn_sink_tokens;
+                kv_cfg.sinkhorn_iters = config_.kvarn_sinkhorn_iters;
+                kv_cfg.k_bits = (impl_->resolved_kv_backend == KvCacheBackend::K4V2Kvarn) ? 4 : 8;
+                kv_cfg.v_bits = 2;
+                kv_cfg.enable_k_varn = (impl_->resolved_kv_backend == KvCacheBackend::K4V2Kvarn)
+                    ? true : config_.kvarn_enable_k_varn;
+                kv_cfg.protect_k_sink_tail = (impl_->resolved_kv_backend == KvCacheBackend::K4V2Kvarn)
+                    ? true : config_.kvarn_protect_k_sink_tail;
+                kv_cfg.pv_mma_mode = config_.kvarn_pv_mma_mode;
+                rank.kvarn_kv_caches.push_back(std::make_shared<KvarnPagedKvCache>(std::move(kv_cfg)));
+            }
+        }
+        if (impl_->resolved_sage_int8_prefill) {
             const int local_kv_heads = config_.model.num_key_value_heads / tp_div;
             const int hd = config_.model.head_dim;
             rank.sage_i8_q = cuda::DeviceTensor::allocate(
@@ -1224,10 +1426,22 @@ void Qwen35DenseTextModel::load() {
                     *rank.scratch_pool, safetensors::DType::BF16, {impl_->max_gather_tokens, V});
             }
         }
-        launch_compute_mrope_cos_sin(nullptr, rank.pos_cos.data(), rank.pos_sin.data(),
-                                     config_.max_batch_size, config_.max_seq_len, 0,
-                                     config_.max_seq_len, kRotaryDim, config_.model.rope_theta,
-                                     rank.stream);
+        if (native_rope_max_seq > 0) {
+            RopeScalingParams native_params = RopeScalingParams::default_qwen38();
+            native_params.rope_theta = config_.model.rope_theta;
+            launch_compute_mrope_cos_sin(nullptr, rank.native_pos_cos.data(), rank.native_pos_sin.data(),
+                                         use_kvarn ? 1 : config_.max_batch_size, native_rope_max_seq, 0,
+                                         native_rope_max_seq, kRotaryDim, native_params,
+                                         rank.stream);
+        }
+        if (yarn2_rope_max_seq > 0) {
+            RopeScalingParams yarn2_params = RopeScalingParams::yarn2_qwen38();
+            yarn2_params.rope_theta = config_.model.rope_theta;
+            launch_compute_mrope_cos_sin(nullptr, rank.yarn2_pos_cos.data(), rank.yarn2_pos_sin.data(),
+                                         use_kvarn ? 1 : config_.max_batch_size, yarn2_rope_max_seq, 0,
+                                         yarn2_rope_max_seq, kRotaryDim, yarn2_params,
+                                         rank.stream);
+        }
         cuda::cuda_check(cudaStreamSynchronize(rank.stream), "initialize Qwen3.8-27B RoPE tables");
     }
 
@@ -1242,41 +1456,97 @@ void Qwen35DenseTextModel::load() {
 }
 
 Qwen35DenseTextState Qwen35DenseTextModel::create_state() const {
-    return create_state(1, config_.max_seq_len);
+    return create_state(1, config_.max_seq_len, config_.rope_profile);
 }
 
 Qwen35DenseTextState Qwen35DenseTextModel::create_state(int batch_size, int max_seq_len_override) const {
+    return create_state(batch_size, max_seq_len_override, config_.rope_profile);
+}
+
+Qwen35DenseTextState Qwen35DenseTextModel::create_state(int batch_size,
+                                                        int max_seq_len_override,
+                                                        RopeProfile rope_profile) const {
     if (!impl_->loaded) throw std::logic_error("Qwen35DenseTextModel::create_state called before load()");
     if (batch_size <= 0 || batch_size > config_.max_batch_size) {
         throw std::invalid_argument("Qwen35DenseTextModel::create_state batch_size out of bounds");
     }
-    const int seq_len_cap = (max_seq_len_override > 0) ? max_seq_len_override : config_.max_seq_len;
-    if (seq_len_cap <= 0 || seq_len_cap > config_.max_seq_len) {
-        throw std::invalid_argument("Qwen35DenseTextModel::create_state max_seq_len out of bounds");
+    const int profile_cap = rope_profile_max_seq_len(rope_profile);
+    const int rank_rope_cap = (rope_profile == RopeProfile::Yarn2)
+        ? impl_->ranks[0].yarn2_max_seq_len
+        : impl_->ranks[0].native_max_seq_len;
+    if (rank_rope_cap <= 0) {
+        throw std::invalid_argument(
+            std::string("Qwen35DenseTextModel::create_state requested rope_profile '") +
+            rope_profile_name(rope_profile) + "' which is not initialized on this model");
+    }
+    const int default_cap = std::min(config_.max_seq_len, rank_rope_cap);
+    const int seq_len_cap = (max_seq_len_override > 0) ? max_seq_len_override : default_cap;
+    if (seq_len_cap <= 0 || seq_len_cap > profile_cap || seq_len_cap > rank_rope_cap) {
+        throw std::invalid_argument("Qwen35DenseTextModel::create_state max_seq_len out of bounds for rope_profile");
     }
     const auto& cfg = config_.model;
     const int tp_div = config_.enable_tp2 ? 2 : 1;
     const int conv_dim_local = kGdnConvDim / tp_div;
     const int gdn_heads_local = kGdnHeads / tp_div;
     const int kv_heads_local = cfg.num_key_value_heads / tp_div;
+    const bool use_kvarn = is_kvarn_backend(impl_->resolved_kv_backend);
 
     Qwen35DenseTextState state;
     state.batch_size = batch_size;
     state.max_seq_len = seq_len_cap;
+    state.rope_profile = rope_profile;
     state.enable_tp2 = config_.enable_tp2;
     state.tp_devices = config_.enable_tp2 ? config_.tp_devices : std::array<int, 2>{config_.device_id, config_.device_id};
+    state.kv_cache_backend = impl_->resolved_kv_backend;
     state.gdn_conv_states.reserve(48);
     state.gdn_recurrent_states.reserve(48);
-    state.attention_k_caches.reserve(16);
-    state.attention_v_caches.reserve(16);
+    if (!use_kvarn && !config_.enable_paged_int8_kv) {
+        state.attention_k_caches.reserve(16);
+        state.attention_v_caches.reserve(16);
+    }
     if (config_.enable_tp2) {
         state.tp1_gdn_conv_states.reserve(48);
         state.tp1_gdn_recurrent_states.reserve(48);
-        state.tp1_attention_k_caches.reserve(16);
-        state.tp1_attention_v_caches.reserve(16);
-    } else {
-        state.attention_paged_kv_caches.reserve(config_.enable_paged_int8_kv ? 16 : 0);
-        state.attention_paged_sequence_ids.reserve(config_.enable_paged_int8_kv ? 16 : 0);
+        if (!use_kvarn) {
+            state.tp1_attention_k_caches.reserve(16);
+            state.tp1_attention_v_caches.reserve(16);
+        }
+    } else if (config_.enable_paged_int8_kv) {
+        state.attention_paged_kv_caches.reserve(16);
+        state.attention_paged_sequence_ids.reserve(16);
+    }
+
+    if (use_kvarn) {
+        auto lease = std::make_shared<KvarnStateLease>();
+        lease->tp2 = config_.enable_tp2;
+        lease->batch_size = batch_size;
+        lease->devs = state.tp_devices;
+        state.attention_kvarn_kv_caches = impl_->ranks[0].kvarn_kv_caches;
+        if (config_.enable_tp2) {
+            state.tp1_attention_kvarn_kv_caches = impl_->ranks[1].kvarn_kv_caches;
+        }
+        const std::uint64_t rope_tag = static_cast<std::uint64_t>(rope_profile);
+        state.kvarn_r0_seq_ids.reserve(static_cast<std::size_t>(16 * batch_size));
+        for (const auto& cache : state.attention_kvarn_kv_caches) {
+            lease->c0.push_back(cache);
+            for (int b = 0; b < batch_size; ++b) {
+                const int sid = cache->create_sequence(rope_tag);
+                state.kvarn_r0_seq_ids.push_back(sid);
+                lease->s0.push_back(sid);
+            }
+        }
+        if (config_.enable_tp2) {
+            state.kvarn_r1_seq_ids.reserve(static_cast<std::size_t>(16 * batch_size));
+            for (const auto& cache : state.tp1_attention_kvarn_kv_caches) {
+                lease->c1.push_back(cache);
+                for (int b = 0; b < batch_size; ++b) {
+                    const int sid = cache->create_sequence(rope_tag);
+                    state.kvarn_r1_seq_ids.push_back(sid);
+                    lease->s1.push_back(sid);
+                }
+            }
+        }
+        state.kvarn_lease = std::move(lease);
     }
 
     const int num_ranks = config_.enable_tp2 ? 2 : 1;
@@ -1289,7 +1559,7 @@ Qwen35DenseTextState Qwen35DenseTextModel::create_state(int batch_size, int max_
                 caps.push_back(static_cast<std::size_t>(batch_size) * conv_dim_local * 4 * 2);
                 caps.push_back(static_cast<std::size_t>(batch_size) * gdn_heads_local *
                                kGdnHeadDim * kGdnHeadDim * sizeof(float));
-            } else if (!config_.enable_paged_int8_kv) {
+            } else if (!config_.enable_paged_int8_kv && !use_kvarn) {
                 const std::size_t kv = static_cast<std::size_t>(batch_size) * seq_len_cap *
                                        kv_heads_local * cfg.head_dim * sizeof(std::uint16_t);
                 caps.push_back(kv);
@@ -1310,7 +1580,7 @@ Qwen35DenseTextState Qwen35DenseTextModel::create_state(int batch_size, int max_
                     *pool, safetensors::DType::F32, {batch_size, gdn_heads_local, kGdnHeadDim, kGdnHeadDim}));
                 conv_vec.back().zero_async(nullptr);
                 rec_vec.back().zero_async(nullptr);
-            } else {
+            } else if (!use_kvarn) {
                 if (config_.enable_paged_int8_kv) {
                     const int full_pages = static_cast<int>(
                         (static_cast<std::int64_t>(seq_len_cap) + config_.kv_page_size - 1) /
@@ -1357,6 +1627,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                                            bool last_token_logits_only,
                                            cudaStream_t stream) {
     if (!impl_->loaded) throw std::logic_error("Qwen35DenseTextModel::forward called before load()");
+    const bool use_kvarn = is_kvarn_backend(impl_->resolved_kv_backend);
     if (batch_size <= 0 || seq_len <= 0 || batch_size != state.batch_size ||
         token_ids.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len) ||
         state.sequence_length < 0 ||
@@ -1364,13 +1635,19 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
         (batch_size > 1 && static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len) >
              static_cast<std::size_t>(std::max(config_.max_forward_tokens, config_.max_batch_size))) ||
         state.enable_tp2 != config_.enable_tp2 ||
+        state.kv_cache_backend != impl_->resolved_kv_backend ||
         state.gdn_conv_states.size() != 48 || state.gdn_recurrent_states.size() != 48 ||
         (config_.enable_tp2 &&
             (state.tp1_gdn_conv_states.size() != 48 || state.tp1_gdn_recurrent_states.size() != 48 ||
-             state.tp1_attention_k_caches.size() != 16 || state.tp1_attention_v_caches.size() != 16)) ||
-        (config_.enable_paged_int8_kv &&
+             (use_kvarn ? (state.tp1_attention_kvarn_kv_caches.size() != 16 ||
+                           state.kvarn_r1_seq_ids.size() != static_cast<std::size_t>(16 * batch_size))
+                        : (state.tp1_attention_k_caches.size() != 16 || state.tp1_attention_v_caches.size() != 16)))) ||
+        (use_kvarn &&
+            (state.attention_kvarn_kv_caches.size() != 16 ||
+             state.kvarn_r0_seq_ids.size() != static_cast<std::size_t>(16 * batch_size))) ||
+        (!use_kvarn && config_.enable_paged_int8_kv &&
             (state.attention_paged_kv_caches.size() != 16 || state.attention_paged_sequence_ids.size() != 16)) ||
-        (!config_.enable_paged_int8_kv &&
+        (!use_kvarn && !config_.enable_paged_int8_kv &&
             (state.attention_k_caches.size() != 16 || state.attention_v_caches.size() != 16)) ||
         !logits_bf16) {
         throw std::invalid_argument("Qwen35DenseTextModel::forward received invalid token or state bounds");
@@ -1666,7 +1943,94 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     run_linear(r, rank.normalized.data(), w.v, rank.v_raw.data(), M);
 
                     if (r == 0) start_prof();
-                    if (config_.enable_paged_int8_kv) {
+                    const auto& pos_cos = (state.rope_profile == RopeProfile::Yarn2)
+                        ? rank.yarn2_pos_cos : rank.native_pos_cos;
+                    const auto& pos_sin = (state.rope_profile == RopeProfile::Yarn2)
+                        ? rank.yarn2_pos_sin : rank.native_pos_sin;
+                    const int rank_rope_cap = (state.rope_profile == RopeProfile::Yarn2)
+                        ? rank.yarn2_max_seq_len : rank.native_max_seq_len;
+                    if (!pos_cos || !pos_sin || state.max_seq_len > rank_rope_cap ||
+                        state.max_seq_len > rope_profile_max_seq_len(state.rope_profile)) {
+                        throw std::logic_error("state rope_profile is incompatible with rank RoPE tables");
+                    }
+                    if (is_kvarn_backend(impl_->resolved_kv_backend)) {
+                        auto& cache = *(r == 0 ? state.attention_kvarn_kv_caches[attn_index]
+                                               : state.tp1_attention_kvarn_kv_caches[attn_index]);
+                        const int* seq_ids = (r == 0 ? state.kvarn_r0_seq_ids.data()
+                                                     : state.kvarn_r1_seq_ids.data()) +
+                                             static_cast<std::size_t>(attn_index) * chunk_b;
+                        const std::uint64_t expected_rope_tag = static_cast<std::uint64_t>(state.rope_profile);
+                        for (int b = 0; b < chunk_b; ++b) {
+                            cache.validate_sequence_rope_tag(seq_ids[b], expected_rope_tag);
+                        }
+                        const KvarnAttentionScratch kscratch{
+                            rank.kvarn_q_i8.data_as<std::int8_t>(),
+                            rank.kvarn_q_scales.data_as<float>(),
+                            rank.attention_split_output.data_as<float>(),
+                            rank.attention_split_lse.data_as<float>(),
+                            rank.kvarn_seq_ids_dev.data_as<std::int32_t>(),
+                            rank.kvarn_past_lens_dev.data_as<std::int32_t>(),
+                        };
+                        if (chunk_t == 1) {
+                            NvtxRange nvtx("full_attn_kvarn_prep_append");
+                            if (chunk_b == 1) {
+                                cache.append_fused_prep(
+                                    seq_ids[0], rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
+                                    w.q_norm.data(), w.k_norm.data(), pos_cos.data(), pos_sin.data(),
+                                    rank.q_states.data(), rank.gate_states.data(),
+                                    1, local_q_heads, kRotaryDim, config_.model.rms_norm_eps, s);
+                            } else {
+                                cache.append_fused_prep_batched(
+                                    seq_ids, chunk_b, rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
+                                    w.q_norm.data(), w.k_norm.data(), pos_cos.data(), pos_sin.data(),
+                                    rank.q_states.data(), rank.gate_states.data(),
+                                    local_q_heads, kRotaryDim, config_.model.rms_norm_eps, s);
+                            }
+                            NvtxRange nvtx_core("full_attn_kvarn_decode");
+                            const int max_useful = std::min(kDenseAttentionMaxSplits, (visible_len + 63) / 64);
+                            const int splits = (visible_len >= 256)
+                                ? std::min(max_useful, std::max(1, (82 + chunk_b * local_kv_heads - 1) / (chunk_b * local_kv_heads)))
+                                : 1;
+                            std::vector<int> past_lens(static_cast<std::size_t>(chunk_b), state.sequence_length);
+                            launch_kvarn_sm86_decode_splitkv(
+                                cache, seq_ids, past_lens.data(), false,
+                                rank.q_states.data(), rank.gate_states.data(), kscratch,
+                                rank.attn_out.data(), chunk_b, local_q_heads, splits,
+                                config_.kvarn_pv_mma_mode, s);
+                        } else {
+                            const int local_q_elems = local_q_heads * config_.model.head_dim;
+                            const int local_kv_elems = local_kv_heads * config_.model.head_dim;
+                            for (int b = 0; b < chunk_b; ++b) {
+                                const auto* q_raw_b = rank.q_raw.data_as<const std::uint16_t>() +
+                                    static_cast<std::size_t>(b) * chunk_t * (local_q_elems * 2);
+                                const auto* k_raw_b = rank.k_raw.data_as<const std::uint16_t>() +
+                                    static_cast<std::size_t>(b) * chunk_t * local_kv_elems;
+                                const auto* v_raw_b = rank.v_raw.data_as<const std::uint16_t>() +
+                                    static_cast<std::size_t>(b) * chunk_t * local_kv_elems;
+                                auto* q_st_b = rank.q_states.data_as<std::uint16_t>() +
+                                    static_cast<std::size_t>(b) * chunk_t * local_q_elems;
+                                auto* gate_b = rank.gate_states.data_as<std::uint16_t>() +
+                                    static_cast<std::size_t>(b) * chunk_t * local_q_elems;
+                                auto* out_b = rank.attn_out.data_as<std::uint16_t>() +
+                                    static_cast<std::size_t>(b) * chunk_t * local_q_elems;
+                                {
+                                    NvtxRange nvtx("full_attn_kvarn_prep_append");
+                                    cache.append_fused_prep(
+                                        seq_ids[b], q_raw_b, k_raw_b, v_raw_b,
+                                        w.q_norm.data(), w.k_norm.data(), pos_cos.data(), pos_sin.data(),
+                                        q_st_b, gate_b, chunk_t, local_q_heads, kRotaryDim,
+                                        config_.model.rms_norm_eps, s);
+                                }
+                                {
+                                    NvtxRange nvtx("full_attn_kvarn_prefill");
+                                    launch_kvarn_sm86_prefill_gqa(
+                                        cache, seq_ids[b], q_st_b, gate_b, kscratch, out_b,
+                                        chunk_t, state.sequence_length, local_q_heads,
+                                        config_.kvarn_pv_mma_mode, s);
+                                }
+                            }
+                        }
+                    } else if (config_.enable_paged_int8_kv) {
                         auto& cache = *state.attention_paged_kv_caches[attn_index];
                         const int sequence_id = state.attention_paged_sequence_ids[attn_index];
                         if (cache.sequence_length(sequence_id) != state.sequence_length) {
@@ -1676,9 +2040,9 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                             NvtxRange nvtx("full_attn_prep_rope");
                             launch_qsa_prep_qkv_rope_step(
                                 rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
-                                w.q_norm.data(), w.k_norm.data(), rank.pos_cos.data(), rank.pos_sin.data(),
+                                w.q_norm.data(), w.k_norm.data(), pos_cos.data(), pos_sin.data(),
                                 rank.q_states.data(), rank.gate_states.data(), rank.k_step.data(), rank.v_step.data(),
-                                chunk_b, chunk_t, state.sequence_length, state.max_seq_len,
+                                chunk_b, chunk_t, state.sequence_length, rank_rope_cap,
                                 local_q_heads, local_kv_heads, config_.model.head_dim, kRotaryDim,
                                 config_.model.rms_norm_eps, s);
                             cache.append(sequence_id, rank.k_step.data(), rank.v_step.data(), chunk_t, s);
@@ -1708,15 +2072,15 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                             NvtxRange nvtx("full_attn_prep_rope");
                             launch_qsa_prep_qkv_rope_cache(
                                 rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
-                                w.q_norm.data(), w.k_norm.data(), rank.pos_cos.data(), rank.pos_sin.data(),
+                                w.q_norm.data(), w.k_norm.data(), pos_cos.data(), pos_sin.data(),
                                 rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(),
-                                chunk_b, chunk_t, state.sequence_length, state.max_seq_len,
+                                chunk_b, chunk_t, state.sequence_length, rank_rope_cap,
                                 local_q_heads, local_kv_heads, config_.model.head_dim, kRotaryDim,
                                 config_.model.rms_norm_eps, s);
                         }
                         {
                             NvtxRange nvtx("full_attn_core");
-                            if (config_.enable_sage_int8_sm86_prefill &&
+                            if (impl_->resolved_sage_int8_prefill &&
                                 chunk_b == 1 && chunk_t > 1) {
                                 const SageInt8Sm86Scratch i8_scratch{
                                     rank.sage_i8_q.data_as<std::int8_t>(),
@@ -1973,6 +2337,36 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
 
 const Qwen35DenseTextModelConfig& Qwen35DenseTextModel::config() const noexcept {
     return config_;
+}
+
+bool Qwen35DenseTextModel::using_sage_int8_sm86_prefill() const noexcept {
+    return impl_->resolved_sage_int8_prefill;
+}
+
+KvCacheBackend Qwen35DenseTextModel::resolved_kv_cache_backend() const noexcept {
+    return impl_->resolved_kv_backend;
+}
+
+KvarnKvMemoryBreakdown Qwen35DenseTextModel::kvarn_kv_memory_breakdown(int rank) const {
+    if (rank < 0 || rank >= (config_.enable_tp2 ? 2 : 1)) {
+        throw std::invalid_argument("kvarn_kv_memory_breakdown rank out of range");
+    }
+    KvarnKvMemoryBreakdown sum{};
+    for (const auto& cache : impl_->ranks[static_cast<std::size_t>(rank)].kvarn_kv_caches) {
+        const auto part = cache->memory_breakdown();
+        sum.k_data_bytes += part.k_data_bytes;
+        sum.k_meta_bytes += part.k_meta_bytes;
+        sum.v_data_bytes += part.v_data_bytes;
+        sum.v_meta_bytes += part.v_meta_bytes;
+        sum.sink_tail_pool_bytes += part.sink_tail_pool_bytes;
+        sum.page_table_bytes += part.page_table_bytes;
+        sum.aux_bytes += part.aux_bytes;
+        sum.active_pages += part.active_pages;
+        sum.max_pages += part.max_pages;
+        sum.flushed_v_tiles += part.flushed_v_tiles;
+        sum.total_tokens_stored = std::max(sum.total_tokens_stored, part.total_tokens_stored);
+    }
+    return sum;
 }
 
 void Qwen35DenseTextModel::set_stage_profiling(bool enabled) {

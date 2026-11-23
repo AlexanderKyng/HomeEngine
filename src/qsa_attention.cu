@@ -73,6 +73,15 @@ __device__ __forceinline__ float block_max(float val, float* sh_reduce) {
     return total;
 }
 
+__device__ __forceinline__ float yarn_find_correction_dim(
+    float num_rotations, int dim, double base, int max_position_embeddings) {
+    return static_cast<float>(
+        (static_cast<double>(dim) *
+         log(static_cast<double>(max_position_embeddings) /
+             (static_cast<double>(num_rotations) * 2.0 * 3.14159265358979323846))) /
+        (2.0 * log(base)));
+}
+
 __global__ __launch_bounds__(64)
 void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_3bt,
                                   __nv_bfloat16* __restrict__ pos_cos,
@@ -82,21 +91,61 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
                                   int past_len,
                                   int max_seq_len,
                                   int rotary_dim,
-                                  double rope_theta) {
+                                  RopeScalingParams rope_params) {
     const int j = static_cast<int>(threadIdx.x);
     const int half_rotary = rotary_dim / 2;
     const int t = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     if (j >= half_rotary || t >= seq_len || b >= batch_size) return;
 
-    const double exponent = static_cast<double>(2 * j) / static_cast<double>(rotary_dim);
-    const float inv_freq = static_cast<float>(1.0 / pow(rope_theta, exponent));
+    const float pos_freq = powf(static_cast<float>(rope_params.rope_theta),
+                                static_cast<float>(2 * j) / static_cast<float>(rotary_dim));
+    float inv_freq = 1.0f / pos_freq;
+    float attn_scale = 1.0f;
+
+    if (rope_params.rope_type == RopeType::Yarn) {
+        const float factor = rope_params.factor;
+        const float inv_freq_extrap = inv_freq;
+        const float inv_freq_interp = 1.0f / (factor * pos_freq);
+
+        float low = yarn_find_correction_dim(
+            rope_params.beta_fast, rotary_dim, rope_params.rope_theta,
+            rope_params.original_max_position_embeddings);
+        float high = yarn_find_correction_dim(
+            rope_params.beta_slow, rotary_dim, rope_params.rope_theta,
+            rope_params.original_max_position_embeddings);
+        if (rope_params.truncate) {
+            low = floorf(low);
+            high = ceilf(high);
+        }
+        low = fmaxf(low, 0.0f);
+        high = fminf(high, static_cast<float>(rotary_dim - 1));
+        if (low == high) {
+            high += 0.001f;
+        }
+        const float linear = (static_cast<float>(j) - low) / (high - low);
+        const float ramp = fminf(fmaxf(linear, 0.0f), 1.0f);
+        const float extrap_factor = 1.0f - ramp;
+        inv_freq = inv_freq_interp * (1.0f - extrap_factor) + inv_freq_extrap * extrap_factor;
+
+        if (rope_params.attention_factor_override > 0.0f) {
+            attn_scale = rope_params.attention_factor_override;
+        } else if (factor > 1.0f) {
+            attn_scale = 0.1f * logf(factor) + 1.0f;
+        }
+    }
 
     // mrope_section = [11, 11, 10] interleaved T/H/W across half_rotary=32:
-    // j % 3 == 0 (incl. j=30) -> T (11), j % 3 == 1 (incl. j=31) -> H (11), j % 3 == 2 -> W (10).
+    // j % 3 == 1 && j < section[1]*3 -> H, j % 3 == 2 && j < section[2]*3 -> W, else -> T.
     std::int64_t pos = static_cast<std::int64_t>(past_len + t);
     if (position_ids_3bt != nullptr) {
-        const int modal = j % 3;
+        int modal = 0;
+        const int mod3 = j % 3;
+        if (mod3 == 1 && j < rope_params.mrope_section[1] * 3) {
+            modal = 1;
+        } else if (mod3 == 2 && j < rope_params.mrope_section[2] * 3) {
+            modal = 2;
+        }
         const std::size_t pos_idx =
             (static_cast<std::size_t>(modal) * batch_size + b) * seq_len + t;
         pos = position_ids_3bt[pos_idx];
@@ -105,8 +154,8 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
     const float angle = static_cast<float>(pos) * inv_freq;
     const std::size_t out_idx =
         (static_cast<std::size_t>(b) * max_seq_len + (past_len + t)) * half_rotary + j;
-    pos_cos[out_idx] = __float2bfloat16(cosf(angle));
-    pos_sin[out_idx] = __float2bfloat16(sinf(angle));
+    pos_cos[out_idx] = __float2bfloat16(cosf(angle) * attn_scale);
+    pos_sin[out_idx] = __float2bfloat16(sinf(angle) * attn_scale);
 }
 
 __global__ __launch_bounds__(256)
@@ -1034,6 +1083,67 @@ void QsaLayerState::reset(cudaStream_t stream) {
     current_seq_len = 0;
 }
 
+void compute_rope_inv_freq_and_scale(int rotary_dim,
+                                     const RopeScalingParams& params,
+                                     std::vector<float>& out_inv_freq,
+                                     float& out_attention_factor) {
+    if (rotary_dim <= 0 || rotary_dim % 2 != 0) {
+        throw std::invalid_argument("compute_rope_inv_freq_and_scale requires positive even rotary_dim");
+    }
+    const int half_rot = rotary_dim / 2;
+    out_inv_freq.resize(static_cast<std::size_t>(half_rot));
+    out_attention_factor = 1.0f;
+
+    if (params.rope_type == RopeType::Default) {
+        for (int j = 0; j < half_rot; ++j) {
+            const float pos_freq = std::pow(static_cast<float>(params.rope_theta),
+                                            static_cast<float>(2 * j) / static_cast<float>(rotary_dim));
+            out_inv_freq[static_cast<std::size_t>(j)] = 1.0f / pos_freq;
+        }
+        return;
+    }
+
+    if (params.factor <= 0.0f || params.original_max_position_embeddings <= 0) {
+        throw std::invalid_argument("YaRN requires positive factor and original_max_position_embeddings");
+    }
+    constexpr double kPi = 3.14159265358979323846;
+    auto find_cdim = [&](float num_rot) -> float {
+        return static_cast<float>(
+            (static_cast<double>(rotary_dim) *
+             std::log(static_cast<double>(params.original_max_position_embeddings) /
+                      (static_cast<double>(num_rot) * 2.0 * kPi))) /
+            (2.0 * std::log(params.rope_theta)));
+    };
+    float low = find_cdim(params.beta_fast);
+    float high = find_cdim(params.beta_slow);
+    if (params.truncate) {
+        low = std::floor(low);
+        high = std::ceil(high);
+    }
+    low = std::max(low, 0.0f);
+    high = std::min(high, static_cast<float>(rotary_dim - 1));
+    if (low == high) {
+        high += 0.001f;
+    }
+
+    for (int j = 0; j < half_rot; ++j) {
+        const float pos_freq = std::pow(static_cast<float>(params.rope_theta),
+                                        static_cast<float>(2 * j) / static_cast<float>(rotary_dim));
+        const float inv_ext = 1.0f / pos_freq;
+        const float inv_int = 1.0f / (params.factor * pos_freq);
+        const float ramp = std::min(std::max((static_cast<float>(j) - low) / (high - low), 0.0f), 1.0f);
+        const float ext_factor = 1.0f - ramp;
+        out_inv_freq[static_cast<std::size_t>(j)] =
+            inv_int * (1.0f - ext_factor) + inv_ext * ext_factor;
+    }
+
+    if (params.attention_factor_override > 0.0f) {
+        out_attention_factor = params.attention_factor_override;
+    } else if (params.factor > 1.0f) {
+        out_attention_factor = static_cast<float>(0.1 * std::log(static_cast<double>(params.factor)) + 1.0);
+    }
+}
+
 void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   void* pos_cos_bf16,
                                   void* pos_sin_bf16,
@@ -1044,9 +1154,31 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int rotary_dim,
                                   double rope_theta,
                                   cudaStream_t stream) {
+    RopeScalingParams params;
+    params.rope_type = RopeType::Default;
+    params.rope_theta = rope_theta;
+    launch_compute_mrope_cos_sin(position_ids_3bt_dev, pos_cos_bf16, pos_sin_bf16,
+                                 batch_size, seq_len, past_len, max_seq_len,
+                                 rotary_dim, params, stream);
+}
+
+void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
+                                  void* pos_cos_bf16,
+                                  void* pos_sin_bf16,
+                                  int batch_size,
+                                  int seq_len,
+                                  int past_len,
+                                  int max_seq_len,
+                                  int rotary_dim,
+                                  const RopeScalingParams& rope_params,
+                                  cudaStream_t stream) {
     const int half_rot = rotary_dim / 2;
     if (half_rot <= 0 || half_rot > 64) {
         throw std::invalid_argument("compute_mrope_cos_sin supports 0 < half_rotary <= 64");
+    }
+    if (rope_params.rope_type == RopeType::Yarn &&
+        (rope_params.factor <= 0.0f || rope_params.original_max_position_embeddings <= 0)) {
+        throw std::invalid_argument("compute_mrope_cos_sin YaRN requires positive factor and original_max_position_embeddings");
     }
     const dim3 grid(static_cast<unsigned int>(seq_len), static_cast<unsigned int>(batch_size));
     const dim3 block(static_cast<unsigned int>(half_rot <= 32 ? 32 : 64));
@@ -1059,7 +1191,7 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
         past_len,
         max_seq_len,
         rotary_dim,
-        rope_theta);
+        rope_params);
     cuda::cuda_check(cudaGetLastError(), "compute_mrope_cos_sin_kernel");
 }
 

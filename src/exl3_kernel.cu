@@ -276,7 +276,7 @@ __device__ __forceinline__ std::uint32_t pick_aligned_word(
 
 template <int bits, bool half_k>
 __device__ __forceinline__ void extract_lane8_mul1(const std::uint32_t* ptr,
-                                                   int lane_id,
+                                                   int src_lane,
                                                    std::uint32_t meta_packed,
                                                    std::uint32_t w[8]) {
     if constexpr (!half_k && (bits == 5 || bits == 6 || bits == 7 || bits == 8)) {
@@ -299,7 +299,7 @@ __device__ __forceinline__ void extract_lane8_mul1(const std::uint32_t* ptr,
         w[6] = pick_aligned_word<bits, 6>(hi, lo, tail);
         w[7] = pick_aligned_word<bits, 7>(hi, lo, tail);
     } else {
-        extract_tile_mul1_8<bits, half_k>(ptr, lane_id * 8, w);
+        extract_tile_mul1_8<bits, half_k>(ptr, src_lane * 8, w);
     }
 }
 
@@ -873,23 +873,22 @@ __device__ __forceinline__ void mma_m16n8k32_s8(std::int32_t d[4],
     );
 }
 
-// Repack two per-lane packed 4xi8 words into SM86 m16n8k32 B-fragment registers.
-__device__ __forceinline__ void pack_mma_b_frag_u32(std::uint32_t u0,
-                                                    std::uint32_t u1,
-                                                    int lane_id,
-                                                    std::uint32_t& b0_reg,
-                                                    std::uint32_t& b1_reg) {
-    const int t = lane_id & 3;
-    const int src_even = (lane_id & ~3) | ((t & 1) << 1);
-    const int src_odd = src_even | 1;
-    const std::uint32_t perm_sel = (t < 2) ? 0x5410u : 0x7632u;
-
-    const std::uint32_t e0 = __shfl_sync(0xffffffffu, u0, src_even);
-    const std::uint32_t o0 = __shfl_sync(0xffffffffu, u0, src_odd);
-    const std::uint32_t e1 = __shfl_sync(0xffffffffu, u1, src_even);
-    const std::uint32_t o1 = __shfl_sync(0xffffffffu, u1, src_odd);
-    b0_reg = __byte_perm(e0, o0, perm_sel);
-    b1_reg = __byte_perm(e1, o1, perm_sel);
+// 1-shuffle XOR butterfly packing for SM86 m16n8k32 B-fragment registers.
+// Decoders swap bit 0 and bit 1 of (lane_id & 3) via src_lane, keeping one
+// 16-bit K-half pair per column and exchanging the other half with lane ^ 2
+// using compile-time constant __byte_perm selectors.
+__device__ __forceinline__ void pack_mma_b_frag_u32_butterfly(std::uint32_t a_pack,
+                                                              std::uint32_t b_pack,
+                                                              int lane_id,
+                                                              std::uint32_t& b0_reg,
+                                                              std::uint32_t& b1_reg) {
+    const bool is_hi = (lane_id & 2) != 0;
+    const std::uint32_t send = is_hi ? a_pack : b_pack;
+    const std::uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 2);
+    const std::uint32_t first = is_hi ? recv : a_pack;
+    const std::uint32_t second = is_hi ? b_pack : recv;
+    b0_reg = __byte_perm(first, second, 0x5410u);
+    b1_reg = __byte_perm(first, second, 0x7632u);
 }
 
 // Decode one 16x16 mul1 trellis tile from shared words directly into the B
@@ -898,6 +897,7 @@ __device__ __forceinline__ void pack_mma_b_frag_u32(std::uint32_t u0,
 template <int bits, bool half_k, bool ExactDiv>
 __device__ __forceinline__ void dq_tile_mul1_i8_reg(const std::uint32_t* ptr,
                                                     int lane_id,
+                                                    int src_lane,
                                                     std::uint32_t meta_packed,
                                                     float s0,
                                                     float b_off0,
@@ -906,35 +906,39 @@ __device__ __forceinline__ void dq_tile_mul1_i8_reg(const std::uint32_t* ptr,
                                                     std::uint32_t& b0_reg,
                                                     std::uint32_t& b1_reg) {
     std::uint32_t w[8];
-    extract_lane8_mul1<bits, half_k>(ptr, lane_id, meta_packed, w);
+    extract_lane8_mul1<bits, half_k>(ptr, src_lane, meta_packed, w);
 
-    auto quant_pack4 = [&](const std::uint32_t* w4, float s, float b_off) -> std::uint32_t {
-        std::int8_t q[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int qi;
-            if constexpr (ExactDiv) {
-                const float v = decode_mul1_f32(w4[i]);
-                qi = __float2int_rn(v / s);
-            } else {
-                const std::uint32_t bs = exl3_mul1_bytesum(w4[i]);
-                const float qf = __fmaf_rn(__uint2float_rn(bs), s, b_off);
-                qi = __float2int_rn(qf);
-            }
-            q[i] = static_cast<std::int8_t>(qi);
+    auto quant_i8 = [&](std::uint32_t wi, float s, float b_off) -> std::int8_t {
+        int qi;
+        if constexpr (ExactDiv) {
+            const float v = decode_mul1_f32(wi);
+            qi = __float2int_rn(v / s);
+        } else {
+            const std::uint32_t bs = exl3_mul1_bytesum(wi);
+            const float qf = __fmaf_rn(__uint2float_rn(bs), s, b_off);
+            qi = __float2int_rn(qf);
         }
-        return pack_i8x4(q[0], q[1], q[2], q[3]);
+        return static_cast<std::int8_t>(qi);
     };
 
-    const std::uint32_t u0 = quant_pack4(w, s0, b_off0);
-    const std::uint32_t u1 = quant_pack4(w + 4, s1, b_off1);
-    pack_mma_b_frag_u32(u0, u1, lane_id, b0_reg, b1_reg);
+    const std::int8_t q0 = quant_i8(w[0], s0, b_off0);
+    const std::int8_t q1 = quant_i8(w[1], s0, b_off0);
+    const std::int8_t q2 = quant_i8(w[2], s0, b_off0);
+    const std::int8_t q3 = quant_i8(w[3], s0, b_off0);
+    const std::int8_t q4 = quant_i8(w[4], s1, b_off1);
+    const std::int8_t q5 = quant_i8(w[5], s1, b_off1);
+    const std::int8_t q6 = quant_i8(w[6], s1, b_off1);
+    const std::int8_t q7 = quant_i8(w[7], s1, b_off1);
+    const std::uint32_t a_pack = pack_i8x4(q0, q1, q4, q5);
+    const std::uint32_t b_pack = pack_i8x4(q2, q3, q6, q7);
+    pack_mma_b_frag_u32_butterfly(a_pack, b_pack, lane_id, b0_reg, b1_reg);
 }
 
 // Pure-integer Q16.16 mul1 decode + quantization avoiding I2FP/FFMA/F2I(XU) inside the K-loop.
 template <int bits, bool half_k>
 __device__ __forceinline__ void dq_tile_mul1_i8_reg_q16(const std::uint32_t* ptr,
                                                         int lane_id,
+                                                        int src_lane,
                                                         std::uint32_t meta_packed,
                                                         std::int32_t s0_q16,
                                                         std::int32_t b0_q16,
@@ -943,21 +947,24 @@ __device__ __forceinline__ void dq_tile_mul1_i8_reg_q16(const std::uint32_t* ptr
                                                         std::uint32_t& b0_reg,
                                                         std::uint32_t& b1_reg) {
     std::uint32_t w[8];
-    extract_lane8_mul1<bits, half_k>(ptr, lane_id, meta_packed, w);
+    extract_lane8_mul1<bits, half_k>(ptr, src_lane, meta_packed, w);
 
-    auto quant_pack4_q16 = [&](const std::uint32_t* w4, std::int32_t s_q16, std::int32_t b_q16) -> std::uint32_t {
+    auto quant_pair_q16 = [&](const std::uint32_t* w4, std::int32_t s_q16, std::int32_t b_q16,
+                              std::uint32_t& pair_a, std::uint32_t& pair_b) {
         const std::uint32_t q0 = static_cast<std::uint32_t>(exl3_mul1_bytesum_centered(w4[0]) * s_q16 + b_q16);
         const std::uint32_t q1 = static_cast<std::uint32_t>(exl3_mul1_bytesum_centered(w4[1]) * s_q16 + b_q16);
         const std::uint32_t q2 = static_cast<std::uint32_t>(exl3_mul1_bytesum_centered(w4[2]) * s_q16 + b_q16);
         const std::uint32_t q3 = static_cast<std::uint32_t>(exl3_mul1_bytesum_centered(w4[3]) * s_q16 + b_q16);
-        const std::uint32_t t01 = __byte_perm(q0, q1, 0x0062u);
-        const std::uint32_t t23 = __byte_perm(q2, q3, 0x0062u);
-        return __byte_perm(t01, t23, 0x5410u);
+        pair_a = __byte_perm(q0, q1, 0x0062u);
+        pair_b = __byte_perm(q2, q3, 0x0062u);
     };
 
-    const std::uint32_t u0 = quant_pack4_q16(w, s0_q16, b0_q16);
-    const std::uint32_t u1 = quant_pack4_q16(w + 4, s1_q16, b1_q16);
-    pack_mma_b_frag_u32(u0, u1, lane_id, b0_reg, b1_reg);
+    std::uint32_t a_c0, b_c0, a_c8, b_c8;
+    quant_pair_q16(w, s0_q16, b0_q16, a_c0, b_c0);
+    quant_pair_q16(w + 4, s1_q16, b1_q16, a_c8, b_c8);
+    const std::uint32_t a_pack = __byte_perm(a_c0, a_c8, 0x5410u);
+    const std::uint32_t b_pack = __byte_perm(b_c0, b_c8, 0x5410u);
+    pack_mma_b_frag_u32_butterfly(a_pack, b_pack, lane_id, b0_reg, b1_reg);
 }
 
 template <int bits, bool half_k>
@@ -1111,9 +1118,11 @@ void exl3_w8a8_gemm_kernel(const std::int8_t* __restrict__ a_i8,
         b1_q16 = __float2int_rn((kExl3Mul1BiasAt510F32 * inv_ws1 + 0.5f) * 65536.0f);
     }
 
+    const int t_lane = lane_id & 3;
+    const int src_lane = (lane_id & ~3) | ((t_lane & 1) << 1) | ((t_lane >> 1) & 1);
     std::uint32_t lane_meta = 0u;
     if constexpr (!half_k && (bits == 5 || bits == 6 || bits == 7 || bits == 8)) {
-        lane_meta = make_lane_mul1_meta_packed<bits>(lane_id);
+        lane_meta = make_lane_mul1_meta_packed<bits>(src_lane);
     }
 
     const int a_ldm_row_in16 = lane_id & 15;
@@ -1169,10 +1178,10 @@ void exl3_w8a8_gemm_kernel(const std::int8_t* __restrict__ a_i8,
     auto decode_bw_half = [&](int buf, int half_idx, std::uint32_t& f0, std::uint32_t& f1) {
         if constexpr (ExactDiv) {
             dq_tile_mul1_i8_reg<bits, half_k, true>(
-                smem.kloop.bw[buf][half_idx][warp_id], lane_id, lane_meta, s0, b_off0, s1, b_off1, f0, f1);
+                smem.kloop.bw[buf][half_idx][warp_id], lane_id, src_lane, lane_meta, s0, b_off0, s1, b_off1, f0, f1);
         } else {
             dq_tile_mul1_i8_reg_q16<bits, half_k>(
-                smem.kloop.bw[buf][half_idx][warp_id], lane_id, lane_meta, s0_q16, b0_q16, s1_q16, b1_q16, f0, f1);
+                smem.kloop.bw[buf][half_idx][warp_id], lane_id, src_lane, lane_meta, s0_q16, b0_q16, s1_q16, b1_q16, f0, f1);
         }
     };
 

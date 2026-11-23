@@ -59,9 +59,19 @@ void print_generate_usage(std::ostream& out) {
         << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
         << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
         << "  --n-cpu-moe N         Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --tp2                 Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
+        << "  --w6a8-otf            Use W6A8 OTF INT8 Tensor Core GEMMs for Qwen3.8-27B\n"
         << "  --splitkv-decode      Use split-KV attention for Qwen3.8-27B decode\n"
         << "  --sage-sm86-prefill   Use the SM86 SageAttention candidate for Qwen3.8-27B prefill\n"
+        << "  --sage-int8-prefill   Force SM86 SageAttention INT8 for Qwen3.8-27B prefill\n"
+        << "  --fa2-bf16-prefill    Force FlashAttention-2 BF16 fallback for Qwen3.8-27B prefill\n"
         << "  --paged-int8-kv       Use block-paged INT8 KV for Qwen3.8-27B\n"
+        << "  --kv-backend NAME     KV cache backend: bf16, paged_int8, k8v2_kvarn, k4v2_kvarn\n"
+        << "  --k8v2-kvarn          Shorthand for --kv-backend k8v2_kvarn\n"
+        << "  --k4v2-kvarn          Shorthand for --kv-backend k4v2_kvarn\n"
+        << "  --kvarn-pv-mode NAME  KVarN P x V MMA path: bf16 (default) or int8\n"
+        << "  --kvarn-sink-tokens N Protected sink tokens (default 128; multiple of 128)\n"
+        << "  --kvarn-sinkhorn-iters N KVarN dual-axis normalization iterations (default 8)\n"
         << "  --kv-page-size N      KV page size (default 16)\n"
         << "  --kv-max-pages N      Physical KV pages per attention layer (default: max context)\n"
         << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
@@ -74,9 +84,19 @@ void print_chat_usage(std::ostream& out) {
         << "  --checkpoint PATH      EXL3 checkpoint directory (or parent containing checkpoint/)\n"
         << "  --system TEXT          Optional initial system message\n"
         << "  --n-cpu-moe N          Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
+        << "  --tp2                  Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
+        << "  --w6a8-otf             Use W6A8 OTF INT8 Tensor Core GEMMs for Qwen3.8-27B\n"
         << "  --splitkv-decode       Use split-KV attention for Qwen3.8-27B decode\n"
         << "  --sage-sm86-prefill    Use the SM86 SageAttention candidate for Qwen3.8-27B prefill\n"
+        << "  --sage-int8-prefill    Force SM86 SageAttention INT8 for Qwen3.8-27B prefill\n"
+        << "  --fa2-bf16-prefill     Force FlashAttention-2 BF16 fallback for Qwen3.8-27B prefill\n"
         << "  --paged-int8-kv        Use block-paged INT8 KV for Qwen3.8-27B\n"
+        << "  --kv-backend NAME      KV cache backend: bf16, paged_int8, k8v2_kvarn, k4v2_kvarn\n"
+        << "  --k8v2-kvarn           Shorthand for --kv-backend k8v2_kvarn\n"
+        << "  --k4v2-kvarn           Shorthand for --kv-backend k4v2_kvarn\n"
+        << "  --kvarn-pv-mode NAME   KVarN P x V MMA path: bf16 (default) or int8\n"
+        << "  --kvarn-sink-tokens N  Protected sink tokens (default 128; multiple of 128)\n"
+        << "  --kvarn-sinkhorn-iters N KVarN dual-axis normalization iterations (default 8)\n"
         << "  --kv-page-size N       KV page size (default 16)\n"
         << "  --kv-max-pages N       Physical KV pages per attention layer (default: max context)\n"
         << "  --gpu-memory-limit-mib N Maximum device memory used by inference (default: available VRAM)\n"
@@ -609,9 +629,17 @@ int run_generate(int argc, char** argv) {
     std::filesystem::path logits_output;
     std::string prompt;
     bool prompt_set = false;
+    bool enable_tp2 = false;
+    bool enable_w6a8_otf = false;
     bool enable_splitkv_decode = false;
     bool enable_sage_sm86_prefill = false;
+    auto prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::Auto;
     bool enable_paged_int8_kv = false;
+    auto kv_cache_backend = homeengine::runtime::KvCacheBackend::ContiguousBf16;
+    auto kvarn_pv_mode = homeengine::runtime::KvarnPvMmaMode::Bf16Fp32Mma;
+    auto rope_profile = homeengine::runtime::RopeProfile::Native;
+    int kvarn_sink_tokens = 128;
+    int kvarn_sinkhorn_iters = 8;
     int n_cpu_moe = 0;
     int max_new_tokens = 128;
     int kv_page_size = 16;
@@ -620,9 +648,27 @@ int run_generate(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") { print_generate_usage(std::cout); return 0; }
+        if (arg == "--tp2") { enable_tp2 = true; continue; }
+        if (arg == "--w6a8-otf") { enable_w6a8_otf = true; continue; }
         if (arg == "--splitkv-decode") { enable_splitkv_decode = true; continue; }
         if (arg == "--sage-sm86-prefill") { enable_sage_sm86_prefill = true; continue; }
-        if (arg == "--paged-int8-kv") { enable_paged_int8_kv = true; continue; }
+        if (arg == "--sage-int8-prefill") {
+            prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::SageInt8;
+            continue;
+        }
+        if (arg == "--fa2-bf16-prefill") {
+            enable_sage_sm86_prefill = true;
+            prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::FlashAttn2Bf16;
+            continue;
+        }
+        if (arg == "--paged-int8-kv") {
+            enable_paged_int8_kv = true;
+            kv_cache_backend = homeengine::runtime::KvCacheBackend::PagedInt8;
+            continue;
+        }
+        if (arg == "--k8v2-kvarn") { kv_cache_backend = homeengine::runtime::KvCacheBackend::K8V2Kvarn; continue; }
+        if (arg == "--k4v2-kvarn") { kv_cache_backend = homeengine::runtime::KvCacheBackend::K4V2Kvarn; continue; }
+        if (arg == "--yarn2") { rope_profile = homeengine::runtime::RopeProfile::Yarn2; continue; }
         if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
         const std::string_view value(argv[++i]);
         if (arg == "--checkpoint") checkpoint = value;
@@ -632,6 +678,25 @@ int run_generate(int argc, char** argv) {
         else if (arg == "--max-new-tokens") max_new_tokens = parse_int(value, "--max-new-tokens");
         else if (arg == "--kv-page-size") kv_page_size = parse_int(value, "--kv-page-size");
         else if (arg == "--kv-max-pages") max_kv_physical_pages = parse_int(value, "--kv-max-pages");
+        else if (arg == "--kv-backend") {
+            if (value == "bf16") kv_cache_backend = homeengine::runtime::KvCacheBackend::ContiguousBf16;
+            else if (value == "paged_int8") { kv_cache_backend = homeengine::runtime::KvCacheBackend::PagedInt8; enable_paged_int8_kv = true; }
+            else if (value == "k8v2_kvarn" || value == "k8v2") kv_cache_backend = homeengine::runtime::KvCacheBackend::K8V2Kvarn;
+            else if (value == "k4v2_kvarn" || value == "k4v2") kv_cache_backend = homeengine::runtime::KvCacheBackend::K4V2Kvarn;
+            else throw std::invalid_argument("unknown --kv-backend value: " + std::string(value));
+        }
+        else if (arg == "--kvarn-pv-mode") {
+            if (value == "bf16") kvarn_pv_mode = homeengine::runtime::KvarnPvMmaMode::Bf16Fp32Mma;
+            else if (value == "int8") kvarn_pv_mode = homeengine::runtime::KvarnPvMmaMode::Int8Mma;
+            else throw std::invalid_argument("unknown --kvarn-pv-mode value: " + std::string(value));
+        }
+        else if (arg == "--kvarn-sink-tokens") kvarn_sink_tokens = parse_int(value, "--kvarn-sink-tokens");
+        else if (arg == "--kvarn-sinkhorn-iters") kvarn_sinkhorn_iters = parse_int(value, "--kvarn-sinkhorn-iters");
+        else if (arg == "--rope-profile") {
+            if (value == "native" || value == "default") rope_profile = homeengine::runtime::RopeProfile::Native;
+            else if (value == "yarn2") rope_profile = homeengine::runtime::RopeProfile::Yarn2;
+            else throw std::invalid_argument("unknown --rope-profile value: " + std::string(value));
+        }
         else if (arg == "--logits-output") logits_output = value;
         else throw std::invalid_argument("unknown generation option: " + std::string(arg));
     }
@@ -659,10 +724,18 @@ int run_generate(int argc, char** argv) {
     config.flash_next_gpu_memory_limit_mib = gpu_memory_limit_mib;
     config.flash_next_caller_logits_tokens = logits_output.empty() ? 1 : prompt_ids.size();
     config.enable_splitkv_decode = enable_splitkv_decode;
+    config.enable_tp2 = enable_tp2;
+    config.enable_w6a8_otf = enable_w6a8_otf;
     config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
+    config.prefill_attention_backend = prefill_attention_backend;
     config.enable_paged_int8_kv = enable_paged_int8_kv;
     config.kv_page_size = kv_page_size;
     config.max_kv_physical_pages = max_kv_physical_pages;
+    config.kv_cache_backend = kv_cache_backend;
+    config.kvarn_pv_mma_mode = kvarn_pv_mode;
+    config.kvarn_sink_tokens = kvarn_sink_tokens;
+    config.kvarn_sinkhorn_iters = kvarn_sinkhorn_iters;
+    config.rope_profile = rope_profile;
 
     Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
@@ -842,17 +915,43 @@ int run_chat(int argc, char** argv) {
     std::size_t gpu_memory_limit_mib = 0;
     bool verify_reference = false;
     bool enable_thinking = true;
+    bool enable_tp2 = false;
+    bool enable_w6a8_otf = false;
     bool enable_splitkv_decode = false;
     bool enable_sage_sm86_prefill = false;
+    auto prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::Auto;
     bool enable_paged_int8_kv = false;
+    auto kv_cache_backend = homeengine::runtime::KvCacheBackend::ContiguousBf16;
+    auto kvarn_pv_mode = homeengine::runtime::KvarnPvMmaMode::Bf16Fp32Mma;
+    auto rope_profile = homeengine::runtime::RopeProfile::Native;
+    int kvarn_sink_tokens = 128;
+    int kvarn_sinkhorn_iters = 8;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") { print_chat_usage(std::cout); return 0; }
         if (arg == "--verify-reference") { verify_reference = true; continue; }
         if (arg == "--no-thinking") { enable_thinking = false; continue; }
+        if (arg == "--tp2") { enable_tp2 = true; continue; }
+        if (arg == "--w6a8-otf") { enable_w6a8_otf = true; continue; }
         if (arg == "--splitkv-decode") { enable_splitkv_decode = true; continue; }
         if (arg == "--sage-sm86-prefill") { enable_sage_sm86_prefill = true; continue; }
-        if (arg == "--paged-int8-kv") { enable_paged_int8_kv = true; continue; }
+        if (arg == "--sage-int8-prefill") {
+            prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::SageInt8;
+            continue;
+        }
+        if (arg == "--fa2-bf16-prefill") {
+            enable_sage_sm86_prefill = true;
+            prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::FlashAttn2Bf16;
+            continue;
+        }
+        if (arg == "--paged-int8-kv") {
+            enable_paged_int8_kv = true;
+            kv_cache_backend = homeengine::runtime::KvCacheBackend::PagedInt8;
+            continue;
+        }
+        if (arg == "--k8v2-kvarn") { kv_cache_backend = homeengine::runtime::KvCacheBackend::K8V2Kvarn; continue; }
+        if (arg == "--k4v2-kvarn") { kv_cache_backend = homeengine::runtime::KvCacheBackend::K4V2Kvarn; continue; }
+        if (arg == "--yarn2") { rope_profile = homeengine::runtime::RopeProfile::Yarn2; continue; }
         if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
         const std::string_view value(argv[++i]);
         if (arg == "--checkpoint") checkpoint = value;
@@ -864,6 +963,20 @@ int run_chat(int argc, char** argv) {
         else if (arg == "--max-forward-tokens") max_forward_tokens = parse_int(value, "--max-forward-tokens");
         else if (arg == "--kv-page-size") kv_page_size = parse_int(value, "--kv-page-size");
         else if (arg == "--kv-max-pages") max_kv_physical_pages = parse_int(value, "--kv-max-pages");
+        else if (arg == "--kv-backend") {
+            if (value == "bf16") kv_cache_backend = homeengine::runtime::KvCacheBackend::ContiguousBf16;
+            else if (value == "paged_int8") { kv_cache_backend = homeengine::runtime::KvCacheBackend::PagedInt8; enable_paged_int8_kv = true; }
+            else if (value == "k8v2_kvarn" || value == "k8v2") kv_cache_backend = homeengine::runtime::KvCacheBackend::K8V2Kvarn;
+            else if (value == "k4v2_kvarn" || value == "k4v2") kv_cache_backend = homeengine::runtime::KvCacheBackend::K4V2Kvarn;
+            else throw std::invalid_argument("unknown --kv-backend value: " + std::string(value));
+        }
+        else if (arg == "--kvarn-pv-mode") {
+            if (value == "bf16") kvarn_pv_mode = homeengine::runtime::KvarnPvMmaMode::Bf16Fp32Mma;
+            else if (value == "int8") kvarn_pv_mode = homeengine::runtime::KvarnPvMmaMode::Int8Mma;
+            else throw std::invalid_argument("unknown --kvarn-pv-mode value: " + std::string(value));
+        }
+        else if (arg == "--kvarn-sink-tokens") kvarn_sink_tokens = parse_int(value, "--kvarn-sink-tokens");
+        else if (arg == "--kvarn-sinkhorn-iters") kvarn_sinkhorn_iters = parse_int(value, "--kvarn-sinkhorn-iters");
         else if (arg == "--token-trace") token_trace = value;
         else throw std::invalid_argument("unknown chat option: " + std::string(arg));
     }
@@ -872,8 +985,8 @@ int run_chat(int argc, char** argv) {
         throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
     if (max_new_tokens < 1 || max_new_tokens > 4096)
         throw std::invalid_argument("--max-new-tokens must be in [1, 4096]");
-    if (max_context < 2 || max_context > 262144)
-        throw std::invalid_argument("--max-context must be in [2, 262144]");
+    if (max_context < 2 || max_context > 524288)
+        throw std::invalid_argument("--max-context must be in [2, 524288]");
     if (max_forward_tokens < 1 || max_forward_tokens > max_context)
         throw std::invalid_argument("--max-forward-tokens must be in [1, --max-context]");
 
@@ -900,10 +1013,18 @@ int run_chat(int argc, char** argv) {
     config.flash_next_caller_logits_tokens = verify_reference
         ? static_cast<std::size_t>(max_forward_tokens) : 1;
     config.enable_splitkv_decode = enable_splitkv_decode;
+    config.enable_tp2 = enable_tp2;
+    config.enable_w6a8_otf = enable_w6a8_otf;
     config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
+    config.prefill_attention_backend = prefill_attention_backend;
     config.enable_paged_int8_kv = enable_paged_int8_kv;
     config.kv_page_size = kv_page_size;
     config.max_kv_physical_pages = max_kv_physical_pages;
+    config.kv_cache_backend = kv_cache_backend;
+    config.kvarn_pv_mma_mode = kvarn_pv_mode;
+    config.kvarn_sink_tokens = kvarn_sink_tokens;
+    config.kvarn_sinkhorn_iters = kvarn_sinkhorn_iters;
+    config.rope_profile = rope_profile;
     Qwen38AdaptiveTextRuntime model(std::move(config));
     const auto vocab_size = static_cast<std::size_t>(model.checkpoint_info().vocab_size);
     const bool use_flash_next_greedy = !verify_reference &&

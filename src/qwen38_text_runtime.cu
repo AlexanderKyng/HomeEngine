@@ -61,19 +61,34 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.device_id = config_.device_id;
         model_config.enable_splitkv_decode = config_.enable_splitkv_decode;
         model_config.enable_sage_sm86_prefill = config_.enable_sage_sm86_prefill;
+        model_config.prefill_attention_backend = config_.prefill_attention_backend;
         model_config.enable_paged_int8_kv = config_.enable_paged_int8_kv;
         model_config.kv_page_size = config_.kv_page_size;
         model_config.max_kv_physical_pages = config_.max_kv_physical_pages;
+        model_config.kv_cache_backend = config_.kv_cache_backend;
+        model_config.kvarn_group_size = config_.kvarn_group_size;
+        model_config.kvarn_sink_tokens = config_.kvarn_sink_tokens;
+        model_config.kvarn_sinkhorn_iters = config_.kvarn_sinkhorn_iters;
+        model_config.kvarn_enable_k_varn = config_.kvarn_enable_k_varn;
+        model_config.kvarn_protect_k_sink_tail = config_.kvarn_protect_k_sink_tail;
+        model_config.kvarn_pv_mma_mode = config_.kvarn_pv_mma_mode;
+        model_config.max_kv_sequences = config_.max_kv_sequences;
         model_config.enable_w6a8_otf = config_.enable_w6a8_otf;
         model_config.enable_tp2 = config_.enable_tp2;
+        model_config.rope_profile = config_.rope_profile;
+        model_config.enable_concurrent_rope_profiles = config_.enable_concurrent_rope_profiles;
         auto model = std::make_unique<Qwen35DenseTextModel>(std::move(model_config));
         model->load();
         impl_->dense_27b = std::move(model);
         return;
     }
 
-    if (config_.enable_splitkv_decode || config_.enable_sage_sm86_prefill || config_.enable_paged_int8_kv) {
-        throw std::invalid_argument("dense attention backends apply only to Qwen3.8-27B checkpoints");
+    if (config_.enable_splitkv_decode || config_.enable_sage_sm86_prefill || config_.enable_paged_int8_kv ||
+        config_.prefill_attention_backend != PrefillAttentionBackend::Auto ||
+        config_.kv_cache_backend != KvCacheBackend::ContiguousBf16 ||
+        config_.rope_profile != RopeProfile::Native ||
+        config_.enable_concurrent_rope_profiles) {
+        throw std::invalid_argument("dense attention / YaRN-x2 backends apply only to Qwen3.8-27B checkpoints");
     }
     Qwen38FlashNextTextModelConfig model_config;
     model_config.layers.checkpoint_dir = config_.checkpoint_dir;
@@ -100,6 +115,18 @@ void Qwen38AdaptiveTextRuntime::load() {
 Qwen38AdaptiveTextState Qwen38AdaptiveTextRuntime::create_state() const {
     if (impl_->dense_27b) return impl_->dense_27b->create_state();
     if (impl_->flash_next) return impl_->flash_next->create_state(1);
+    throw std::logic_error("adaptive Qwen3.8 runtime must be loaded before creating state");
+}
+
+Qwen38AdaptiveTextState Qwen38AdaptiveTextRuntime::create_state(RopeProfile rope_profile,
+                                                                 int max_seq_len_override) const {
+    if (impl_->dense_27b) return impl_->dense_27b->create_state(1, max_seq_len_override, rope_profile);
+    if (impl_->flash_next) {
+        if (rope_profile != RopeProfile::Native) {
+            throw std::invalid_argument("YaRN-x2 RoPE profile is only supported for Qwen3.8-27B");
+        }
+        return impl_->flash_next->create_state(1);
+    }
     throw std::logic_error("adaptive Qwen3.8 runtime must be loaded before creating state");
 }
 

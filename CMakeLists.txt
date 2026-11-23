@@ -101,6 +101,24 @@ add_executable(qwen38_27b_tp2_w6a8_bench
 target_include_directories(qwen38_27b_tp2_w6a8_bench PRIVATE include)
 target_link_libraries(qwen38_27b_tp2_w6a8_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
+add_executable(qwen38_k8v2_kvarn_bench
+    benchmarks/qwen38_k8v2_kvarn_bench.cu
+)
+target_include_directories(qwen38_k8v2_kvarn_bench PRIVATE include)
+target_link_libraries(qwen38_k8v2_kvarn_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+add_executable(qwen38_yarn_512k_eval
+    benchmarks/qwen38_yarn_512k_eval.cu
+)
+target_include_directories(qwen38_yarn_512k_eval PRIVATE include)
+target_link_libraries(qwen38_yarn_512k_eval PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+add_executable(qwen38_long_context_eval
+    benchmarks/qwen38_long_context_eval.cu
+)
+target_include_directories(qwen38_long_context_eval PRIVATE include)
+target_link_libraries(qwen38_long_context_eval PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
 add_executable(qsa_sm86_bench
     benchmarks/qsa_sm86_bench.cu
 )
@@ -141,6 +159,8 @@ add_library(homeengine_runtime STATIC
     src/qsa_attention.cu
     src/sage_attention_sm86.cu
     src/paged_kv_cache.cu
+    src/kvarn_kv_cache.cu
+    src/kvarn_attention.cu
     src/qwen38_flash_next_layer.cu
     src/qwen38_flash_next_model.cu
     src/qwen35_dense.cu
@@ -390,6 +410,28 @@ if(BUILD_TESTING)
     add_test(NAME qsa_dense_attention COMMAND qsa_dense_attention_test)
     set_tests_properties(qsa_dense_attention PROPERTIES
         PASS_REGULAR_EXPRESSION "QSA_DENSE_ATTENTION_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
+    add_executable(kvarn_k8v2_test
+        tests/kvarn_k8v2_test.cu
+    )
+    target_include_directories(kvarn_k8v2_test PRIVATE include)
+    target_link_libraries(kvarn_k8v2_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME kvarn_k8v2_backend COMMAND kvarn_k8v2_test)
+    set_tests_properties(kvarn_k8v2_backend PROPERTIES
+        PASS_REGULAR_EXPRESSION "KVARN_K8V2_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
+    add_executable(yarn_mrope_test
+        tests/yarn_mrope_test.cu
+    )
+    target_include_directories(yarn_mrope_test PRIVATE include)
+    target_link_libraries(yarn_mrope_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME yarn_mrope_validation COMMAND yarn_mrope_test)
+    set_tests_properties(yarn_mrope_validation PROPERTIES
+        PASS_REGULAR_EXPRESSION "YARN_MROPE_TEST_STATUS: PASS"
         TIMEOUT 120
     )
 

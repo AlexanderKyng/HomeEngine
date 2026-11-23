@@ -5,8 +5,53 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace homeengine::runtime {
+
+enum class RopeType : std::uint8_t {
+    Default = 0,
+    Yarn = 1,
+};
+
+struct RopeScalingParams {
+    RopeType rope_type = RopeType::Default;
+    double rope_theta = 10000000.0;
+    int original_max_position_embeddings = 262144;
+    float factor = 1.0f;
+    float beta_fast = 32.0f;
+    float beta_slow = 1.0f;
+    bool truncate = true;
+    int mrope_section[3] = {11, 11, 10};
+    // <= 0 computes YaRN get_mscale(factor) = 0.1 * log(factor) + 1.0 for Yarn (1.0 for Default).
+    float attention_factor_override = 0.0f;
+
+    static RopeScalingParams default_qwen38() noexcept {
+        return RopeScalingParams{};
+    }
+
+    static RopeScalingParams yarn2_qwen38() noexcept {
+        RopeScalingParams p;
+        p.rope_type = RopeType::Yarn;
+        p.rope_theta = 10000000.0;
+        p.original_max_position_embeddings = 262144;
+        p.factor = 2.0f;
+        p.beta_fast = 32.0f;
+        p.beta_slow = 1.0f;
+        p.truncate = true;
+        p.mrope_section[0] = 11;
+        p.mrope_section[1] = 11;
+        p.mrope_section[2] = 10;
+        return p;
+    }
+};
+
+// Computes per-pair inverse frequencies [rotary_dim / 2] and attention scaling factor
+// matching Hugging Face Transformers `compute_default_rope_parameters` / `_compute_yarn_parameters`.
+void compute_rope_inv_freq_and_scale(int rotary_dim,
+                                     const RopeScalingParams& params,
+                                     std::vector<float>& out_inv_freq,
+                                     float& out_attention_factor);
 
 struct QsaAttentionConfig {
     int hidden_size = 2560;
@@ -64,6 +109,17 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int max_seq_len,
                                   int rotary_dim,
                                   double rope_theta,
+                                  cudaStream_t stream);
+
+void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
+                                  void* pos_cos_bf16,
+                                  void* pos_sin_bf16,
+                                  int batch_size,
+                                  int seq_len,
+                                  int past_len,
+                                  int max_seq_len,
+                                  int rotary_dim,
+                                  const RopeScalingParams& rope_params,
                                   cudaStream_t stream);
 
 // Updates valid_mask [B, max_seq_len] at [past_len .. past_len + seq_len - 1].

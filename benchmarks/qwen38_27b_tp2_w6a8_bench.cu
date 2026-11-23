@@ -377,7 +377,7 @@ int main(int argc, char** argv) {
         bool w6a8_only = false;
         bool run_stage_profile = true;
         bool profile_prefill_once = false;
-        bool use_sage_int8 = false;
+        auto w6a8_backend = runtime::PrefillAttentionBackend::Auto;
         int sage_int8_pv_mode = 1;
         int sage_int8_k_smooth_mode = 0;
         for (int i = 1; i < argc; ++i) {
@@ -388,7 +388,10 @@ int main(int argc, char** argv) {
             else if (arg == "--w6a8-only") { w6a8_only = true; check_tp1 = false; }
             else if (arg == "--no-stage-profile") run_stage_profile = false;
             else if (arg == "--profile-prefill-once") profile_prefill_once = true;
-            else if (arg == "--sage-int8") use_sage_int8 = true;
+            else if (arg == "--sage-int8") w6a8_backend = runtime::PrefillAttentionBackend::SageInt8;
+            else if (arg == "--fa2-bf16" || arg == "--no-sage-int8") {
+                w6a8_backend = runtime::PrefillAttentionBackend::FlashAttn2Bf16;
+            }
             else if (arg == "--sage-int8-pv" && i + 1 < argc) {
                 const std::string m = argv[++i];
                 if (m == "fp16") sage_int8_pv_mode = 0;
@@ -419,6 +422,7 @@ int main(int argc, char** argv) {
         if (check_tp1) {
             std::cout << "Running TP=1 EXL3 FP16 1-prompt prefill fidelity reference...\n";
             auto cfg_tp1 = make_base_config(checkpoint, 256, 32, 1, false, false);
+            cfg_tp1.prefill_attention_backend = runtime::PrefillAttentionBackend::FlashAttn2Bf16;
             runtime::Qwen35DenseTextModel m_tp1(std::move(cfg_tp1));
             m_tp1.load();
             tp1_trace = run_fidelity_trace(m_tp1, prompt_ids, 0, d_logits);
@@ -428,8 +432,11 @@ int main(int argc, char** argv) {
         if (!w6a8_only) {
             std::cout << "\nLoading TP=2 EXL3 FP16 resident baseline...\n";
             auto cfg_fp16 = make_base_config(checkpoint, 32768, 2048, 16, true, false);
+            cfg_fp16.prefill_attention_backend = runtime::PrefillAttentionBackend::FlashAttn2Bf16;
             runtime::Qwen35DenseTextModel m_fp16(std::move(cfg_fp16));
             m_fp16.load();
+            std::cout << "fp16_prefill_attention_backend="
+                      << (m_fp16.using_sage_int8_sm86_prefill() ? "sage_int8_sm86" : "fa2_bf16") << '\n';
             fp16_trace = run_fidelity_trace(m_fp16, prompt_ids, 32, d_logits);
             if (check_tp1) {
                 const auto cmp = compare_logits_bf16(fp16_trace.prefill_logits, tp1_trace.prefill_logits);
@@ -447,12 +454,15 @@ int main(int argc, char** argv) {
         {
             std::cout << "\nLoading TP=2 W6A8 OTF resident model...\n";
             auto cfg_w6a8 = make_base_config(checkpoint, 32768, 2048, 16, true, true);
-            cfg_w6a8.enable_sage_int8_sm86_prefill = use_sage_int8;
+            cfg_w6a8.prefill_attention_backend = w6a8_backend;
             cfg_w6a8.sage_int8_pv_mode = sage_int8_pv_mode;
             cfg_w6a8.sage_int8_k_smooth_mode = sage_int8_k_smooth_mode;
             runtime::Qwen35DenseTextModel m_w6a8(std::move(cfg_w6a8));
             m_w6a8.load();
-            const char* w6_label = use_sage_int8 ? "tp2_w6a8_otf_sage_int8" : "tp2_w6a8_otf";
+            const bool active_sage_int8 = m_w6a8.using_sage_int8_sm86_prefill();
+            std::cout << "prefill_attention_backend="
+                      << (active_sage_int8 ? "sage_int8_sm86" : "fa2_bf16") << '\n';
+            const char* w6_label = active_sage_int8 ? "tp2_w6a8_otf_sage_int8" : "tp2_w6a8_otf_fa2_bf16";
             if (!w6a8_only) {
                 const auto w6_trace = run_fidelity_trace(m_w6a8, prompt_ids, 32, d_logits);
                 const auto cmp_pre = compare_logits_bf16(w6_trace.prefill_logits, fp16_trace.prefill_logits);

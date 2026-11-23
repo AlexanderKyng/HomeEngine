@@ -1,5 +1,6 @@
 #pragma once
 
+#include "homeengine/kvarn_kv_cache.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/paged_kv_cache.hpp"
 #include "homeengine/qwen35_dense.hpp"
@@ -18,6 +19,7 @@ struct Qwen35DenseTextState {
     int sequence_length = 0;
     int batch_size = 1;
     int max_seq_len = 0;
+    RopeProfile rope_profile = RopeProfile::Native;
     bool enable_tp2 = false;
     std::array<int, 2> tp_devices = {0, 1};
     std::vector<cuda::DeviceTensor> gdn_conv_states;
@@ -26,6 +28,12 @@ struct Qwen35DenseTextState {
     std::vector<cuda::DeviceTensor> attention_v_caches;
     std::vector<std::shared_ptr<PagedKvCache>> attention_paged_kv_caches;
     std::vector<int> attention_paged_sequence_ids;
+    KvCacheBackend kv_cache_backend = KvCacheBackend::ContiguousBf16;
+    std::vector<std::shared_ptr<KvarnPagedKvCache>> attention_kvarn_kv_caches;
+    std::vector<std::shared_ptr<KvarnPagedKvCache>> tp1_attention_kvarn_kv_caches;
+    std::vector<int> kvarn_r0_seq_ids;  // [16 * batch_size]
+    std::vector<int> kvarn_r1_seq_ids;  // [16 * batch_size] if enable_tp2
+    std::shared_ptr<void> kvarn_lease;
     std::vector<cuda::DeviceTensor> tp1_gdn_conv_states;
     std::vector<cuda::DeviceTensor> tp1_gdn_recurrent_states;
     std::vector<cuda::DeviceTensor> tp1_attention_k_caches;
@@ -44,6 +52,12 @@ struct Qwen35StageTimingsMs {
     double total_ms = 0.0;
 };
 
+enum class PrefillAttentionBackend : std::uint8_t {
+    Auto = 0,            // Qwen3.8-27B EXL3 W6A8 on SM86 (head_dim=256, contiguous BF16 KV) -> SageAttention INT8; otherwise FA2 BF16 / dense BF16
+    FlashAttn2Bf16 = 1,  // Explicit FlashAttention-2 BF16 fallback
+    SageInt8 = 2,        // Explicit SM86 SageAttention INT8 (head_dim=256)
+};
+
 struct Qwen35DenseTextModelConfig {
     Qwen35DenseTextConfig model;
     int max_seq_len = 2048;
@@ -52,16 +66,27 @@ struct Qwen35DenseTextModelConfig {
     int device_id = 0;
     bool enable_splitkv_decode = false;
     bool enable_sage_sm86_prefill = false;
+    PrefillAttentionBackend prefill_attention_backend = PrefillAttentionBackend::Auto;
     bool enable_sage_int8_sm86_prefill = false;
     int sage_int8_pv_mode = 1;        // 0 = Fp16TwoLevel, 1 = Bf16Fp32
     int sage_int8_k_smooth_mode = 0;  // 0 = GlobalMean, 1 = None
     bool enable_paged_int8_kv = false;
     int kv_page_size = 16;
     int max_kv_physical_pages = 0;
+    KvCacheBackend kv_cache_backend = KvCacheBackend::ContiguousBf16;
+    int kvarn_group_size = 128;
+    int kvarn_sink_tokens = 128;
+    int kvarn_sinkhorn_iters = 8;
+    bool kvarn_enable_k_varn = false;
+    bool kvarn_protect_k_sink_tail = false;
+    KvarnPvMmaMode kvarn_pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
+    int max_kv_sequences = 1;
     bool enable_w6a8_otf = false;
     bool enable_tp2 = false;
     std::array<int, 2> tp_devices = {0, 1};
     bool enable_stage_profiling = false;
+    RopeProfile rope_profile = RopeProfile::Native;
+    bool enable_concurrent_rope_profiles = false;
 };
 
 // Text-only Qwen3.8-27B runtime. Single-GPU mode streams layer payloads from
@@ -78,6 +103,9 @@ public:
     void load();
     [[nodiscard]] Qwen35DenseTextState create_state() const;
     [[nodiscard]] Qwen35DenseTextState create_state(int batch_size, int max_seq_len_override = 0) const;
+    [[nodiscard]] Qwen35DenseTextState create_state(int batch_size,
+                                                    int max_seq_len_override,
+                                                    RopeProfile rope_profile) const;
     void forward(std::span<const std::int32_t> token_ids,
                  Qwen35DenseTextState& state,
                  void* logits_bf16,
@@ -91,6 +119,9 @@ public:
                          cudaStream_t stream = nullptr);
 
     [[nodiscard]] const Qwen35DenseTextModelConfig& config() const noexcept;
+    [[nodiscard]] bool using_sage_int8_sm86_prefill() const noexcept;
+    [[nodiscard]] KvCacheBackend resolved_kv_cache_backend() const noexcept;
+    [[nodiscard]] KvarnKvMemoryBreakdown kvarn_kv_memory_breakdown(int rank = 0) const;
     void set_stage_profiling(bool enabled);
     [[nodiscard]] const Qwen35StageTimingsMs& last_stage_timings() const noexcept;
     [[nodiscard]] std::array<std::size_t, 2> resident_weight_bytes_per_rank() const noexcept;
