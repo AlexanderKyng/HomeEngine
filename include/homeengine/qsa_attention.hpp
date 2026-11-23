@@ -202,7 +202,9 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     cudaStream_t stream);
 
 // Splits interleaved q_proj [M, num_q_heads, 2, head_dim] into q_out and gate_out,
-// applies zero-centered q_norm/k_norm + partial RoPE (64/256), and appends K/V to caches.
+// applies zero-centered q_norm/k_norm + partial RoPE (64/256) using pos_cos/pos_sin
+// [batch_size, rope_max_seq_len, rotary_dim / 2] at logical positions [past_len .. past_len + seq_len - 1],
+// and appends K/V to caches [batch_size, kv_cache_max_seq_len, num_kv_heads, head_dim].
 void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
                                     const void* k_proj_bf16,
                                     const void* v_proj_bf16,
@@ -217,7 +219,8 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
                                     int batch_size,
                                     int seq_len,
                                     int past_len,
-                                    int max_seq_len,
+                                    int rope_max_seq_len,
+                                    int kv_cache_max_seq_len,
                                     int num_q_heads,
                                     int num_kv_heads,
                                     int head_dim,
@@ -226,8 +229,9 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
                                     cudaStream_t stream);
 
 // Produces the same normalized/RoPE-applied Q and gate outputs as the cache
-// variant, but writes the current BF16 K/V chunk to compact step buffers
-// [B, seq_len, num_kv_heads, head_dim]. RoPE positions still use past_len.
+// variant, reading pos_cos/pos_sin [batch_size, rope_max_seq_len, rotary_dim / 2]
+// at logical positions [past_len .. past_len + seq_len - 1] and writing the current
+// BF16 K/V chunk to compact step buffers [B, seq_len, num_kv_heads, head_dim].
 void launch_qsa_prep_qkv_rope_step(const void* q_proj_bf16,
                                    const void* k_proj_bf16,
                                    const void* v_proj_bf16,
@@ -242,7 +246,7 @@ void launch_qsa_prep_qkv_rope_step(const void* q_proj_bf16,
                                    int batch_size,
                                    int seq_len,
                                    int past_len,
-                                   int max_seq_len,
+                                   int rope_max_seq_len,
                                    int num_q_heads,
                                    int num_kv_heads,
                                    int head_dim,

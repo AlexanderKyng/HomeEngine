@@ -572,8 +572,8 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
                                      __nv_bfloat16* __restrict__ v_cache,
                                      int seq_len,
                                      int past_len,
-                                     int max_seq_len,
-                                     int cache_seq_len,
+                                     int rope_max_seq_len,
+                                     int kv_cache_max_seq_len,
                                      bool write_at_past,
                                      int num_q_heads,
                                      int num_kv_heads,
@@ -587,8 +587,8 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
 
     const int b = row / seq_len;
     const int t = row % seq_len;
-    const int kv_pos = past_len + t;
-    const int cache_pos = write_at_past ? kv_pos : t;
+    const int logical_pos = past_len + t;
+    const int cache_pos = write_at_past ? logical_pos : t;
 
     __shared__ float sh_norm[256];
     __shared__ float sh_reduce[8];
@@ -610,7 +610,9 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
         const std::size_t kv_src_off =
             (static_cast<std::size_t>(row) * num_kv_heads + kv_head) * head_dim + d;
         const std::size_t kv_dst_off =
-            ((static_cast<std::size_t>(b) * cache_seq_len + cache_pos) * num_kv_heads + kv_head) * head_dim + d;
+            ((static_cast<std::size_t>(b) * kv_cache_max_seq_len + cache_pos) * num_kv_heads + kv_head) *
+                head_dim +
+            d;
         x = __bfloat162float(k_proj_out[kv_src_off]);
         v_cache[kv_dst_off] = v_proj_out[kv_src_off];
         norm_w = k_norm_w;
@@ -627,7 +629,7 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
         const int half_rot = rotary_dim / 2;
         const int j = (d < half_rot) ? d : (d - half_rot);
         const std::size_t pos_off =
-            (static_cast<std::size_t>(b) * max_seq_len + kv_pos) * half_rot + j;
+            (static_cast<std::size_t>(b) * rope_max_seq_len + logical_pos) * half_rot + j;
         const float c = __bfloat162float(pos_cos[pos_off]);
         const float s = __bfloat162float(pos_sin[pos_off]);
         const float mate = (d < half_rot) ? -sh_norm[d + half_rot] : sh_norm[d - half_rot];
@@ -640,7 +642,9 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
     } else {
         const int kv_head = head - num_q_heads;
         const std::size_t kv_dst_off =
-            ((static_cast<std::size_t>(b) * cache_seq_len + cache_pos) * num_kv_heads + kv_head) * head_dim + d;
+            ((static_cast<std::size_t>(b) * kv_cache_max_seq_len + cache_pos) * num_kv_heads + kv_head) *
+                head_dim +
+            d;
         k_cache[kv_dst_off] = __float2bfloat16(out_val);
     }
 }
@@ -1366,17 +1370,34 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
                                     int batch_size,
                                     int seq_len,
                                     int past_len,
-                                    int max_seq_len,
+                                    int rope_max_seq_len,
+                                    int kv_cache_max_seq_len,
                                     int num_q_heads,
                                     int num_kv_heads,
                                     int head_dim,
                                     int rotary_dim,
                                     float eps,
                                     cudaStream_t stream) {
-    if (head_dim != 256) {
-        throw std::invalid_argument("qsa_prep_qkv_rope_cache requires head_dim == 256");
+    if (batch_size <= 0 || seq_len <= 0 || past_len < 0 ||
+        rope_max_seq_len <= 0 || kv_cache_max_seq_len <= 0 ||
+        static_cast<std::int64_t>(past_len) + seq_len > rope_max_seq_len ||
+        static_cast<std::int64_t>(past_len) + seq_len > kv_cache_max_seq_len ||
+        num_q_heads <= 0 || num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ||
+        head_dim != 256 || rotary_dim <= 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 ||
+        q_proj_bf16 == nullptr || k_proj_bf16 == nullptr || v_proj_bf16 == nullptr ||
+        q_norm_w_bf16 == nullptr || k_norm_w_bf16 == nullptr || pos_cos_bf16 == nullptr ||
+        pos_sin_bf16 == nullptr || q_out_bf16 == nullptr || gate_out_bf16 == nullptr ||
+        k_cache_bf16 == nullptr || v_cache_bf16 == nullptr) {
+        throw std::invalid_argument("qsa_prep_qkv_rope_cache requires valid buffers and geometry");
     }
-    const int m = batch_size * seq_len;
+    const std::int64_t m = static_cast<std::int64_t>(batch_size) * seq_len;
+    if (m > 65535) {
+        throw std::invalid_argument("qsa_prep_qkv_rope_cache grid exceeds the CUDA y-dimension limit");
+    }
+    const std::int64_t blocks = m * (static_cast<std::int64_t>(num_q_heads) + num_kv_heads);
+    if (blocks > 2147483647LL) {
+        throw std::invalid_argument("qsa_prep_qkv_rope_cache grid exceeds the one-dimensional CUDA grid limit");
+    }
     const dim3 grid(static_cast<unsigned int>(num_q_heads + num_kv_heads),
                     static_cast<unsigned int>(m));
     qsa_prep_qkv_rope_cache_kernel<<<grid, 256, 0, stream>>>(
@@ -1393,8 +1414,8 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
         static_cast<__nv_bfloat16*>(v_cache_bf16),
         seq_len,
         past_len,
-        max_seq_len,
-        max_seq_len,
+        rope_max_seq_len,
+        kv_cache_max_seq_len,
         true,
         num_q_heads,
         num_kv_heads,
@@ -1418,15 +1439,15 @@ void launch_qsa_prep_qkv_rope_step(const void* q_proj_bf16,
                                    int batch_size,
                                    int seq_len,
                                    int past_len,
-                                   int max_seq_len,
+                                   int rope_max_seq_len,
                                    int num_q_heads,
                                    int num_kv_heads,
                                    int head_dim,
                                    int rotary_dim,
                                    float eps,
                                    cudaStream_t stream) {
-    if (batch_size <= 0 || seq_len <= 0 || past_len < 0 || max_seq_len <= 0 ||
-        static_cast<std::int64_t>(past_len) + seq_len > max_seq_len ||
+    if (batch_size <= 0 || seq_len <= 0 || past_len < 0 || rope_max_seq_len <= 0 ||
+        static_cast<std::int64_t>(past_len) + seq_len > rope_max_seq_len ||
         num_q_heads <= 0 || num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ||
         head_dim != 256 || rotary_dim <= 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 ||
         q_proj_bf16 == nullptr || k_proj_bf16 == nullptr || v_proj_bf16 == nullptr ||
@@ -1459,7 +1480,7 @@ void launch_qsa_prep_qkv_rope_step(const void* q_proj_bf16,
         static_cast<__nv_bfloat16*>(v_step_bf16),
         seq_len,
         past_len,
-        max_seq_len,
+        rope_max_seq_len,
         seq_len,
         false,
         num_q_heads,

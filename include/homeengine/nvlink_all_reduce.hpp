@@ -42,6 +42,18 @@ public:
                     float rms_norm_eps = 1e-6f,
                     const std::array<void*, 2>& pre_norm_outputs = {});
 
+    // Rank-local AllReduce launch for independent per-rank CUDA stream capture.
+    // Both ranks must still be launched with matching tokens and epilogue args.
+    void all_reduce_rank(int rank,
+                         const void* input,
+                         void* output,
+                         int tokens,
+                         cudaStream_t stream,
+                         const void* residual = nullptr,
+                         const void* norm_weight = nullptr,
+                         float rms_norm_eps = 1e-6f,
+                         void* pre_norm_output = nullptr);
+
     // Gathers equal-width vocab shards to contiguous [tokens, 2 * shard_width]
     // BF16 logits on both ranks. Shard order follows communicator rank order.
     void all_gather(const std::array<const void*, 2>& inputs,

@@ -402,6 +402,46 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
 
 NvlinkAllReduceBf16::~NvlinkAllReduceBf16() = default;
 
+void NvlinkAllReduceBf16::all_reduce_rank(int rank,
+                                          const void* input,
+                                          void* output,
+                                          int tokens,
+                                          cudaStream_t stream,
+                                          const void* residual,
+                                          const void* norm_weight,
+                                          float rms_norm_eps,
+                                          void* pre_norm_output) {
+    if (rank != 0 && rank != 1) {
+        throw std::invalid_argument("AllReduce rank must be 0 or 1");
+    }
+    if (tokens <= 0 || tokens > config_.max_tokens || rms_norm_eps <= 0.0f) {
+        throw std::invalid_argument("AllReduce token count or RMSNorm epsilon is invalid");
+    }
+    if (!input || !output) {
+        throw std::invalid_argument("AllReduce input/output pointers must be non-null");
+    }
+    if (norm_weight && !residual) {
+        throw std::invalid_argument("fused AllReduce norm weight requires non-null residual");
+    }
+
+    const int slot_stride_u4 = (std::max(config_.hidden_size, config_.max_shard_elements) >> 3) + 1;
+    const int device = config_.devices[static_cast<std::size_t>(rank)];
+    const int peer_rank = 1 - rank;
+    DeviceGuard guard(device);
+    auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
+    auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
+    all_reduce_kernel<<<tokens, config_.block_threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input),
+        static_cast<__nv_bfloat16*>(output),
+        static_cast<const __nv_bfloat16*>(residual),
+        static_cast<const __nv_bfloat16*>(norm_weight),
+        static_cast<__nv_bfloat16*>(pre_norm_output),
+        peer_mailbox, local_mailbox,
+        static_cast<std::uint32_t*>(impl_->sequences[static_cast<std::size_t>(rank)].data()),
+        config_.hidden_size, tokens, config_.max_tokens, slot_stride_u4, rank, rms_norm_eps);
+    cuda_check(cudaGetLastError(), "launch self-synchronizing NVLink AllReduce");
+}
+
 void NvlinkAllReduceBf16::all_reduce(const std::array<const void*, 2>& inputs,
                                     const std::array<void*, 2>& outputs,
                                     int tokens,
@@ -410,35 +450,20 @@ void NvlinkAllReduceBf16::all_reduce(const std::array<const void*, 2>& inputs,
                                     const std::array<const void*, 2>& norm_weights,
                                     float rms_norm_eps,
                                     const std::array<void*, 2>& pre_norm_outputs) {
-    if (tokens <= 0 || tokens > config_.max_tokens || rms_norm_eps <= 0.0f) {
-        throw std::invalid_argument("AllReduce token count or RMSNorm epsilon is invalid");
-    }
-    if (!inputs[0] || !inputs[1] || !outputs[0] || !outputs[1]) {
-        throw std::invalid_argument("AllReduce input/output pointers must be non-null");
-    }
     if ((residuals[0] == nullptr) != (residuals[1] == nullptr) ||
-        (norm_weights[0] == nullptr) != (norm_weights[1] == nullptr) ||
-        (norm_weights[0] && (!residuals[0] || !residuals[1]))) {
+        (norm_weights[0] == nullptr) != (norm_weights[1] == nullptr)) {
         throw std::invalid_argument("fused AllReduce epilogue must be enabled consistently on both ranks");
     }
-
-    const int slot_stride_u4 = (std::max(config_.hidden_size, config_.max_shard_elements) >> 3) + 1;
     for (int rank = 0; rank < 2; ++rank) {
-        const int device = config_.devices[static_cast<std::size_t>(rank)];
-        const int peer_rank = 1 - rank;
-        DeviceGuard guard(device);
-        auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
-        auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
-        all_reduce_kernel<<<tokens, config_.block_threads, 0, streams[static_cast<std::size_t>(rank)]>>>(
-            static_cast<const __nv_bfloat16*>(inputs[static_cast<std::size_t>(rank)]),
-            static_cast<__nv_bfloat16*>(outputs[static_cast<std::size_t>(rank)]),
-            static_cast<const __nv_bfloat16*>(residuals[static_cast<std::size_t>(rank)]),
-            static_cast<const __nv_bfloat16*>(norm_weights[static_cast<std::size_t>(rank)]),
-            static_cast<__nv_bfloat16*>(pre_norm_outputs[static_cast<std::size_t>(rank)]),
-            peer_mailbox, local_mailbox,
-            static_cast<std::uint32_t*>(impl_->sequences[static_cast<std::size_t>(rank)].data()),
-            config_.hidden_size, tokens, config_.max_tokens, slot_stride_u4, rank, rms_norm_eps);
-        cuda_check(cudaGetLastError(), "launch self-synchronizing NVLink AllReduce");
+        all_reduce_rank(rank,
+                        inputs[static_cast<std::size_t>(rank)],
+                        outputs[static_cast<std::size_t>(rank)],
+                        tokens,
+                        streams[static_cast<std::size_t>(rank)],
+                        residuals[static_cast<std::size_t>(rank)],
+                        norm_weights[static_cast<std::size_t>(rank)],
+                        rms_norm_eps,
+                        pre_norm_outputs[static_cast<std::size_t>(rank)]);
     }
 }
 

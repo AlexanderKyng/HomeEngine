@@ -168,6 +168,7 @@ add_library(homeengine_runtime STATIC
     src/qwen38_checkpoint.cpp
     src/qwen38_text_runtime.cu
     src/nvlink_all_reduce.cu
+    src/prefill_cuda_graph.cu
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
@@ -491,4 +492,10 @@ if(BUILD_TESTING)
         tests/qwen38_flash_next_text_model_test.cpp
     )
     target_link_libraries(qwen38_flash_next_text_model_test PRIVATE homeengine_runtime)
+
+    add_executable(prefill_cuda_graph_test
+        tests/prefill_cuda_graph_test.cu
+    )
+    target_include_directories(prefill_cuda_graph_test PRIVATE include)
+    target_link_libraries(prefill_cuda_graph_test PRIVATE homeengine_runtime CUDA::cudart)
 endif()

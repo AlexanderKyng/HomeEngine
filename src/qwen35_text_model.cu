@@ -58,6 +58,7 @@ constexpr int kGdnHeadDim = 128;
 constexpr int kRotaryDim = 64;
 constexpr int kDenseAttentionMaxSplits = 64;
 constexpr int kMinLogitsGatherChunk = 32;
+constexpr int kPrefillCudaGraphChunkTokens = 2048;
 
 std::string text_key(const std::string& suffix) {
     return "model.language_model." + suffix;
@@ -949,6 +950,7 @@ struct Qwen35DenseTextModel::Impl {
     Qwen35StageTimingsMs last_timings{};
     cudaEvent_t prof_start = nullptr;
     cudaEvent_t prof_end = nullptr;
+    PrefillCudaGraphCache prefill_graph_cache;
 };
 
 namespace {
@@ -988,6 +990,310 @@ struct KvarnStateLease {
         }
     }
 };
+
+PrefillGraphKey build_prefill_graph_key(const Qwen35DenseTextModelConfig& cfg,
+                                          bool resolved_sage_int8_prefill,
+                                          int chunk_tokens) {
+    PrefillGraphKey key;
+    key.batch_size = 1;
+    key.chunk_tokens = chunk_tokens;
+    if (resolved_sage_int8_prefill) {
+        key.attn_kind = PrefillGraphAttnKind::SageInt8;
+    } else if (cfg.enable_sage_sm86_prefill) {
+        key.attn_kind = PrefillGraphAttnKind::Fa2Bf16;
+    } else {
+        key.attn_kind = PrefillGraphAttnKind::DenseCausalBf16;
+    }
+    key.sage_int8_pv_mode = cfg.sage_int8_pv_mode;
+    key.sage_int8_k_smooth_mode = cfg.sage_int8_k_smooth_mode;
+    key.enable_tp2 = cfg.enable_tp2;
+    key.enable_w6a8_otf = cfg.enable_w6a8_otf;
+    return key;
+}
+
+std::array<PrefillRankStateBinding, 2> build_prefill_rank_bindings(
+    const std::array<RankRuntime, 2>& ranks,
+    const Qwen35DenseTextState& state) {
+    std::array<PrefillRankStateBinding, 2> bindings;
+    for (int r = 0; r < 2; ++r) {
+        const auto& rank = ranks[static_cast<std::size_t>(r)];
+        auto& b = bindings[static_cast<std::size_t>(r)];
+        const auto& pos_cos = (state.rope_profile == RopeProfile::Yarn2)
+            ? rank.yarn2_pos_cos : rank.native_pos_cos;
+        const auto& pos_sin = (state.rope_profile == RopeProfile::Yarn2)
+            ? rank.yarn2_pos_sin : rank.native_pos_sin;
+        const int rank_rope_cap = (state.rope_profile == RopeProfile::Yarn2)
+            ? rank.yarn2_max_seq_len : rank.native_max_seq_len;
+        if (!pos_cos || !pos_sin || state.max_seq_len > rank_rope_cap ||
+            state.max_seq_len > rope_profile_max_seq_len(state.rope_profile)) {
+            throw std::logic_error("state rope_profile is incompatible with rank RoPE tables");
+        }
+        b.pos_cos = pos_cos.data();
+        b.pos_sin = pos_sin.data();
+        b.past_len = state.sequence_length;
+        b.rope_max_seq_len = rank_rope_cap;
+        b.kv_cache_max_seq_len = state.max_seq_len;
+        b.gdn_conv_states.resize(48);
+        b.gdn_recurrent_states.resize(48);
+        for (std::size_t g = 0; g < 48; ++g) {
+            const auto& conv = (r == 0) ? state.gdn_conv_states[g] : state.tp1_gdn_conv_states[g];
+            const auto& rec = (r == 0) ? state.gdn_recurrent_states[g] : state.tp1_gdn_recurrent_states[g];
+            b.gdn_conv_states[g] = const_cast<void*>(conv.data());
+            b.gdn_recurrent_states[g] = const_cast<float*>(rec.data_as<const float>());
+        }
+        b.k_caches.resize(16);
+        b.v_caches.resize(16);
+        for (std::size_t a = 0; a < 16; ++a) {
+            const auto& kc = (r == 0) ? state.attention_k_caches[a] : state.tp1_attention_k_caches[a];
+            const auto& vc = (r == 0) ? state.attention_v_caches[a] : state.tp1_attention_v_caches[a];
+            b.k_caches[a] = const_cast<void*>(kc.data());
+            b.v_caches[a] = const_cast<void*>(vc.data());
+        }
+    }
+    return bindings;
+}
+
+void ensure_prefill_graph_captured_impl(
+    const Qwen35DenseTextModelConfig& cfg,
+    std::array<RankRuntime, 2>& ranks,
+    cuda::NvlinkAllReduceBf16& ar_hidden,
+    bool resolved_sage_int8_prefill,
+    PrefillCudaGraphCache& cache,
+    const std::array<cudaStream_t, 2>& streams,
+    const std::array<PrefillRankStateBinding, 2>& bindings,
+    const PrefillGraphKey& key) {
+    if (cache.has_entry(key)) {
+        return;
+    }
+
+    const int H = cfg.model.hidden_size;
+    const int V = cfg.model.vocab_size;
+    const int local_I = cfg.model.intermediate_size / 2;
+    const int gdn_conv_local = kGdnConvDim / 2;
+    const int gdn_key_local = kGdnKeyDim / 2;
+    const int gdn_val_local = kGdnValueDim / 2;
+    const int gdn_heads_local = kGdnHeads / 2;
+    const int gdn_k_heads_local = cfg.model.linear_num_key_heads / 2;
+    const int local_q_heads = cfg.model.num_attention_heads / 2;
+    const int local_kv_heads = cfg.model.num_key_value_heads / 2;
+    const int M = key.chunk_tokens;
+    const std::size_t Hbytes = static_cast<std::size_t>(M) * H * sizeof(std::uint16_t);
+    const std::array<int, 2> devs{ranks[0].device_id, ranks[1].device_id};
+
+    cache.ensure_captured(
+        key, devs, streams, bindings,
+        [&](int r, cudaStream_t s, PrefillRankGraphRecorder& rec) {
+            auto& rank = ranks[static_cast<std::size_t>(r)];
+            const auto& rb = bindings[static_cast<std::size_t>(r)];
+            const auto run_lin = [&](const void* in_bf16, const Exl3Projection& proj, void* out_bf16) {
+                cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                    in_bf16, proj.ptrs.suh_f16, rank.w6a8_a_had_i8.data_as<std::int8_t>(),
+                    rank.w6a8_act_scales_f32.data_as<float>(), M, proj.ptrs.k, s);
+                cuda::exl3_w6a8_gemm_only_bf16(
+                    rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
+                    rank.w6a8_act_scales_f32.data_as<const float>(),
+                    proj.ptrs, rank.w6a8_split_c_i32.data_as<std::int32_t>(), 16, out_bf16, M, s);
+            };
+            const auto get_w = [&](int layer) -> const LayerWeights& {
+                return rank.resident_layers[static_cast<std::size_t>(layer)];
+            };
+
+            embedding_lookup_bf16<<<(M * H + 255) / 256, 256, 0, s>>>(
+                rank.embedding.data_as<const __nv_bfloat16>(),
+                rank.ids.data_as<const std::int32_t>(),
+                rank.x.data_as<__nv_bfloat16>(), M, H, V);
+            cuda::cuda_check(cudaGetLastError(), "Qwen3.8-27B embedding lookup (graph)");
+
+            cuda::grouped_rms_norm_zero_centered_bf16(
+                rank.x.data(), get_w(0).input_norm.data(), rank.normalized.data(),
+                M, H, H, cfg.model.rms_norm_eps, s);
+
+            std::size_t gdn_idx = 0;
+            std::size_t attn_idx = 0;
+            for (int layer = 0; layer < cfg.model.num_hidden_layers; ++layer) {
+                const auto& w = get_w(layer);
+                if (cfg.model.layer_kind(layer) == Qwen35LayerKind::Gdn) {
+                    run_lin(rank.normalized.data(), w.qkv, rank.qkv.data());
+                    run_lin(rank.normalized.data(), w.z, rank.z.data());
+                    if (w.in_proj_a.dtype() == safetensors::DType::F16 ||
+                        w.in_proj_b.dtype() == safetensors::DType::F16) {
+                        cuda::bf16_to_f16(rank.normalized.data(), rank.input_f16.data(), Hbytes / 2, s);
+                    }
+                    const auto linear_ab = [&](const cuda::DeviceTensor& weight,
+                                               cuda::DeviceTensor& out_f16,
+                                               cuda::DeviceTensor& out_bf16) {
+                        if (weight.dtype() == safetensors::DType::F16) {
+                            rank.gemm->linear_f16(rank.input_f16.data(), weight.data(), out_f16.data(),
+                                                  M, gdn_heads_local, H, s);
+                            cuda::f16_to_bf16(out_f16.data(), out_bf16.data(),
+                                              static_cast<std::size_t>(M) * gdn_heads_local, s);
+                        } else {
+                            rank.gemm->linear(rank.normalized.data(), weight.data(), out_bf16.data(),
+                                              M, gdn_heads_local, H, s);
+                        }
+                    };
+                    linear_ab(w.in_proj_a, rank.a_f16, rank.a_bf16);
+                    linear_ab(w.in_proj_b, rank.b_f16, rank.b_bf16);
+
+                    const bool has_prev = (rb.past_len != 0);
+                    void* conv_ptr = rb.gdn_conv_states[gdn_idx];
+                    rec.begin_capture_range(s);
+                    qwen35_gdn_causal_conv1d_silu(
+                        rank.qkv.data(), w.conv1d.data(), conv_ptr,
+                        rank.q.data(), rank.k.data(), rank.v.data(),
+                        1, M, gdn_conv_local, gdn_key_local, gdn_val_local, has_prev, s);
+                    rec.record_gdn_conv1d(
+                        s, gdn_idx,
+                        GdnConvPrefillNodeSpec{
+                            rank.qkv.data(), w.conv1d.data(), conv_ptr,
+                            rank.q.data(), rank.k.data(), rank.v.data(),
+                            1, M, gdn_conv_local, gdn_key_local, gdn_val_local, has_prev},
+                        GdnConvUpdateNodeSpec{
+                            rank.qkv.data(), conv_ptr, 1, M, gdn_conv_local});
+
+                    qwen35_gdn_compute_gates(
+                        rank.b_bf16.data(), rank.a_bf16.data(), w.dt_bias.data(), w.a_log.data(),
+                        rank.beta.data_as<float>(), rank.g.data_as<float>(), M, gdn_heads_local, s);
+
+                    float* rec_ptr = rb.gdn_recurrent_states[gdn_idx];
+                    rec.begin_capture_range(s);
+                    qwen35_gdn_delta_rule(
+                        rank.q.data(), rank.k.data(), rank.v.data(),
+                        rank.beta.data_as<const float>(), rank.g.data_as<const float>(),
+                        rec_ptr, rank.core.data(),
+                        1, M, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim, has_prev, s);
+                    rec.record_gdn_delta_rule(
+                        s, gdn_idx,
+                        GdnDeltaRuleNodeSpec{
+                            rank.q.data(), rank.k.data(), rank.v.data(),
+                            rank.beta.data_as<const float>(), rank.g.data_as<const float>(),
+                            rec_ptr, rank.core.data(),
+                            M, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim, has_prev});
+
+                    cuda::gated_rms_norm_silu_bf16(
+                        rank.core.data(), rank.z.data(), w.gdn_norm.data(), rank.gated.data(),
+                        M * gdn_heads_local, kGdnHeadDim, cfg.model.rms_norm_eps, s);
+                    run_lin(rank.gated.data(), w.gdn_out, rank.branch.data());
+                    ++gdn_idx;
+                } else {
+                    run_lin(rank.normalized.data(), w.q, rank.q_raw.data());
+                    run_lin(rank.normalized.data(), w.k, rank.k_raw.data());
+                    run_lin(rank.normalized.data(), w.v, rank.v_raw.data());
+
+                    void* k_cache_ptr = rb.k_caches[attn_idx];
+                    void* v_cache_ptr = rb.v_caches[attn_idx];
+                    rec.begin_capture_range(s);
+                    launch_qsa_prep_qkv_rope_cache(
+                        rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
+                        w.q_norm.data(), w.k_norm.data(), rb.pos_cos, rb.pos_sin,
+                        rank.q_states.data(), rank.gate_states.data(), k_cache_ptr, v_cache_ptr,
+                        1, M, rb.past_len, rb.rope_max_seq_len, rb.kv_cache_max_seq_len,
+                        local_q_heads, local_kv_heads, cfg.model.head_dim, kRotaryDim,
+                        cfg.model.rms_norm_eps, s);
+                    rec.record_qsa_prep(
+                        s, attn_idx,
+                        QsaPrepQkvNodeSpec{
+                            rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
+                            w.q_norm.data(), w.k_norm.data(), rb.pos_cos, rb.pos_sin,
+                            rank.q_states.data(), rank.gate_states.data(), k_cache_ptr, v_cache_ptr,
+                            M, rb.past_len, rb.rope_max_seq_len, rb.kv_cache_max_seq_len,
+                            true, local_q_heads, local_kv_heads, cfg.model.head_dim, kRotaryDim,
+                            cfg.model.rms_norm_eps});
+
+                    if (resolved_sage_int8_prefill) {
+                        const SageInt8Sm86Scratch i8_scratch{
+                            rank.sage_i8_q.data_as<std::int8_t>(),
+                            rank.sage_i8_q_scales.data_as<float>(),
+                            rank.sage_i8_k.data_as<std::int8_t>(),
+                            rank.sage_i8_k_scales.data_as<float>(),
+                            rank.sage_i8_k_mean.data_as<float>(),
+                            rank.sage_i8_k_mean_partial.data_as<float>(),
+                        };
+                        const auto pv_mode = (cfg.sage_int8_pv_mode == 0)
+                            ? SageInt8PvMode::Fp16TwoLevel
+                            : SageInt8PvMode::Bf16Fp32;
+                        const auto k_smooth = (cfg.sage_int8_k_smooth_mode == 1)
+                            ? SageInt8KSmoothMode::None
+                            : SageInt8KSmoothMode::GlobalMean;
+                        const bool has_gm = (k_smooth == SageInt8KSmoothMode::GlobalMean);
+                        const int visible = rb.past_len + M;
+                        rec.begin_capture_range(s);
+                        launch_sage_int8_sm86_quantize_qk(
+                            rank.q_states.data(), k_cache_ptr, i8_scratch,
+                            M, rb.past_len, local_q_heads, local_kv_heads,
+                            cfg.model.head_dim, k_smooth, s);
+                        rec.record_sage_quantize_qk(
+                            s, attn_idx, has_gm,
+                            SageKMeanPartialNodeSpec{
+                                k_cache_ptr, i8_scratch.k_mean_partial, visible, local_kv_heads},
+                            SageKMeanFinalizeNodeSpec{
+                                i8_scratch.k_mean_partial, i8_scratch.k_mean, visible, local_kv_heads},
+                            SageQuantizeKNodeSpec{
+                                k_cache_ptr, has_gm ? i8_scratch.k_mean : nullptr,
+                                i8_scratch.k_i8, i8_scratch.k_scales, visible, local_kv_heads});
+
+                        rec.begin_capture_range(s);
+                        launch_sage_int8_sm86_core(
+                            i8_scratch, rank.gate_states.data(), v_cache_ptr,
+                            rank.attn_out.data(), M, rb.past_len, rb.kv_cache_max_seq_len,
+                            local_q_heads, local_kv_heads, cfg.model.head_dim, pv_mode, s);
+                        rec.record_sage_core(
+                            s, attn_idx,
+                            SageInt8CoreNodeSpec{
+                                i8_scratch.q_i8, i8_scratch.q_scales,
+                                i8_scratch.k_i8, i8_scratch.k_scales,
+                                rank.gate_states.data(), v_cache_ptr, rank.attn_out.data(),
+                                M, rb.past_len, local_q_heads, local_kv_heads});
+                    } else if (cfg.enable_sage_sm86_prefill) {
+                        rec.begin_capture_range(s);
+                        launch_sage_sm86_prefill_gqa(
+                            rank.q_states.data(), rank.gate_states.data(), k_cache_ptr, v_cache_ptr,
+                            rank.attn_out.data(), M, rb.past_len, rb.kv_cache_max_seq_len,
+                            local_q_heads, local_kv_heads, cfg.model.head_dim, s);
+                        rec.record_fa2_bf16(
+                            s, attn_idx,
+                            SageFa2Bf16NodeSpec{
+                                rank.q_states.data(), rank.gate_states.data(),
+                                k_cache_ptr, v_cache_ptr, rank.attn_out.data(),
+                                M, rb.past_len, rb.kv_cache_max_seq_len,
+                                local_q_heads, local_kv_heads});
+                    } else {
+                        rec.begin_capture_range(s);
+                        launch_dense_causal_gqa_forward(
+                            rank.q_states.data(), rank.gate_states.data(), k_cache_ptr, v_cache_ptr, nullptr,
+                            rank.attn_out.data(), 1, M, rb.past_len, rb.kv_cache_max_seq_len,
+                            local_q_heads, local_kv_heads, cfg.model.head_dim, s);
+                        rec.record_dense_gqa(
+                            s, attn_idx,
+                            DenseCausalGqaNodeSpec{
+                                rank.q_states.data(), rank.gate_states.data(),
+                                k_cache_ptr, v_cache_ptr, nullptr, rank.attn_out.data(),
+                                1, M, rb.past_len, rb.kv_cache_max_seq_len,
+                                local_q_heads, local_kv_heads, cfg.model.head_dim});
+                    }
+                    run_lin(rank.attn_out.data(), w.attn_out, rank.branch.data());
+                    ++attn_idx;
+                }
+
+                ar_hidden.all_reduce_rank(
+                    r, rank.branch.data(), rank.normalized.data(), M, s,
+                    rank.x.data(), w.post_norm.data(), cfg.model.rms_norm_eps, rank.residual.data());
+
+                run_lin(rank.normalized.data(), w.mlp_gate, rank.mlp_gate.data());
+                run_lin(rank.normalized.data(), w.mlp_up, rank.mlp_up.data());
+                cuda::swiglu_bf16_raw(rank.mlp_gate.data(), rank.mlp_up.data(), rank.mlp_mid.data(),
+                                      M * local_I, s);
+                run_lin(rank.mlp_mid.data(), w.mlp_down, rank.branch.data());
+
+                const void* next_norm_ptr = (layer + 1 < cfg.model.num_hidden_layers)
+                    ? get_w(layer + 1).input_norm.data()
+                    : rank.final_norm.data();
+                ar_hidden.all_reduce_rank(
+                    r, rank.branch.data(), rank.normalized.data(), M, s,
+                    rank.residual.data(), next_norm_ptr, cfg.model.rms_norm_eps, rank.x.data());
+            }
+        });
+}
 
 }  // namespace
 
@@ -1687,6 +1993,38 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
         return impl_->ranks[static_cast<std::size_t>(r)].stream;
     };
 
+    const auto wait_state_leases_on_rank_streams = [&]() {
+        for (int r = 0; r < num_ranks; ++r) {
+            const cudaStream_t s = rank_stream(r);
+            cuda::DeviceGuard guard(impl_->ranks[static_cast<std::size_t>(r)].device_id);
+            for (std::size_t g = 0; g < 48; ++g) {
+                auto& conv = (r == 0) ? state.gdn_conv_states[g] : state.tp1_gdn_conv_states[g];
+                auto& rec = (r == 0) ? state.gdn_recurrent_states[g] : state.tp1_gdn_recurrent_states[g];
+                conv.wait_for_uses_on(s);
+                rec.wait_for_uses_on(s);
+            }
+            for (std::size_t a = 0; a < 16; ++a) {
+                auto& kc = (r == 0) ? state.attention_k_caches[a] : state.tp1_attention_k_caches[a];
+                auto& vc = (r == 0) ? state.attention_v_caches[a] : state.tp1_attention_v_caches[a];
+                kc.wait_for_uses_on(s);
+                vc.wait_for_uses_on(s);
+            }
+        }
+    };
+
+    const bool prefill_graph_model_eligible =
+        config_.enable_prefill_cuda_graph &&
+        config_.enable_tp2 &&
+        config_.enable_w6a8_otf &&
+        impl_->resolved_kv_backend == KvCacheBackend::ContiguousBf16 &&
+        !config_.enable_paged_int8_kv &&
+        !config_.enable_stage_profiling &&
+        config_.max_forward_tokens >= kPrefillCudaGraphChunkTokens &&
+        state.max_seq_len <= config_.max_seq_len &&
+        std::getenv("HOMEENGINE_DUMP_DIR") == nullptr;
+
+    bool waited_state_for_graph = false;
+
     const auto run_chunk = [&](std::span<const std::int32_t> chunk_tokens,
                                int chunk_b,
                                int chunk_t,
@@ -1708,33 +2046,13 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
             }
         };
 
-        NvtxRange chunk_nvtx("chunk");
-        start_prof();
-        {
-            NvtxRange nvtx("embed");
-            for (int r = 0; r < num_ranks; ++r) {
-                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                const cudaStream_t s = rank_stream(r);
-                cuda::DeviceGuard guard(rank.device_id);
-                cuda::cuda_check(cudaMemcpyAsync(rank.ids.data(), chunk_tokens.data(),
-                                                 chunk_tokens.size_bytes(), cudaMemcpyHostToDevice, s),
-                                 "copy Qwen3.8-27B token IDs");
-                embedding_lookup_bf16<<<(M * H + 255) / 256, 256, 0, s>>>(
-                    rank.embedding.data_as<const __nv_bfloat16>(),
-                    rank.ids.data_as<const std::int32_t>(),
-                    rank.x.data_as<__nv_bfloat16>(), M, H, V);
-                cuda::cuda_check(cudaGetLastError(), "Qwen3.8-27B embedding lookup");
-            }
-        }
-        end_prof(impl_->last_timings.embed_ms);
-
-        const auto run_linear = [&](int r,
-                                    const void* in_bf16,
-                                    const Exl3Projection& proj,
-                                    void* out_bf16,
-                                    int m_rows) {
+        const auto run_linear_on_stream = [&](int r,
+                                              const void* in_bf16,
+                                              const Exl3Projection& proj,
+                                              void* out_bf16,
+                                              int m_rows,
+                                              cudaStream_t s) {
             auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-            const cudaStream_t s = rank_stream(r);
             cuda::DeviceGuard guard(rank.device_id);
             if (config_.enable_w6a8_otf) {
                 if (prof && r == 0) {
@@ -1789,6 +2107,147 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     cuda::exl3_linear_bf16(in_bf16, proj.ptrs, fp16_scratch, out_bf16, m_rows, s);
                 }
             }
+        };
+
+        const auto run_logits_epilogue = [&]() {
+            if (!compute_logits) return;
+            const int logit_rows = last_token_logits_only ? chunk_b : M;
+            const bool pack_batched_last = (last_token_logits_only && chunk_t > 1);
+            if (pack_batched_last) {
+                NvtxRange nvtx("other_logits_pack");
+                for (int r = 0; r < num_ranks; ++r) {
+                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                    const cudaStream_t s = rank_stream(r);
+                    cuda::DeviceGuard guard(rank.device_id);
+                    const auto* src_last = rank.normalized.data_as<const std::uint16_t>() +
+                                           static_cast<std::size_t>(chunk_t - 1) * H;
+                    if (chunk_b == 1) {
+                        cuda::cuda_check(
+                            cudaMemcpyAsync(rank.x.data(), src_last,
+                                            static_cast<std::size_t>(H) * sizeof(std::uint16_t),
+                                            cudaMemcpyDeviceToDevice, s),
+                            "pack last token normalized state");
+                    } else {
+                        cuda::cuda_check(
+                            cudaMemcpy2DAsync(rank.x.data(), static_cast<std::size_t>(H) * sizeof(std::uint16_t),
+                                              src_last, static_cast<std::size_t>(chunk_t) * H * sizeof(std::uint16_t),
+                                              static_cast<std::size_t>(H) * sizeof(std::uint16_t),
+                                              static_cast<std::size_t>(chunk_b),
+                                              cudaMemcpyDeviceToDevice, s),
+                            "pack batched last-token normalized states");
+                    }
+                }
+            }
+            const auto get_logits_src = [&](int r, int row_off) -> const std::uint16_t* {
+                const auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                return (pack_batched_last ? rank.x.data_as<const std::uint16_t>()
+                                          : rank.normalized.data_as<const std::uint16_t>()) +
+                       static_cast<std::size_t>(row_off) * H;
+            };
+            if (!config_.enable_tp2) {
+                run_linear_on_stream(0, get_logits_src(0, 0), r0.lm_head, dst_logits_bf16, logit_rows, rank_stream(0));
+            } else {
+                const int gather_cap = impl_->max_gather_tokens;
+                auto* dst_base = static_cast<std::uint16_t*>(dst_logits_bf16);
+                for (int off = 0; off < logit_rows; off += gather_cap) {
+                    const int cnt = std::min(gather_cap, logit_rows - off);
+                    for (int r = 0; r < 2; ++r) {
+                        auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                        run_linear_on_stream(r, get_logits_src(r, off), rank.lm_head,
+                                             rank.lm_head_logits_shard.data(), cnt, rank_stream(r));
+                    }
+                    start_prof();
+                    {
+                        NvtxRange nvtx("nvlink_all_gather");
+                        impl_->ar_logits->all_gather(
+                            {impl_->ranks[0].lm_head_logits_shard.data(), impl_->ranks[1].lm_head_logits_shard.data()},
+                            {dst_base + static_cast<std::size_t>(off) * V,
+                             impl_->ranks[1].lm_head_logits_full_peer.data()},
+                            cnt, local_V, {rank_stream(0), rank_stream(1)});
+                        if (off + cnt < logit_rows) {
+                            for (int r = 0; r < 2; ++r) {
+                                cuda::DeviceGuard guard(impl_->ranks[static_cast<std::size_t>(r)].device_id);
+                                cuda::cuda_check(cudaStreamSynchronize(rank_stream(r)), "sync lm_head gather slice");
+                            }
+                        }
+                    }
+                    end_prof(impl_->last_timings.nvlink_comm_ms);
+                }
+            }
+        };
+
+        if (prefill_graph_model_eligible && chunk_b == 1 && chunk_t == kPrefillCudaGraphChunkTokens) {
+            const PrefillGraphKey key =
+                build_prefill_graph_key(config_, impl_->resolved_sage_int8_prefill, kPrefillCudaGraphChunkTokens);
+            const std::array<int, 2> devs{impl_->ranks[0].device_id, impl_->ranks[1].device_id};
+            const std::array<cudaStream_t, 2> streams{rank_stream(0), rank_stream(1)};
+            const auto bindings = build_prefill_rank_bindings(impl_->ranks, state);
+
+            bool capture_ok = true;
+            if (!impl_->prefill_graph_cache.has_entry(key)) {
+                try {
+                    if (!waited_state_for_graph) {
+                        wait_state_leases_on_rank_streams();
+                        waited_state_for_graph = true;
+                    }
+                    ensure_prefill_graph_captured_impl(
+                        config_, impl_->ranks, *impl_->ar_hidden,
+                        impl_->resolved_sage_int8_prefill, impl_->prefill_graph_cache,
+                        streams, bindings, key);
+                } catch (...) {
+                    capture_ok = false;
+                }
+            }
+
+            if (capture_ok) {
+                if (!waited_state_for_graph) {
+                    wait_state_leases_on_rank_streams();
+                    waited_state_for_graph = true;
+                }
+                NvtxRange chunk_nvtx("chunk_cuda_graph");
+                impl_->prefill_graph_cache.update_and_launch(
+                    key, devs, streams, bindings,
+                    [&](int r, cudaStream_t s) {
+                        auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                        cuda::cuda_check(cudaMemcpyAsync(rank.ids.data(), chunk_tokens.data(),
+                                                         chunk_tokens.size_bytes(), cudaMemcpyHostToDevice, s),
+                                         "copy Qwen3.8-27B token IDs (graph)");
+                    });
+                run_logits_epilogue();
+                state.sequence_length += chunk_t;
+                return;
+            }
+            impl_->prefill_graph_cache.record_fallback_chunk();
+        } else if (config_.enable_prefill_cuda_graph) {
+            impl_->prefill_graph_cache.record_fallback_chunk();
+        }
+
+        NvtxRange chunk_nvtx("chunk");
+        start_prof();
+        {
+            NvtxRange nvtx("embed");
+            for (int r = 0; r < num_ranks; ++r) {
+                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                const cudaStream_t s = rank_stream(r);
+                cuda::DeviceGuard guard(rank.device_id);
+                cuda::cuda_check(cudaMemcpyAsync(rank.ids.data(), chunk_tokens.data(),
+                                                 chunk_tokens.size_bytes(), cudaMemcpyHostToDevice, s),
+                                 "copy Qwen3.8-27B token IDs");
+                embedding_lookup_bf16<<<(M * H + 255) / 256, 256, 0, s>>>(
+                    rank.embedding.data_as<const __nv_bfloat16>(),
+                    rank.ids.data_as<const std::int32_t>(),
+                    rank.x.data_as<__nv_bfloat16>(), M, H, V);
+                cuda::cuda_check(cudaGetLastError(), "Qwen3.8-27B embedding lookup");
+            }
+        }
+        end_prof(impl_->last_timings.embed_ms);
+
+        const auto run_linear = [&](int r,
+                                    const void* in_bf16,
+                                    const Exl3Projection& proj,
+                                    void* out_bf16,
+                                    int m_rows) {
+            run_linear_on_stream(r, in_bf16, proj, out_bf16, m_rows, rank_stream(r));
         };
 
         std::array<LayerWeights, 2> streamed_layers;
@@ -2074,7 +2533,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                                 rank.q_raw.data(), rank.k_raw.data(), rank.v_raw.data(),
                                 w.q_norm.data(), w.k_norm.data(), pos_cos.data(), pos_sin.data(),
                                 rank.q_states.data(), rank.gate_states.data(), k_cache.data(), v_cache.data(),
-                                chunk_b, chunk_t, state.sequence_length, rank_rope_cap,
+                                chunk_b, chunk_t, state.sequence_length, rank_rope_cap, state.max_seq_len,
                                 local_q_heads, local_kv_heads, config_.model.head_dim, kRotaryDim,
                                 config_.model.rms_norm_eps, s);
                         }
@@ -2228,70 +2687,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
             end_prof(impl_->last_timings.other_ms);
         }
 
-        if (compute_logits) {
-            const int logit_rows = last_token_logits_only ? chunk_b : M;
-            const bool pack_batched_last = (last_token_logits_only && chunk_t > 1);
-            if (pack_batched_last) {
-                NvtxRange nvtx("other_logits_pack");
-                for (int r = 0; r < num_ranks; ++r) {
-                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                    const cudaStream_t s = rank_stream(r);
-                    cuda::DeviceGuard guard(rank.device_id);
-                    const auto* src_last = rank.normalized.data_as<const std::uint16_t>() +
-                                           static_cast<std::size_t>(chunk_t - 1) * H;
-                    if (chunk_b == 1) {
-                        cuda::cuda_check(
-                            cudaMemcpyAsync(rank.x.data(), src_last,
-                                            static_cast<std::size_t>(H) * sizeof(std::uint16_t),
-                                            cudaMemcpyDeviceToDevice, s),
-                            "pack last token normalized state");
-                    } else {
-                        cuda::cuda_check(
-                            cudaMemcpy2DAsync(rank.x.data(), static_cast<std::size_t>(H) * sizeof(std::uint16_t),
-                                              src_last, static_cast<std::size_t>(chunk_t) * H * sizeof(std::uint16_t),
-                                              static_cast<std::size_t>(H) * sizeof(std::uint16_t),
-                                              static_cast<std::size_t>(chunk_b),
-                                              cudaMemcpyDeviceToDevice, s),
-                            "pack batched last-token normalized states");
-                    }
-                }
-            }
-            const auto get_logits_src = [&](int r, int row_off) -> const std::uint16_t* {
-                const auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                return (pack_batched_last ? rank.x.data_as<const std::uint16_t>()
-                                          : rank.normalized.data_as<const std::uint16_t>()) +
-                       static_cast<std::size_t>(row_off) * H;
-            };
-            if (!config_.enable_tp2) {
-                run_linear(0, get_logits_src(0, 0), r0.lm_head, dst_logits_bf16, logit_rows);
-            } else {
-                const int gather_cap = impl_->max_gather_tokens;
-                auto* dst_base = static_cast<std::uint16_t*>(dst_logits_bf16);
-                for (int off = 0; off < logit_rows; off += gather_cap) {
-                    const int cnt = std::min(gather_cap, logit_rows - off);
-                    for (int r = 0; r < 2; ++r) {
-                        auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                        run_linear(r, get_logits_src(r, off), rank.lm_head, rank.lm_head_logits_shard.data(), cnt);
-                    }
-                    start_prof();
-                    {
-                        NvtxRange nvtx("nvlink_all_gather");
-                        impl_->ar_logits->all_gather(
-                            {impl_->ranks[0].lm_head_logits_shard.data(), impl_->ranks[1].lm_head_logits_shard.data()},
-                            {dst_base + static_cast<std::size_t>(off) * V,
-                             impl_->ranks[1].lm_head_logits_full_peer.data()},
-                            cnt, local_V, {rank_stream(0), rank_stream(1)});
-                        if (off + cnt < logit_rows) {
-                            for (int r = 0; r < 2; ++r) {
-                                cuda::DeviceGuard guard(impl_->ranks[static_cast<std::size_t>(r)].device_id);
-                                cuda::cuda_check(cudaStreamSynchronize(rank_stream(r)), "sync lm_head gather slice");
-                            }
-                        }
-                    }
-                    end_prof(impl_->last_timings.nvlink_comm_ms);
-                }
-            }
-        }
+        run_logits_epilogue();
         state.sequence_length += chunk_t;
     };
 
@@ -2384,6 +2780,46 @@ const Qwen35StageTimingsMs& Qwen35DenseTextModel::last_stage_timings() const noe
 
 std::array<std::size_t, 2> Qwen35DenseTextModel::resident_weight_bytes_per_rank() const noexcept {
     return impl_->weight_bytes_per_rank;
+}
+
+void Qwen35DenseTextModel::set_prefill_cuda_graph_enabled(bool enabled) {
+    config_.enable_prefill_cuda_graph = enabled;
+}
+
+bool Qwen35DenseTextModel::prefill_cuda_graph_enabled() const noexcept {
+    return config_.enable_prefill_cuda_graph;
+}
+
+void Qwen35DenseTextModel::warmup_prefill_cuda_graph(Qwen35DenseTextState& state) {
+    if (!impl_->loaded) {
+        throw std::logic_error("warmup_prefill_cuda_graph called before load()");
+    }
+    if (!config_.enable_tp2 || !config_.enable_w6a8_otf ||
+        impl_->resolved_kv_backend != KvCacheBackend::ContiguousBf16 ||
+        config_.enable_paged_int8_kv ||
+        config_.max_forward_tokens < kPrefillCudaGraphChunkTokens ||
+        state.batch_size != 1 || state.enable_tp2 != config_.enable_tp2 ||
+        state.max_seq_len < kPrefillCudaGraphChunkTokens ||
+        state.max_seq_len > config_.max_seq_len) {
+        throw std::invalid_argument("warmup_prefill_cuda_graph: incompatible model or state configuration");
+    }
+
+    const PrefillGraphKey key =
+        build_prefill_graph_key(config_, impl_->resolved_sage_int8_prefill, kPrefillCudaGraphChunkTokens);
+    const std::array<cudaStream_t, 2> streams{impl_->ranks[0].stream, impl_->ranks[1].stream};
+    const auto bindings = build_prefill_rank_bindings(impl_->ranks, state);
+    ensure_prefill_graph_captured_impl(
+        config_, impl_->ranks, *impl_->ar_hidden,
+        impl_->resolved_sage_int8_prefill, impl_->prefill_graph_cache,
+        streams, bindings, key);
+}
+
+void Qwen35DenseTextModel::reset_prefill_cuda_graph_stats() noexcept {
+    impl_->prefill_graph_cache.reset_stats();
+}
+
+PrefillCudaGraphStats Qwen35DenseTextModel::prefill_cuda_graph_stats() const noexcept {
+    return impl_->prefill_graph_cache.stats();
 }
 
 }  // namespace homeengine::runtime

@@ -3,6 +3,7 @@
 #include "homeengine/kvarn_kv_cache.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/paged_kv_cache.hpp"
+#include "homeengine/prefill_cuda_graph.hpp"
 #include "homeengine/qwen35_dense.hpp"
 
 #include <cuda_runtime_api.h>
@@ -87,6 +88,7 @@ struct Qwen35DenseTextModelConfig {
     bool enable_stage_profiling = false;
     RopeProfile rope_profile = RopeProfile::Native;
     bool enable_concurrent_rope_profiles = false;
+    bool enable_prefill_cuda_graph = false;
 };
 
 // Text-only Qwen3.8-27B runtime. Single-GPU mode streams layer payloads from
@@ -125,6 +127,12 @@ public:
     void set_stage_profiling(bool enabled);
     [[nodiscard]] const Qwen35StageTimingsMs& last_stage_timings() const noexcept;
     [[nodiscard]] std::array<std::size_t, 2> resident_weight_bytes_per_rank() const noexcept;
+
+    void set_prefill_cuda_graph_enabled(bool enabled);
+    [[nodiscard]] bool prefill_cuda_graph_enabled() const noexcept;
+    void warmup_prefill_cuda_graph(Qwen35DenseTextState& state);
+    void reset_prefill_cuda_graph_stats() noexcept;
+    [[nodiscard]] PrefillCudaGraphStats prefill_cuda_graph_stats() const noexcept;
 
 private:
     struct Impl;

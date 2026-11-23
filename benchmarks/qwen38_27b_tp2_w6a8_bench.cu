@@ -377,6 +377,8 @@ int main(int argc, char** argv) {
         bool w6a8_only = false;
         bool run_stage_profile = true;
         bool profile_prefill_once = false;
+        bool prefill_cuda_graph = false;
+        bool compare_prefill_cuda_graph = false;
         auto w6a8_backend = runtime::PrefillAttentionBackend::Auto;
         int sage_int8_pv_mode = 1;
         int sage_int8_k_smooth_mode = 0;
@@ -388,6 +390,8 @@ int main(int argc, char** argv) {
             else if (arg == "--w6a8-only") { w6a8_only = true; check_tp1 = false; }
             else if (arg == "--no-stage-profile") run_stage_profile = false;
             else if (arg == "--profile-prefill-once") profile_prefill_once = true;
+            else if (arg == "--prefill-cuda-graph") prefill_cuda_graph = true;
+            else if (arg == "--compare-prefill-cuda-graph") compare_prefill_cuda_graph = true;
             else if (arg == "--sage-int8") w6a8_backend = runtime::PrefillAttentionBackend::SageInt8;
             else if (arg == "--fa2-bf16" || arg == "--no-sage-int8") {
                 w6a8_backend = runtime::PrefillAttentionBackend::FlashAttn2Bf16;
@@ -457,13 +461,14 @@ int main(int argc, char** argv) {
             cfg_w6a8.prefill_attention_backend = w6a8_backend;
             cfg_w6a8.sage_int8_pv_mode = sage_int8_pv_mode;
             cfg_w6a8.sage_int8_k_smooth_mode = sage_int8_k_smooth_mode;
+            cfg_w6a8.enable_prefill_cuda_graph = prefill_cuda_graph && !compare_prefill_cuda_graph;
             runtime::Qwen35DenseTextModel m_w6a8(std::move(cfg_w6a8));
             m_w6a8.load();
             const bool active_sage_int8 = m_w6a8.using_sage_int8_sm86_prefill();
             std::cout << "prefill_attention_backend="
                       << (active_sage_int8 ? "sage_int8_sm86" : "fa2_bf16") << '\n';
             const char* w6_label = active_sage_int8 ? "tp2_w6a8_otf_sage_int8" : "tp2_w6a8_otf_fa2_bf16";
-            if (!w6a8_only) {
+            if (!w6a8_only && !compare_prefill_cuda_graph) {
                 const auto w6_trace = run_fidelity_trace(m_w6a8, prompt_ids, 32, d_logits);
                 const auto cmp_pre = compare_logits_bf16(w6_trace.prefill_logits, fp16_trace.prefill_logits);
                 std::cout << "FIDELITY_TP2_W6A8_vs_FP16 prefill cos=" << std::setprecision(6) << cmp_pre.cosine
@@ -490,11 +495,156 @@ int main(int argc, char** argv) {
                 std::cout << '\n';
             }
 
-            benchmark_suite_for_model(w6_label, m_w6a8, d_logits, prompt_ids,
-                                      {2048, 8192, 32768}, {1, 4, 16}, 32,
-                                      vram_init.used_bytes, profile_prefill_once);
-            if (run_stage_profile) {
-                print_stage_breakdown(w6_label, m_w6a8, d_logits, prompt_ids);
+            if (compare_prefill_cuda_graph) {
+                const auto make_prompt_len = [&](int total_len) {
+                    std::vector<std::int32_t> out(static_cast<std::size_t>(total_len));
+                    for (int i = 0; i < total_len; ++i) {
+                        out[static_cast<std::size_t>(i)] =
+                            prompt_ids[static_cast<std::size_t>(i) % prompt_ids.size()];
+                    }
+                    return out;
+                };
+                const auto copy_last_logits = [&]() {
+                    std::vector<std::uint16_t> out(static_cast<std::size_t>(V));
+                    cuda_ok(cudaSetDevice(0), "set dev 0 for compare logits");
+                    cuda_ok(cudaMemcpy(out.data(), d_logits, out.size() * sizeof(std::uint16_t),
+                                       cudaMemcpyDeviceToHost),
+                            "copy compare logits");
+                    return out;
+                };
+                const std::vector<int> lengths{2048, 8192, 32768};
+                std::vector<std::vector<std::uint16_t>> ref_logits(lengths.size());
+
+                std::cout << "\n=== Classical CUDA Prefill Baseline ===\n";
+                m_w6a8.set_prefill_cuda_graph_enabled(false);
+                {
+                    auto st_warm = m_w6a8.create_state(1, 2048);
+                    const auto p2k = make_prompt_len(2048);
+                    m_w6a8.forward_batched(p2k, 1, 2048, st_warm, d_logits, true, nullptr);
+                }
+                for (std::size_t idx = 0; idx < lengths.size(); ++idx) {
+                    const int T = lengths[idx];
+                    auto state = m_w6a8.create_state(1, T);
+                    const auto prompt = make_prompt_len(T);
+                    const int repeats = (T >= 32768) ? 3 : ((T >= 8192) ? 5 : 7);
+                    std::vector<double> lat_ms;
+                    lat_ms.reserve(static_cast<std::size_t>(repeats));
+                    for (int r = 0; r < repeats; ++r) {
+                        state.reset();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        {
+                            runtime::NvtxRange nvtx("classical_prefill");
+                            m_w6a8.forward_batched(prompt, 1, T, state, d_logits, true, nullptr);
+                        }
+                        lat_ms.push_back(std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count());
+                    }
+                    ref_logits[idx] = copy_last_logits();
+                    const auto [p50, p95] = percentile_p50_p95(lat_ms);
+                    const double tok_s = static_cast<double>(T) * 1000.0 / std::max(p50, 1e-9);
+                    const auto vram = query_vram({0, 1});
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "COMPARE_CLASSICAL,T=" << T
+                              << ",p50_ms=" << p50 << ",p95_ms=" << p95
+                              << ",tok_s=" << tok_s
+                              << ",vram_used_mib=" << (vram.used_bytes[0] / (1024.0 * 1024.0))
+                              << "/" << (vram.used_bytes[1] / (1024.0 * 1024.0)) << '\n';
+                }
+
+                std::cout << "\n=== Prefill CUDA Graph Capture & Replay ===\n";
+                {
+                    auto st_cap = m_w6a8.create_state(1, 32768);
+                    m_w6a8.warmup_prefill_cuda_graph(st_cap);
+                }
+                const auto cap_stats = m_w6a8.prefill_cuda_graph_stats();
+                std::cout << std::fixed << std::setprecision(2)
+                          << "GRAPH_INIT,captures=" << cap_stats.graph_captures
+                          << ",nodes_per_rank=" << cap_stats.nodes_per_rank
+                          << ",mutable_nodes_per_rank=" << cap_stats.mutable_nodes_per_rank
+                          << ",capture_ms=" << cap_stats.capture_ms
+                          << ",instantiate_ms=" << cap_stats.instantiate_ms
+                          << ",graph_vram_delta_mib="
+                          << (cap_stats.graph_vram_delta_bytes[0] / (1024.0 * 1024.0)) << "/"
+                          << (cap_stats.graph_vram_delta_bytes[1] / (1024.0 * 1024.0)) << '\n';
+
+                m_w6a8.set_prefill_cuda_graph_enabled(true);
+                {
+                    auto st_warm = m_w6a8.create_state(1, 2048);
+                    const auto p2k = make_prompt_len(2048);
+                    m_w6a8.forward_batched(p2k, 1, 2048, st_warm, d_logits, true, nullptr);
+                }
+                for (std::size_t idx = 0; idx < lengths.size(); ++idx) {
+                    const int T = lengths[idx];
+                    auto state = m_w6a8.create_state(1, T);
+                    const auto prompt = make_prompt_len(T);
+                    const int repeats = (T >= 32768) ? 3 : ((T >= 8192) ? 5 : 7);
+                    m_w6a8.reset_prefill_cuda_graph_stats();
+                    std::vector<double> lat_ms;
+                    lat_ms.reserve(static_cast<std::size_t>(repeats));
+                    for (int r = 0; r < repeats; ++r) {
+                        state.reset();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        {
+                            runtime::NvtxRange nvtx("cudagraph_prefill");
+                            m_w6a8.forward_batched(prompt, 1, T, state, d_logits, true, nullptr);
+                        }
+                        lat_ms.push_back(std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count());
+                    }
+                    const auto graph_logits = copy_last_logits();
+                    const auto cmp = compare_logits_bf16(graph_logits, ref_logits[idx]);
+                    const auto [p50, p95] = percentile_p50_p95(lat_ms);
+                    const double tok_s = static_cast<double>(T) * 1000.0 / std::max(p50, 1e-9);
+                    const auto vram = query_vram({0, 1});
+                    const auto gstats = m_w6a8.prefill_cuda_graph_stats();
+                    const double prep_per_run_ms = gstats.total_prep_update_ms / repeats;
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "COMPARE_CUDAGRAPH,T=" << T
+                              << ",p50_ms=" << p50 << ",p95_ms=" << p95
+                              << ",tok_s=" << tok_s
+                              << ",prep_update_ms_per_run=" << prep_per_run_ms
+                              << ",replays=" << gstats.graph_replays
+                              << ",fallbacks=" << gstats.fallback_chunks
+                              << ",node_updates=" << gstats.total_node_updates
+                              << ",vram_used_mib=" << (vram.used_bytes[0] / (1024.0 * 1024.0))
+                              << "/" << (vram.used_bytes[1] / (1024.0 * 1024.0))
+                              << std::setprecision(6)
+                              << ",cos=" << cmp.cosine
+                              << ",relL2=" << cmp.rel_l2
+                              << ",maxAbs=" << cmp.max_abs
+                              << ",top1=" << cmp.top1_a << "/" << cmp.top1_b
+                              << ",top5=" << cmp.top5_overlap << "/5\n";
+                }
+            } else {
+                if (prefill_cuda_graph) {
+                    auto st_cap = m_w6a8.create_state(1, 32768);
+                    m_w6a8.warmup_prefill_cuda_graph(st_cap);
+                    const auto cap_stats = m_w6a8.prefill_cuda_graph_stats();
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "GRAPH_INIT,captures=" << cap_stats.graph_captures
+                              << ",nodes_per_rank=" << cap_stats.nodes_per_rank
+                              << ",mutable_nodes_per_rank=" << cap_stats.mutable_nodes_per_rank
+                              << ",capture_ms=" << cap_stats.capture_ms
+                              << ",instantiate_ms=" << cap_stats.instantiate_ms
+                              << ",graph_vram_delta_mib="
+                              << (cap_stats.graph_vram_delta_bytes[0] / (1024.0 * 1024.0)) << "/"
+                              << (cap_stats.graph_vram_delta_bytes[1] / (1024.0 * 1024.0)) << '\n';
+                }
+                benchmark_suite_for_model(w6_label, m_w6a8, d_logits, prompt_ids,
+                                          {2048, 8192, 32768}, {1, 4, 16}, 32,
+                                          vram_init.used_bytes, profile_prefill_once);
+                if (prefill_cuda_graph) {
+                    const auto gs = m_w6a8.prefill_cuda_graph_stats();
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "GRAPH_STATS,captures=" << gs.graph_captures
+                              << ",replays=" << gs.graph_replays
+                              << ",fallbacks=" << gs.fallback_chunks
+                              << ",total_prep_update_ms=" << gs.total_prep_update_ms
+                              << ",total_node_updates=" << gs.total_node_updates << '\n';
+                }
+                if (run_stage_profile) {
+                    print_stage_breakdown(w6_label, m_w6a8, d_logits, prompt_ids);
+                }
             }
         }
 
