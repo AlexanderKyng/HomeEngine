@@ -462,6 +462,7 @@ int main(int argc, char** argv) {
         bool prefill_cuda_graph = false;
         bool compare_prefill_cuda_graph = false;
         bool w6a8_temp_i8 = false;
+        bool gdn_wy_prefill = false;
         bool w6a8_auto_dispatch = false;
         std::filesystem::path direct_fidelity_ids;
         auto w6a8_backend = runtime::PrefillAttentionBackend::Auto;
@@ -478,6 +479,7 @@ int main(int argc, char** argv) {
             else if (arg == "--prefill-cuda-graph") prefill_cuda_graph = true;
             else if (arg == "--compare-prefill-cuda-graph") compare_prefill_cuda_graph = true;
             else if (arg == "--w6a8-temp-i8") w6a8_temp_i8 = true;
+            else if (arg == "--gdn-wy-prefill") gdn_wy_prefill = true;
             else if (arg == "--w6a8-auto-dispatch") w6a8_auto_dispatch = true;
             else if (arg == "--direct-fidelity-token-ids" && i + 1 < argc) direct_fidelity_ids = argv[++i];
             else if (arg == "--sage-int8") w6a8_backend = runtime::PrefillAttentionBackend::SageInt8;
@@ -545,7 +547,7 @@ int main(int argc, char** argv) {
                 return p;
             };
             using Captures = std::map<int, std::map<int, std::vector<std::uint16_t>>>;
-            const auto run_route = [&](bool temp_i8, const char* label, bool repeat_long,
+            const auto run_route = [&](bool temp_i8, bool wy_prefill, const char* label, bool repeat_long,
                                        FidelityTrace* generation) {
                 auto cfg = make_base_config(checkpoint, 32768, 2048, 16, true, true);
                 cfg.prefill_attention_backend = runtime::PrefillAttentionBackend::SageInt8;
@@ -553,11 +555,13 @@ int main(int argc, char** argv) {
                 cfg.sage_int8_k_smooth_mode = 0;
                 cfg.enable_prefill_cuda_graph = false;
                 cfg.enable_w6a8_temp_i8_prefill = temp_i8;
+                cfg.enable_gdn_wy_prefill = wy_prefill;
                 runtime::Qwen35DenseTextModel model(std::move(cfg));
                 model.load();
                 if (!model.using_sage_int8_sm86_prefill())
                     throw std::runtime_error("requested SageAttention INT8 prefill is not active");
                 std::cout << "ROUTE_BEGIN label=" << label << " temp_i8_config=" << temp_i8
+                          << " gdn_wy_config=" << wy_prefill
                           << " active_sage=sage_int8_sm86\n";
                 Captures result;
                 for (const int T : lengths) {
@@ -587,8 +591,12 @@ int main(int argc, char** argv) {
             };
 
             FidelityTrace gen_a, gen_b;
-            const auto a = run_route(false, "opt3a", true, &gen_a);
-            const auto b = run_route(true, "temp_i8", true, &gen_b);
+            const auto a = gdn_wy_prefill
+                ? run_route(w6a8_temp_i8, false, "gdn_rec", true, &gen_a)
+                : run_route(false, false, "opt3a", true, &gen_a);
+            const auto b = gdn_wy_prefill
+                ? run_route(w6a8_temp_i8, true, "gdn_wy_v4", true, &gen_b)
+                : run_route(true, false, "temp_i8", true, &gen_b);
             for (const int T : lengths) {
                 for (const int position : positions_for(T)) {
                     print_fidelity_row("A_vs_B", T, position,
@@ -658,6 +666,7 @@ int main(int argc, char** argv) {
             cfg_w6a8.sage_int8_k_smooth_mode = sage_int8_k_smooth_mode;
             cfg_w6a8.enable_prefill_cuda_graph = prefill_cuda_graph && !compare_prefill_cuda_graph;
             cfg_w6a8.enable_w6a8_temp_i8_prefill = w6a8_temp_i8;
+            cfg_w6a8.enable_gdn_wy_prefill = gdn_wy_prefill;
             runtime::Qwen35DenseTextModel m_w6a8(std::move(cfg_w6a8));
             m_w6a8.load();
             const bool active_sage_int8 = m_w6a8.using_sage_int8_sm86_prefill();

@@ -92,6 +92,7 @@ struct Qwen35DenseTextModelConfig {
     RopeProfile rope_profile = RopeProfile::Native;
     bool enable_concurrent_rope_profiles = false;
     bool enable_prefill_cuda_graph = false;
+    bool enable_gdn_wy_prefill = false;
 };
 
 // Text-only Qwen3.8-27B runtime. Single-GPU mode streams layer payloads from

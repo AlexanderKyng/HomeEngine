@@ -1,6 +1,7 @@
 #include "homeengine/qwen35_text_model.hpp"
 
 #include "homeengine/exl3_kernel.hpp"
+#include "homeengine/gdn_wy_prefill.hpp"
 #include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/nvtx_profile.hpp"
 #include "homeengine/ops.hpp"
@@ -784,6 +785,7 @@ struct RankRuntime {
     cuda::DeviceTensor w6a8_accum_i32;
     std::unique_ptr<cuda::Exl3W6A8TempI8Context> w6a8_temp_i8_ctx;
     std::unique_ptr<cuda::DeviceBufferPool> w6a8_temp_i8_pool;
+    std::unique_ptr<cuda::DeviceBufferPool> gdn_wy_pool;
     cuda::DeviceTensor input_f16;
     cuda::DeviceTensor a_f16;
     cuda::DeviceTensor b_f16;
@@ -906,6 +908,7 @@ struct RankRuntime {
         kvarn_past_lens_dev = {};
         kvarn_kv_caches.clear();
         gemm.reset();
+        gdn_wy_pool.reset();
         scratch_pool.reset();
         layer_pool.reset();
         model_pool.reset();
@@ -1801,6 +1804,41 @@ void Qwen35DenseTextModel::load() {
         cuda::cuda_check(cudaStreamSynchronize(rank.stream), "initialize Qwen3.8-27B RoPE tables");
     }
 
+    if (config_.enable_gdn_wy_prefill) {
+        const int gdn_k_heads_local = config_.model.linear_num_key_heads / tp_div;
+        bool wy_eligible =
+            !config_.enable_prefill_cuda_graph &&
+            config_.max_forward_tokens >= cuda::kGdnWyMinPrefillTokens &&
+            gdn_k_heads_local == cuda::kGdnWyQualifiedKHeads &&
+            gdn_heads_local == cuda::kGdnWyQualifiedVHeads &&
+            kGdnHeadDim == cuda::kGdnWyHeadDim;
+        for (int r = 0; r < num_ranks && wy_eligible; ++r) {
+            if (!cuda::gdn_wy_v4_device_supported(impl_->ranks[static_cast<std::size_t>(r)].device_id)) {
+                wy_eligible = false;
+            }
+        }
+        if (!wy_eligible) {
+            config_.enable_gdn_wy_prefill = false;
+        } else {
+            const std::size_t wy_bytes = cuda::GdnWyWorkspaceV4::required_bytes(
+                1, config_.max_forward_tokens, gdn_k_heads_local, gdn_heads_local);
+            try {
+                for (int r = 0; r < num_ranks; ++r) {
+                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                    rank.gdn_wy_pool = std::make_unique<cuda::DeviceBufferPool>(
+                        rank.device_id, std::vector<std::size_t>{wy_bytes});
+                }
+            } catch (const std::exception&) {
+                for (int r = 0; r < num_ranks; ++r) {
+                    auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                    cuda::DeviceGuard wy_guard(rank.device_id);
+                    rank.gdn_wy_pool.reset();
+                }
+                config_.enable_gdn_wy_prefill = false;
+            }
+        }
+    }
+
     if (config_.enable_tp2) {
         impl_->ar_hidden = std::make_unique<cuda::NvlinkAllReduceBf16>(cuda::NvlinkAllReduceConfig{
             config_.tp_devices, H, H, M_int, 128});
@@ -2075,6 +2113,41 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
 
     bool waited_state_for_graph = false;
     const int request_context_tokens = state.sequence_length + seq_len;
+
+    std::array<cuda::BufferLease, 2> wy_leases;
+    if (config_.enable_gdn_wy_prefill && !prefill_graph_model_eligible &&
+        cuda::gdn_wy_v4_shape_supported(
+            (batch_size == 1 && seq_len > config_.max_forward_tokens) ? 1 : batch_size,
+            (batch_size == 1 && seq_len > config_.max_forward_tokens)
+                ? std::min(config_.max_forward_tokens, seq_len)
+                : seq_len,
+            gdn_k_heads_local, gdn_heads_local, kGdnHeadDim)) {
+        const int wy_b = (batch_size == 1 && seq_len > config_.max_forward_tokens) ? 1 : batch_size;
+        const int wy_t = (batch_size == 1 && seq_len > config_.max_forward_tokens)
+            ? std::min(config_.max_forward_tokens, seq_len)
+            : seq_len;
+        const std::size_t wy_req_bytes = cuda::GdnWyWorkspaceV4::required_bytes(
+            wy_b, wy_t, gdn_k_heads_local, gdn_heads_local);
+        bool all_acquired = (wy_req_bytes > 0);
+        for (int r = 0; r < num_ranks && all_acquired; ++r) {
+            auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+            if (!rank.gdn_wy_pool || rank.gdn_wy_pool->reserved_bytes() < wy_req_bytes) {
+                all_acquired = false;
+                break;
+            }
+            try {
+                wy_leases[static_cast<std::size_t>(r)] = rank.gdn_wy_pool->acquire(wy_req_bytes);
+                wy_leases[static_cast<std::size_t>(r)].wait_for_uses_on(rank_stream(r));
+            } catch (const std::exception&) {
+                all_acquired = false;
+            }
+        }
+        if (!all_acquired) {
+            for (auto& lease : wy_leases) {
+                lease = {};
+            }
+        }
+    }
 
     const auto run_chunk = [&](std::span<const std::int32_t> chunk_tokens,
                                int chunk_b,
@@ -2454,12 +2527,29 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     }
                     {
                         NvtxRange nvtx("gdn_delta_rule");
-                        qwen35_gdn_delta_rule(
-                            rank.q.data(), rank.k.data(), rank.v.data(),
-                            rank.beta.data_as<const float>(), rank.g.data_as<const float>(),
-                            recurrent_state.data_as<float>(), rank.core.data(),
-                            chunk_b, chunk_t, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim,
-                            state.sequence_length != 0, s);
+                        auto& wy_lease = wy_leases[static_cast<std::size_t>(r)];
+                        if (wy_lease &&
+                            cuda::gdn_wy_v4_shape_supported(
+                                chunk_b, chunk_t, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim)) {
+                            cuda::GdnWyWorkspaceV4 wy_ws;
+                            wy_ws.bind_pointers(
+                                wy_lease.data(), wy_lease.capacity(),
+                                chunk_b, chunk_t, gdn_k_heads_local, gdn_heads_local);
+                            cuda::launch_gdn_wy_v4_prefill(
+                                rank.q.data(), rank.k.data(), rank.v.data(),
+                                rank.beta.data_as<const float>(), rank.g.data_as<const float>(),
+                                recurrent_state.data_as<float>(), rank.core.data(),
+                                wy_ws,
+                                chunk_b, chunk_t, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim,
+                                state.sequence_length != 0, s);
+                        } else {
+                            qwen35_gdn_delta_rule(
+                                rank.q.data(), rank.k.data(), rank.v.data(),
+                                rank.beta.data_as<const float>(), rank.g.data_as<const float>(),
+                                recurrent_state.data_as<float>(), rank.core.data(),
+                                chunk_b, chunk_t, gdn_k_heads_local, gdn_heads_local, kGdnHeadDim,
+                                state.sequence_length != 0, s);
+                        }
                     }
                     {
                         NvtxRange nvtx("gdn_norm");
@@ -2802,6 +2892,13 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
             throw std::invalid_argument("Qwen35DenseTextModel::forward_batched exceeds configured scratch tokens");
         }
         run_chunk(token_ids, batch_size, seq_len, true, logits_bf16);
+    }
+
+    for (int r = 0; r < num_ranks; ++r) {
+        auto& wy_lease = wy_leases[static_cast<std::size_t>(r)];
+        if (wy_lease) {
+            wy_lease.record_use(rank_stream(r));
+        }
     }
 
     {

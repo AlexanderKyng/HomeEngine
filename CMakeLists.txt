@@ -165,6 +165,7 @@ add_library(homeengine_runtime STATIC
     src/qwen38_flash_next_model.cu
     src/qwen35_dense.cu
     src/qwen35_text_model.cu
+    src/gdn_wy_prefill.cu
     src/qwen38_checkpoint.cpp
     src/qwen38_text_runtime.cu
     src/nvlink_all_reduce.cu
@@ -506,4 +507,15 @@ if(BUILD_TESTING)
     )
     target_include_directories(prefill_cuda_graph_test PRIVATE include)
     target_link_libraries(prefill_cuda_graph_test PRIVATE homeengine_runtime CUDA::cudart)
+
+    add_executable(gdn_wy_prefill_test
+        tests/gdn_wy_prefill_test.cu
+    )
+    target_include_directories(gdn_wy_prefill_test PRIVATE include)
+    target_link_libraries(gdn_wy_prefill_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME gdn_wy_prefill COMMAND gdn_wy_prefill_test)
+    set_tests_properties(gdn_wy_prefill PROPERTIES
+        PASS_REGULAR_EXPRESSION "GDN_WY_PREFILL_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
 endif()

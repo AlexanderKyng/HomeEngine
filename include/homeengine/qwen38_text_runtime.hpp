@@ -41,6 +41,7 @@ struct Qwen38AdaptiveRuntimeConfig {
     bool enable_tp2 = false;
     RopeProfile rope_profile = RopeProfile::Native;
     bool enable_concurrent_rope_profiles = false;
+    bool enable_gdn_wy_prefill = false;
 };
 
 using Qwen38AdaptiveTextState = std::variant<Qwen38FlashNextTextState, Qwen35DenseTextState>;
