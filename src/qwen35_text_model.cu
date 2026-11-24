@@ -780,6 +780,10 @@ struct RankRuntime {
     cuda::DeviceTensor w6a8_a_had_i8;
     cuda::DeviceTensor w6a8_act_scales_f32;
     cuda::DeviceTensor w6a8_split_c_i32;
+    cuda::DeviceTensor w6a8_temp_w_nk_i8;
+    cuda::DeviceTensor w6a8_accum_i32;
+    std::unique_ptr<cuda::Exl3W6A8TempI8Context> w6a8_temp_i8_ctx;
+    std::unique_ptr<cuda::DeviceBufferPool> w6a8_temp_i8_pool;
     cuda::DeviceTensor input_f16;
     cuda::DeviceTensor a_f16;
     cuda::DeviceTensor b_f16;
@@ -851,6 +855,10 @@ struct RankRuntime {
         w6a8_a_had_i8 = {};
         w6a8_act_scales_f32 = {};
         w6a8_split_c_i32 = {};
+        w6a8_temp_w_nk_i8 = {};
+        w6a8_accum_i32 = {};
+        w6a8_temp_i8_ctx.reset();
+        w6a8_temp_i8_pool.reset();
         input_f16 = {};
         a_f16 = {};
         b_f16 = {};
@@ -1008,6 +1016,7 @@ PrefillGraphKey build_prefill_graph_key(const Qwen35DenseTextModelConfig& cfg,
     key.sage_int8_k_smooth_mode = cfg.sage_int8_k_smooth_mode;
     key.enable_tp2 = cfg.enable_tp2;
     key.enable_w6a8_otf = cfg.enable_w6a8_otf;
+    key.enable_w6a8_temp_i8_prefill = cfg.enable_w6a8_temp_i8_prefill && (chunk_tokens >= 1024);
     return key;
 }
 
@@ -1503,8 +1512,24 @@ void Qwen35DenseTextModel::load() {
         {H, gdn_conv_local}, {H, gdn_val_local}, {gdn_val_local, H},
         {H, local_q * 2},    {H, local_kv},      {local_q, H},
         {H, local_I},        {local_I, H},       {H, local_V}};
+    const std::initializer_list<std::pair<int, int>> layer_local_shapes = {
+        {H, gdn_conv_local}, {H, gdn_val_local}, {gdn_val_local, H},
+        {H, local_q * 2},    {H, local_kv},      {local_q, H},
+        {H, local_I},        {local_I, H}};
     const std::size_t max_linear = static_cast<std::size_t>(
         std::max({H, local_I, gdn_val_local, local_q}));
+    std::size_t max_temp_w_bytes = 0;
+    int max_layer_n = 0;
+    for (const auto& [sk, sn] : layer_local_shapes) {
+        max_temp_w_bytes = std::max(max_temp_w_bytes, static_cast<std::size_t>(sk) * static_cast<std::size_t>(sn));
+        max_layer_n = std::max(max_layer_n, sn);
+    }
+    const bool alloc_temp_i8 = config_.enable_w6a8_otf && config_.enable_w6a8_temp_i8_prefill &&
+        !config_.force_w6a8_opt3a_prefill && config_.enable_tp2 &&
+        config_.kv_cache_backend == KvCacheBackend::ContiguousBf16 && !config_.enable_paged_int8_kv &&
+        config_.rope_profile == RopeProfile::Native &&
+        !config_.enable_prefill_cuda_graph && impl_->resolved_sage_int8_prefill &&
+        config_.max_seq_len <= 32768 && M_int >= 1024;
 
     std::size_t split_f32_elems = 0;
     std::size_t split_i32_elems = 0;
@@ -1600,6 +1625,31 @@ void Qwen35DenseTextModel::load() {
                 *rank.scratch_pool, safetensors::DType::F32, {M_int});
             rank.w6a8_split_c_i32 = cuda::DeviceTensor::allocate(
                 *rank.scratch_pool, safetensors::DType::I32, {static_cast<std::int64_t>(split_i32_elems)});
+            if (alloc_temp_i8) {
+                try {
+                    rank.w6a8_temp_i8_pool = std::make_unique<cuda::DeviceBufferPool>(rank.device_id,
+                        std::vector<std::size_t>{max_temp_w_bytes,
+                            M * static_cast<std::size_t>(max_layer_n) * sizeof(std::int32_t)});
+                    rank.w6a8_temp_w_nk_i8 = cuda::DeviceTensor::allocate(
+                        *rank.w6a8_temp_i8_pool, safetensors::DType::I8,
+                        {static_cast<std::int64_t>(max_temp_w_bytes)});
+                    rank.w6a8_accum_i32 = cuda::DeviceTensor::allocate(
+                        *rank.w6a8_temp_i8_pool, safetensors::DType::I32, {M_int, max_layer_n});
+                    rank.w6a8_temp_i8_ctx = std::make_unique<cuda::Exl3W6A8TempI8Context>(rank.device_id);
+                    for (const auto& [sk, sn] : layer_local_shapes) {
+                        rank.w6a8_temp_i8_ctx->prewarm_plan(M_int, sn, sk);
+                    }
+                } catch (const std::exception&) {
+                    for (auto& temp_rank : impl_->ranks) {
+                        cuda::DeviceGuard temp_guard(temp_rank.device_id);
+                        temp_rank.w6a8_temp_i8_ctx.reset();
+                        temp_rank.w6a8_temp_w_nk_i8 = {};
+                        temp_rank.w6a8_accum_i32 = {};
+                        temp_rank.w6a8_temp_i8_pool.reset();
+                    }
+                    config_.enable_w6a8_temp_i8_prefill = false;
+                }
+            }
         } else {
             rank.linear_a_had = cuda::DeviceTensor::allocate(
                 *rank.scratch_pool, safetensors::DType::F16, {M_int, static_cast<std::int64_t>(max_linear)});
@@ -2024,6 +2074,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
         std::getenv("HOMEENGINE_DUMP_DIR") == nullptr;
 
     bool waited_state_for_graph = false;
+    const int request_context_tokens = state.sequence_length + seq_len;
 
     const auto run_chunk = [&](std::span<const std::int32_t> chunk_tokens,
                                int chunk_b,
@@ -2055,6 +2106,49 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
             auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
             cuda::DeviceGuard guard(rank.device_id);
             if (config_.enable_w6a8_otf) {
+                const bool use_temp_i8 =
+                    config_.enable_w6a8_temp_i8_prefill &&
+                    !config_.force_w6a8_opt3a_prefill &&
+                    config_.enable_tp2 && state.rope_profile == RopeProfile::Native &&
+                    !config_.enable_prefill_cuda_graph &&
+                    impl_->resolved_kv_backend == KvCacheBackend::ContiguousBf16 &&
+                    impl_->resolved_sage_int8_prefill &&
+                    w6a8_temp_i8_chunk_length_eligible(
+                        request_context_tokens, state.sequence_length, chunk_t, m_rows) &&
+                    rank.w6a8_temp_i8_ctx &&
+                    cuda::Exl3W6A8TempI8Context::is_supported(
+                        proj.ptrs, m_rows,
+                        rank.w6a8_temp_w_nk_i8.byte_size(),
+                        rank.w6a8_accum_i32.byte_size());
+                const auto run_gemm_only = [&]() {
+                    if (use_temp_i8) {
+                        {
+                            NvtxRange nvtx_d("w6a8_temp_decomp");
+                            rank.w6a8_temp_i8_ctx->decompress_only(
+                                proj.ptrs, rank.w6a8_temp_w_nk_i8.data_as<std::int8_t>(), false, s);
+                        }
+                        {
+                            NvtxRange nvtx_c("w6a8_temp_cublas");
+                            rank.w6a8_temp_i8_ctx->cublaslt_matmul_only(
+                                rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
+                                rank.w6a8_temp_w_nk_i8.data_as<const std::int8_t>(),
+                                rank.w6a8_accum_i32.data_as<std::int32_t>(),
+                                m_rows, proj.ptrs.n, proj.ptrs.k, s);
+                        }
+                        {
+                            NvtxRange nvtx_e("w6a8_temp_epi");
+                            rank.w6a8_temp_i8_ctx->epilogue_only(
+                                rank.w6a8_accum_i32.data_as<const std::int32_t>(),
+                                rank.w6a8_act_scales_f32.data_as<const float>(),
+                                proj.ptrs, out_bf16, m_rows, s);
+                        }
+                    } else {
+                        cuda::exl3_w6a8_gemm_only_bf16(
+                            rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
+                            rank.w6a8_act_scales_f32.data_as<const float>(),
+                            proj.ptrs, rank.w6a8_split_c_i32.data_as<std::int32_t>(), 16, out_bf16, m_rows, s);
+                    }
+                };
                 if (prof && r == 0) {
                     cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof quant start");
                     {
@@ -2068,11 +2162,8 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
 
                     cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof gemm start");
                     {
-                        NvtxRange nvtx("w6a8_gemm");
-                        cuda::exl3_w6a8_gemm_only_bf16(
-                            rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
-                            rank.w6a8_act_scales_f32.data_as<const float>(),
-                            proj.ptrs, rank.w6a8_split_c_i32.data_as<std::int32_t>(), 16, out_bf16, m_rows, s);
+                        NvtxRange nvtx(use_temp_i8 ? "w6a8_temp_i8_gemm" : "w6a8_gemm");
+                        run_gemm_only();
                     }
                     cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof gemm end");
                     impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
@@ -2084,11 +2175,8 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                             rank.w6a8_act_scales_f32.data_as<float>(), m_rows, proj.ptrs.k, s);
                     }
                     {
-                        NvtxRange nvtx("w6a8_gemm");
-                        cuda::exl3_w6a8_gemm_only_bf16(
-                            rank.w6a8_a_had_i8.data_as<const std::int8_t>(),
-                            rank.w6a8_act_scales_f32.data_as<const float>(),
-                            proj.ptrs, rank.w6a8_split_c_i32.data_as<std::int32_t>(), 16, out_bf16, m_rows, s);
+                        NvtxRange nvtx(use_temp_i8 ? "w6a8_temp_i8_gemm" : "w6a8_gemm");
+                        run_gemm_only();
                     }
                 }
             } else {

@@ -253,6 +253,14 @@ if(BUILD_TESTING)
         TIMEOUT 60
     )
 
+    add_executable(w6a8_temp_i8_dispatch_test tests/w6a8_temp_i8_dispatch_test.cpp)
+    target_include_directories(w6a8_temp_i8_dispatch_test PRIVATE include)
+    add_test(NAME w6a8_temp_i8_dispatch COMMAND w6a8_temp_i8_dispatch_test)
+    set_tests_properties(w6a8_temp_i8_dispatch PROPERTIES
+        PASS_REGULAR_EXPRESSION "W6A8_TEMP_I8_DISPATCH_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
     add_executable(qwen38_checkpoint_test tests/qwen38_checkpoint_test.cpp)
     target_include_directories(qwen38_checkpoint_test PRIVATE include)
     target_link_libraries(qwen38_checkpoint_test PRIVATE homeengine_runtime)

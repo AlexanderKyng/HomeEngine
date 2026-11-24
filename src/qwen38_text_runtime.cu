@@ -74,6 +74,15 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.kvarn_pv_mma_mode = config_.kvarn_pv_mma_mode;
         model_config.max_kv_sequences = config_.max_kv_sequences;
         model_config.enable_w6a8_otf = config_.enable_w6a8_otf;
+        model_config.force_w6a8_opt3a_prefill = config_.force_w6a8_opt3a_prefill;
+        model_config.enable_w6a8_temp_i8_prefill =
+            config_.enable_w6a8_otf && config_.enable_tp2 &&
+            !config_.force_w6a8_opt3a_prefill &&
+            config_.max_context <= 32768 && config_.max_forward_tokens >= 1024 &&
+            config_.kv_cache_backend == KvCacheBackend::ContiguousBf16 &&
+            !config_.enable_paged_int8_kv && config_.rope_profile == RopeProfile::Native &&
+            !config_.enable_concurrent_rope_profiles &&
+            config_.prefill_attention_backend != PrefillAttentionBackend::FlashAttn2Bf16;
         model_config.enable_tp2 = config_.enable_tp2;
         model_config.rope_profile = config_.rope_profile;
         model_config.enable_concurrent_rope_profiles = config_.enable_concurrent_rope_profiles;

@@ -25,6 +25,7 @@ struct PrefillGraphKey {
     int sage_int8_k_smooth_mode = 0;
     bool enable_tp2 = true;
     bool enable_w6a8_otf = true;
+    bool enable_w6a8_temp_i8_prefill = false;
 
     bool operator==(const PrefillGraphKey&) const noexcept = default;
 };

@@ -261,6 +261,7 @@ int main(int argc, char** argv) {
         cfg.enable_tp2 = true;
         cfg.tp_devices = {0, 1};
         cfg.enable_w6a8_otf = true;
+        cfg.enable_w6a8_temp_i8_prefill = true;
         cfg.enable_sage_sm86_prefill = true;
         cfg.enable_splitkv_decode = true;
         cfg.enable_concurrent_rope_profiles = true;

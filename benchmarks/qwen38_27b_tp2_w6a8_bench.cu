@@ -12,9 +12,12 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <map>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -96,7 +99,8 @@ struct LogitComparison {
     int top1_a = -1;
     int top1_b = -1;
     int top5_overlap = 0;
-    bool has_nonfinite = false;
+    std::size_t different = 0;
+    std::size_t nonfinite = 0;
 };
 
 LogitComparison compare_logits_bf16(const std::vector<std::uint16_t>& a_u16,
@@ -125,8 +129,9 @@ LogitComparison compare_logits_bf16(const std::vector<std::uint16_t>& a_u16,
         const float fa = __bfloat162float(ha);
         const float fb = __bfloat162float(hb);
         if (!std::isfinite(fa) || !std::isfinite(fb)) {
-            r.has_nonfinite = true;
+            ++r.nonfinite;
         }
+        if (a_u16[static_cast<std::size_t>(i)] != b_u16[static_cast<std::size_t>(i)]) ++r.different;
         const double da = static_cast<double>(fa);
         const double db = static_cast<double>(fb);
         dot += da * db;
@@ -166,6 +171,78 @@ struct FidelityTrace {
     std::vector<std::vector<std::uint16_t>> step_logits;
     std::vector<int> generated_ids;
 };
+
+std::vector<std::int32_t> read_token_ids(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open token ID file: " + path.string());
+    std::vector<std::int32_t> ids;
+    std::int64_t id = 0;
+    while (in >> id) {
+        if (id < 0 || id > std::numeric_limits<std::int32_t>::max())
+            throw std::runtime_error("invalid token ID in " + path.string());
+        ids.push_back(static_cast<std::int32_t>(id));
+        if (in.peek() == ',') in.get();
+    }
+    if (!in.eof() || ids.empty()) throw std::runtime_error("invalid token ID file: " + path.string());
+    return ids;
+}
+
+std::map<int, std::vector<std::uint16_t>> run_chunked_context(
+    runtime::Qwen35DenseTextModel& model,
+    const std::vector<std::int32_t>& prompt,
+    const std::vector<int>& capture_positions,
+    void* d_logits,
+    int decode_steps,
+    FidelityTrace* decode_trace = nullptr) {
+    constexpr int chunk = 2048;
+    auto state = model.create_state(1, static_cast<int>(prompt.size()) + decode_steps);
+    std::map<int, std::vector<std::uint16_t>> captures;
+    const std::size_t V = static_cast<std::size_t>(model.config().model.vocab_size);
+    for (int begin = 0; begin < static_cast<int>(prompt.size());) {
+        const int length = std::min(chunk, static_cast<int>(prompt.size()) - begin);
+        model.forward_batched(std::span<const std::int32_t>(prompt.data() + begin,
+                                                              static_cast<std::size_t>(length)),
+                              1, length, state, d_logits, true, nullptr);
+        begin += length;
+        if (std::find(capture_positions.begin(), capture_positions.end(), begin) != capture_positions.end()) {
+            auto& logits = captures[begin];
+            logits.resize(V);
+            cuda_ok(cudaSetDevice(0), "select device for fidelity capture");
+            cuda_ok(cudaMemcpy(logits.data(), d_logits, V * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                    "copy chunk-boundary logits");
+        }
+    }
+    if (decode_steps > 0) {
+        if (!decode_trace) throw std::logic_error("decode trace is required");
+        decode_trace->prefill_logits = captures.at(static_cast<int>(prompt.size()));
+        int next = compare_logits_bf16(decode_trace->prefill_logits,
+                                       decode_trace->prefill_logits).top1_a;
+        for (int step = 0; step < decode_steps; ++step) {
+            decode_trace->generated_ids.push_back(next);
+            const std::int32_t token = next;
+            model.forward_batched(std::span<const std::int32_t>(&token, 1), 1, 1,
+                                  state, d_logits, true, nullptr);
+            std::vector<std::uint16_t> logits(V);
+            cuda_ok(cudaMemcpy(logits.data(), d_logits, V * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                    "copy greedy decode logits");
+            decode_trace->step_logits.push_back(logits);
+            next = compare_logits_bf16(logits, logits).top1_a;
+        }
+    }
+    return captures;
+}
+
+void print_fidelity_row(const char* route, int length, int position,
+                        const std::vector<std::uint16_t>& a,
+                        const std::vector<std::uint16_t>& b) {
+    const auto c = compare_logits_bf16(a, b);
+    std::cout << "FIDELITY route=" << route << " T=" << length << " position=" << position
+              << " bf16_different=" << c.different << '/' << a.size()
+              << " max_abs=" << c.max_abs << " rel_l2=" << c.rel_l2
+              << " cosine=" << c.cosine << " top1=" << (c.top1_a == c.top1_b)
+              << " top5_overlap=" << c.top5_overlap << "/5"
+              << " nonfinite=" << c.nonfinite << '\n';
+}
 
 FidelityTrace run_fidelity_trace(runtime::Qwen35DenseTextModel& model,
                                  const std::vector<std::int32_t>& prompt_ids,
@@ -259,7 +336,7 @@ void benchmark_suite_for_model(const char* label,
             did_warmup = true;
         }
 
-        const int repeats = profile_prefill_once ? 1 : ((T >= 32768) ? 2 : (T >= 8192 ? 3 : 4));
+        const int repeats = profile_prefill_once ? 1 : ((T >= 32768) ? 3 : (T >= 8192 ? 5 : 7));
         std::vector<double> lat_ms;
         lat_ms.reserve(static_cast<std::size_t>(repeats));
         for (int r = 0; r < repeats; ++r) {
@@ -275,6 +352,7 @@ void benchmark_suite_for_model(const char* label,
             lat_ms.push_back(ms);
         }
         const auto [p50, p95] = percentile_p50_p95(lat_ms);
+        const auto [min_it, max_it] = std::minmax_element(lat_ms.begin(), lat_ms.end());
         const double tok_s = static_cast<double>(T) * 1000.0 / std::max(p50, 1e-9);
         const auto peak_after = query_vram(devs);
         const double peak_mib0 = std::max(vram.used_bytes[0], peak_after.used_bytes[0]) / (1024.0 * 1024.0);
@@ -285,9 +363,13 @@ void benchmark_suite_for_model(const char* label,
             (std::max(vram.used_bytes[1], peak_after.used_bytes[1]) - baseline_used_bytes[1]) / (1024.0 * 1024.0);
         std::cout << "PREFILL," << label << ",T=" << T
                   << ",p50_ms=" << p50 << ",p95_ms=" << p95
+                  << ",spread_pct=" << (100.0 * (*max_it - *min_it) / std::max(p50, 1e-9))
                   << ",tok_s=" << tok_s
                   << ",vram_used_mib=" << peak_mib0 << "/" << peak_mib1
                   << ",model_delta_mib=" << delta_mib0 << "/" << delta_mib1 << '\n';
+        std::cout << "PREFILL_SAMPLES," << label << ",T=" << T << ",ms=";
+        for (std::size_t i = 0; i < lat_ms.size(); ++i) std::cout << (i ? "," : "") << lat_ms[i];
+        std::cout << '\n';
     }
 
     if (profile_prefill_once) return;
@@ -379,6 +461,9 @@ int main(int argc, char** argv) {
         bool profile_prefill_once = false;
         bool prefill_cuda_graph = false;
         bool compare_prefill_cuda_graph = false;
+        bool w6a8_temp_i8 = false;
+        bool w6a8_auto_dispatch = false;
+        std::filesystem::path direct_fidelity_ids;
         auto w6a8_backend = runtime::PrefillAttentionBackend::Auto;
         int sage_int8_pv_mode = 1;
         int sage_int8_k_smooth_mode = 0;
@@ -392,6 +477,9 @@ int main(int argc, char** argv) {
             else if (arg == "--profile-prefill-once") profile_prefill_once = true;
             else if (arg == "--prefill-cuda-graph") prefill_cuda_graph = true;
             else if (arg == "--compare-prefill-cuda-graph") compare_prefill_cuda_graph = true;
+            else if (arg == "--w6a8-temp-i8") w6a8_temp_i8 = true;
+            else if (arg == "--w6a8-auto-dispatch") w6a8_auto_dispatch = true;
+            else if (arg == "--direct-fidelity-token-ids" && i + 1 < argc) direct_fidelity_ids = argv[++i];
             else if (arg == "--sage-int8") w6a8_backend = runtime::PrefillAttentionBackend::SageInt8;
             else if (arg == "--fa2-bf16" || arg == "--no-sage-int8") {
                 w6a8_backend = runtime::PrefillAttentionBackend::FlashAttn2Bf16;
@@ -421,6 +509,113 @@ int main(int argc, char** argv) {
         cuda_ok(cudaSetDevice(0), "select device 0 for logits buffer");
         cuda_ok(cudaMalloc(&d_logits, static_cast<std::size_t>(16) * V * sizeof(std::uint16_t)),
                 "allocate host-benchmark logits buffer");
+
+        if (w6a8_auto_dispatch) {
+            auto cfg = make_base_config(checkpoint, 32768, 2048, 16, true, true);
+            cfg.prefill_attention_backend = runtime::PrefillAttentionBackend::SageInt8;
+            cfg.enable_w6a8_temp_i8_prefill = cfg.enable_w6a8_otf && cfg.enable_tp2 &&
+                cfg.max_seq_len <= 32768 && cfg.max_forward_tokens >= 1024 &&
+                cfg.kv_cache_backend == runtime::KvCacheBackend::ContiguousBf16 &&
+                !cfg.enable_paged_int8_kv && cfg.rope_profile == runtime::RopeProfile::Native &&
+                !cfg.enable_concurrent_rope_profiles &&
+                cfg.prefill_attention_backend != runtime::PrefillAttentionBackend::FlashAttn2Bf16;
+            runtime::Qwen35DenseTextModel model(std::move(cfg));
+            model.load();
+            std::cout << "AUTO_DISPATCH temp_i8=" << model.config().enable_w6a8_temp_i8_prefill
+                      << " tp=2 max_context=32768 max_forward_tokens=2048"
+                      << " sage=sage_int8_sm86 kv=contiguous_bf16 rope=native graph=off\n";
+            benchmark_suite_for_model("auto_dispatch", model, d_logits, prompt_ids,
+                                      {2048, 8192, 32768}, {1, 4, 16}, 32,
+                                      vram_init.used_bytes);
+            cuda_ok(cudaFree(d_logits), "free auto-dispatch logits buffer");
+            return 0;
+        }
+
+        if (!direct_fidelity_ids.empty()) {
+            const auto prompt = read_token_ids(direct_fidelity_ids);
+            if (prompt.size() < 32768) throw std::runtime_error("direct fidelity prompt must contain >=32768 token IDs");
+            std::cout << "DIRECT_TP2_FIDELITY token_ids=" << direct_fidelity_ids
+                      << " count=" << prompt.size() << " devices=0,1 graph=off sage=sage_int8_sm86"
+                      << " pv_mode=bf16_fp32 k_smooth=global_mean kv=contiguous_bf16 rope=native\n";
+            const std::vector<int> lengths{2048, 8192, 32768};
+            const auto positions_for = [](int T) {
+                std::vector<int> p{2048, std::max(2048, T / 2), T};
+                std::sort(p.begin(), p.end());
+                p.erase(std::unique(p.begin(), p.end()), p.end());
+                return p;
+            };
+            using Captures = std::map<int, std::map<int, std::vector<std::uint16_t>>>;
+            const auto run_route = [&](bool temp_i8, const char* label, bool repeat_long,
+                                       FidelityTrace* generation) {
+                auto cfg = make_base_config(checkpoint, 32768, 2048, 16, true, true);
+                cfg.prefill_attention_backend = runtime::PrefillAttentionBackend::SageInt8;
+                cfg.sage_int8_pv_mode = 1;
+                cfg.sage_int8_k_smooth_mode = 0;
+                cfg.enable_prefill_cuda_graph = false;
+                cfg.enable_w6a8_temp_i8_prefill = temp_i8;
+                runtime::Qwen35DenseTextModel model(std::move(cfg));
+                model.load();
+                if (!model.using_sage_int8_sm86_prefill())
+                    throw std::runtime_error("requested SageAttention INT8 prefill is not active");
+                std::cout << "ROUTE_BEGIN label=" << label << " temp_i8_config=" << temp_i8
+                          << " active_sage=sage_int8_sm86\n";
+                Captures result;
+                for (const int T : lengths) {
+                    const std::vector<std::int32_t> prefix(prompt.begin(), prompt.begin() + T);
+                    const std::string range_name = std::string("fidelity_") + label + "_T" + std::to_string(T);
+                    {
+                        runtime::NvtxRange range(range_name.c_str());
+                        result[T] = run_chunked_context(model, prefix, positions_for(T), d_logits,
+                                                        generation && T == 2048 ? 32 : 0,
+                                                        generation && T == 2048 ? generation : nullptr);
+                    }
+                    std::cout << "ROUTE_CAPTURE label=" << label << " T=" << T
+                              << " chunks=" << ((T + 2047) / 2048)
+                              << " positions=";
+                    for (const auto& [position, _] : result[T]) std::cout << position << ',';
+                    std::cout << '\n';
+                }
+                if (repeat_long) {
+                    const std::vector<std::int32_t> long_prompt(prompt.begin(), prompt.begin() + 32768);
+                    runtime::NvtxRange range("fidelity_repeat_T32768");
+                    const auto repeat = run_chunked_context(model, long_prompt, positions_for(32768), d_logits, 0);
+                    for (const auto& [position, logits] : result[32768]) {
+                        print_fidelity_row("repeatability", 32768, position, logits, repeat.at(position));
+                    }
+                }
+                return result;
+            };
+
+            FidelityTrace gen_a, gen_b;
+            const auto a = run_route(false, "opt3a", true, &gen_a);
+            const auto b = run_route(true, "temp_i8", true, &gen_b);
+            for (const int T : lengths) {
+                for (const int position : positions_for(T)) {
+                    print_fidelity_row("A_vs_B", T, position,
+                                       a.at(T).at(position), b.at(T).at(position));
+                }
+            }
+            int token_matches = 0;
+            for (int i = 0; i < 32; ++i) {
+                if (gen_a.generated_ids[static_cast<std::size_t>(i)] ==
+                    gen_b.generated_ids[static_cast<std::size_t>(i)]) ++token_matches;
+                const auto c = compare_logits_bf16(gen_a.step_logits[static_cast<std::size_t>(i)],
+                                                   gen_b.step_logits[static_cast<std::size_t>(i)]);
+                std::cout << "DECODE step=" << i << " token_A=" << gen_a.generated_ids[static_cast<std::size_t>(i)]
+                          << " token_B=" << gen_b.generated_ids[static_cast<std::size_t>(i)]
+                          << " bf16_different=" << c.different << '/' << V << " max_abs=" << c.max_abs
+                          << " rel_l2=" << c.rel_l2 << " cosine=" << c.cosine
+                          << " top1=" << (c.top1_a == c.top1_b) << " top5_overlap=" << c.top5_overlap
+                          << "/5 nonfinite=" << c.nonfinite << '\n';
+            }
+            std::cout << "GREEDY_32 token_matches=" << token_matches << "/32 A=";
+            for (int token : gen_a.generated_ids) std::cout << token << ',';
+            std::cout << " B=";
+            for (int token : gen_b.generated_ids) std::cout << token << ',';
+            std::cout << '\n';
+            cuda_ok(cudaFree(d_logits), "free direct fidelity logits buffer");
+            return 0;
+        }
 
         FidelityTrace tp1_trace;
         if (check_tp1) {
@@ -462,6 +657,7 @@ int main(int argc, char** argv) {
             cfg_w6a8.sage_int8_pv_mode = sage_int8_pv_mode;
             cfg_w6a8.sage_int8_k_smooth_mode = sage_int8_k_smooth_mode;
             cfg_w6a8.enable_prefill_cuda_graph = prefill_cuda_graph && !compare_prefill_cuda_graph;
+            cfg_w6a8.enable_w6a8_temp_i8_prefill = w6a8_temp_i8;
             runtime::Qwen35DenseTextModel m_w6a8(std::move(cfg_w6a8));
             m_w6a8.load();
             const bool active_sage_int8 = m_w6a8.using_sage_int8_sm86_prefill();
@@ -475,7 +671,7 @@ int main(int argc, char** argv) {
                           << " relL2=" << cmp_pre.rel_l2 << " maxAbs=" << cmp_pre.max_abs
                           << " top1=" << cmp_pre.top1_a << " vs " << cmp_pre.top1_b
                           << " top5_overlap=" << cmp_pre.top5_overlap << "/5"
-                          << " nonfinite=" << cmp_pre.has_nonfinite << '\n';
+                          << " nonfinite=" << cmp_pre.nonfinite << '\n';
 
                 double min_step_cos = 1.0;
                 int exact_tok_matches = 0;

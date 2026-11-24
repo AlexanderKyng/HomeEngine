@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <utility>
 
 namespace homeengine::cuda {
@@ -201,6 +202,18 @@ void exl3_w6a8_gemm_only_bf16(const std::int8_t* a_had_i8,
                               int m,
                               cudaStream_t stream);
 
+// Fused SM86 IMMA + H128 epilogue using previously decompressed [N,K] INT8 weights.
+// The temporary weights must use the same per-column quantization scales as proj.
+void exl3_w6a8_temp_i8_fused_gemm_bf16(const std::int8_t* a_had_i8,
+                                       const float* act_scales_f32,
+                                       const std::int8_t* temp_w_nk_i8,
+                                       const Exl3GpuPtrs& proj,
+                                       void* output_bf16,
+                                       int m,
+                                       cudaStream_t stream,
+                                       bool stage_b_in_shared_memory = false,
+                                       int m_tiles_override = 0);
+
 // Diagnostic entry point: runs OTF EXL3 decode -> register INT8 -> IMMA and
 // writes raw INT32 accumulators [M, N] (before scaling or H128*svh) for
 // exact INT32 parity verification against materialized W8A8.
@@ -210,6 +223,85 @@ void exl3_w6a8_gemm_int32_debug(const std::int8_t* a_had_i8,
                                 int m,
                                 bool exact_div,
                                 cudaStream_t stream);
+
+// Opt-in prefill-only EXL3 -> temporary INT8 [N, K] -> cuBLASLt INT8 GEMM -> H128*svh BF16
+// runner. Uses a single reusable temp_w_nk_i8 buffer and accum_i32 buffer per GPU and
+// selects zero-workspace cuBLASLt IMMA algorithms (0 B workspace).
+class Exl3W6A8TempI8Context {
+public:
+    explicit Exl3W6A8TempI8Context(int device_id);
+    ~Exl3W6A8TempI8Context();
+
+    Exl3W6A8TempI8Context(const Exl3W6A8TempI8Context&) = delete;
+    Exl3W6A8TempI8Context& operator=(const Exl3W6A8TempI8Context&) = delete;
+    Exl3W6A8TempI8Context(Exl3W6A8TempI8Context&&) noexcept;
+    Exl3W6A8TempI8Context& operator=(Exl3W6A8TempI8Context&&) noexcept;
+
+    [[nodiscard]] static bool is_supported(const Exl3GpuPtrs& proj,
+                                           int m,
+                                           std::size_t temp_w_nk_i8_bytes,
+                                           std::size_t accum_i32_bytes) noexcept;
+
+    void prewarm_plan(int m, int n, int k);
+
+    void decompress_only(const Exl3GpuPtrs& proj,
+                         std::int8_t* temp_w_nk_i8,
+                         bool exact_div,
+                         cudaStream_t stream);
+
+    void cublaslt_matmul_only(const std::int8_t* a_had_i8,
+                              const std::int8_t* temp_w_nk_i8,
+                              std::int32_t* accum_i32,
+                              int m,
+                              int n,
+                              int k,
+                              cudaStream_t stream);
+
+    void epilogue_only(const std::int32_t* accum_i32,
+                       const float* act_scales_f32,
+                       const Exl3GpuPtrs& proj,
+                       void* output_bf16,
+                       int m,
+                       cudaStream_t stream);
+
+    void gemm_only_bf16(const std::int8_t* a_had_i8,
+                        const float* act_scales_f32,
+                        const Exl3GpuPtrs& proj,
+                        std::int8_t* temp_w_nk_i8,
+                        std::int32_t* accum_i32,
+                        void* output_bf16,
+                        int m,
+                        cudaStream_t stream);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Experimental SM86 warp-specialized (4 Producer + 8 Consumer warps, 384 threads)
+// W6A8 OTF EXL3 linear / GEMM / INT32-debug entry points.
+void exl3_w6a8_ws_linear_bf16(const void* input_bf16,
+                              const Exl3GpuPtrs& proj,
+                              const Exl3W6A8LinearScratch& scratch,
+                              void* output_bf16,
+                              int m,
+                              cudaStream_t stream);
+
+void exl3_w6a8_ws_gemm_only_bf16(const std::int8_t* a_had_i8,
+                                 const float* act_scales_f32,
+                                 const Exl3GpuPtrs& proj,
+                                 std::int32_t* split_c_i32,
+                                 int max_split_k,
+                                 void* output_bf16,
+                                 int m,
+                                 cudaStream_t stream);
+
+void exl3_w6a8_ws_gemm_int32_debug(const std::int8_t* a_had_i8,
+                                   const Exl3GpuPtrs& proj,
+                                   std::int32_t* out_i32,
+                                   int m,
+                                   bool exact_div,
+                                   cudaStream_t stream);
 
 // Execute GPU-resident EXL3 routed MoE forward pass for active GPU experts (topk_ids >= 0).
 // If uniform_gate_k2 / uniform_up_k2 / uniform_down_k2 are > 0, uses specialized fixed-rate

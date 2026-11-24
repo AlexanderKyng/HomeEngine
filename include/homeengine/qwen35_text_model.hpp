@@ -5,6 +5,7 @@
 #include "homeengine/paged_kv_cache.hpp"
 #include "homeengine/prefill_cuda_graph.hpp"
 #include "homeengine/qwen35_dense.hpp"
+#include "homeengine/w6a8_prefill_dispatch.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -83,6 +84,8 @@ struct Qwen35DenseTextModelConfig {
     KvarnPvMmaMode kvarn_pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
     int max_kv_sequences = 1;
     bool enable_w6a8_otf = false;
+    bool enable_w6a8_temp_i8_prefill = false;
+    bool force_w6a8_opt3a_prefill = false;
     bool enable_tp2 = false;
     std::array<int, 2> tp_devices = {0, 1};
     bool enable_stage_profiling = false;

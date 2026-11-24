@@ -460,6 +460,7 @@ std::size_t PrefillGraphKeyHash::operator()(const PrefillGraphKey& k) const noex
     h ^= (std::hash<int>{}(k.sage_int8_k_smooth_mode) + 0x9e3779b9 + (h << 6) + (h >> 2));
     h ^= (std::hash<bool>{}(k.enable_tp2) + 0x9e3779b9 + (h << 6) + (h >> 2));
     h ^= (std::hash<bool>{}(k.enable_w6a8_otf) + 0x9e3779b9 + (h << 6) + (h >> 2));
+    h ^= (std::hash<bool>{}(k.enable_w6a8_temp_i8_prefill) + 0x9e3779b9 + (h << 6) + (h >> 2));
     return h;
 }
 
