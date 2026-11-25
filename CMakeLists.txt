@@ -572,4 +572,10 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "GDN_WY_PREFILL_TEST_STATUS: PASS"
         TIMEOUT 120
     )
+
+    add_executable(w6a8_quality_eval
+        tests/w6a8_quality_eval.cu
+    )
+    target_include_directories(w6a8_quality_eval PRIVATE include)
+    target_link_libraries(w6a8_quality_eval PRIVATE homeengine_runtime CUDA::cudart)
 endif()

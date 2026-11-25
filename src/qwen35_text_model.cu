@@ -2611,7 +2611,10 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 const auto lease_address = reinterpret_cast<std::uintptr_t>(in_lease.data());
                 if (input_address < lease_address) throw std::invalid_argument("native W6A8 input is outside its lease");
                 const std::size_t input_offset = input_address - lease_address;
-                if (r == 0) ++impl_->last_timings.native_a8_quant_calls;
+                if (r == 0) {
+                    ++impl_->last_timings.native_a8_quant_calls;
+                    ++impl_->last_timings.native_w6a8_calls;
+                }
                 if (prof && r == 0) {
                     cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native quant start");
                     {
@@ -2647,6 +2650,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 return;
             }
             if (proj.native_bf16) {
+                if (r == 0) ++impl_->last_timings.native_bf16_calls;
                 rank.gemm->linear(in_bf16, proj.native_bf16_weight.data(), out_bf16,
                                   m_rows, proj.ptrs.n, proj.ptrs.k, s);
                 return;
@@ -2666,6 +2670,10 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                         proj.ptrs, m_rows,
                         rank.w6a8_temp_w_nk_i8.byte_size(),
                         rank.w6a8_accum_i32.byte_size());
+                if (r == 0) {
+                    if (use_temp_i8) ++impl_->last_timings.exl3_temp_i8_calls;
+                    else ++impl_->last_timings.exl3_w6a8_opt3a_calls;
+                }
                 const auto run_gemm_only = [&]() {
                     if (use_temp_i8) {
                         {
@@ -2726,6 +2734,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     }
                 }
             } else {
+                if (r == 0) ++impl_->last_timings.exl3_fp16_fallback_calls;
                 cuda::Exl3LinearScratch fp16_scratch{
                     rank.linear_a_had.data(), rank.split_c.data_as<float>(), 16};
                 if (prof && r == 0) {
@@ -2942,7 +2951,10 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
                 const cudaStream_t s = rank_stream(r);
                 cuda::DeviceGuard guard(rank.device_id);
-                if (r == 0 && prepared.uses > 0) ++impl_->last_timings.native_a8_quant_reused;
+                if (r == 0) {
+                    ++impl_->last_timings.native_w6a8_calls;
+                    if (prepared.uses > 0) ++impl_->last_timings.native_a8_quant_reused;
+                }
                 ++prepared.uses;
                 if (prof && r == 0) {
                     cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native prequant gemm start");

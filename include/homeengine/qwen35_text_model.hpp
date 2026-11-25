@@ -54,6 +54,11 @@ struct Qwen35StageTimingsMs {
     double total_ms = 0.0;
     std::uint64_t native_a8_quant_calls = 0;
     std::uint64_t native_a8_quant_reused = 0;
+    std::uint64_t exl3_temp_i8_calls = 0;
+    std::uint64_t exl3_w6a8_opt3a_calls = 0;
+    std::uint64_t exl3_fp16_fallback_calls = 0;
+    std::uint64_t native_w6a8_calls = 0;
+    std::uint64_t native_bf16_calls = 0;
 };
 
 enum class PrefillAttentionBackend : std::uint8_t {
