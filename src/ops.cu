@@ -59,6 +59,10 @@ __device__ __forceinline__ float load_weight_f32(const __half* p, int idx) {
     return __half2float(p[idx]);
 }
 
+__device__ __forceinline__ float load_weight_f32(const float* p, int idx) {
+    return p[idx];
+}
+
 __device__ __forceinline__ float load_logit_f32(const __nv_bfloat16* p, std::size_t idx) {
     return __bfloat162float(p[idx]);
 }
@@ -648,6 +652,24 @@ void grouped_rms_norm_zero_centered_f16w_bf16(const void* input_bf16,
         static_cast<__nv_bfloat16*>(output_bf16),
         total_dim, group_size, num_groups, eps);
     cuda_check(cudaGetLastError(), "grouped_rms_norm_zero_centered_kernel(f16w)");
+}
+
+void grouped_rms_norm_zero_centered_f32w_bf16(const void* input_bf16,
+                                              const float* weight_f32,
+                                              void* output_bf16,
+                                              int rows,
+                                              int total_dim,
+                                              int group_size,
+                                              float eps,
+                                              cudaStream_t stream) {
+    if (total_dim <= 0 || group_size <= 0 || total_dim % group_size != 0) {
+        throw std::invalid_argument("grouped_rms_norm_zero_centered_f32w_bf16: invalid group_size");
+    }
+    const int num_groups = total_dim / group_size;
+    grouped_rms_norm_zero_centered_kernel<<<rows * num_groups, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input_bf16), weight_f32,
+        static_cast<__nv_bfloat16*>(output_bf16), total_dim, group_size, num_groups, eps);
+    cuda_check(cudaGetLastError(), "grouped_rms_norm_zero_centered_kernel(f32w)");
 }
 
 void bf16_to_f16(const void* in_bf16,

@@ -80,6 +80,15 @@ void grouped_rms_norm_zero_centered_f16w_bf16(const void* input_bf16,
                                               float eps,
                                               cudaStream_t stream);
 
+void grouped_rms_norm_zero_centered_f32w_bf16(const void* input_bf16,
+                                              const float* weight_f32,
+                                              void* output_bf16,
+                                              int rows,
+                                              int total_dim,
+                                              int group_size,
+                                              float eps,
+                                              cudaStream_t stream);
+
 void bf16_to_f16(const void* in_bf16,
                  void* out_f16,
                  std::size_t elements,
