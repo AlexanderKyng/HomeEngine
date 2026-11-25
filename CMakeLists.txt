@@ -95,6 +95,12 @@ add_executable(exl3_w6a8_bench
 target_include_directories(exl3_w6a8_bench PRIVATE include)
 target_link_libraries(exl3_w6a8_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
+add_executable(homequant_w6a8_unpack_bench
+    benchmarks/homequant_w6a8_unpack_bench.cu
+)
+target_include_directories(homequant_w6a8_unpack_bench PRIVATE include)
+target_link_libraries(homequant_w6a8_unpack_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublasLt)
+
 add_executable(qwen38_27b_tp2_w6a8_bench
     benchmarks/qwen38_27b_tp2_w6a8_bench.cu
 )

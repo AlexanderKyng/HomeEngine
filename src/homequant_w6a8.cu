@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,40 @@ namespace {
 __device__ __forceinline__ std::int8_t decode_value(std::uint8_t value) {
     value &= 0x3fu;
     return static_cast<std::int8_t>((value & 0x20u) ? (value | 0xc0u) : value);
+}
+
+__device__ __forceinline__ std::uint32_t unpack4_i6_to_u32(std::uint32_t g24) {
+    const std::uint32_t u =
+        (g24 & 0x0000003fu) |
+        ((g24 << 2) & 0x00003f00u) |
+        ((g24 << 4) & 0x003f0000u) |
+        ((g24 << 6) & 0x3f000000u);
+    const std::uint32_t s = u & 0x20202020u;
+    return u | (s << 1) | (s << 2);
+}
+
+__global__ __launch_bounds__(256)
+void unpack_int6_vec16_kernel(const std::uint32_t* __restrict__ packed32,
+                              uint4* __restrict__ unpacked16,
+                              std::size_t vec16_count) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= vec16_count) return;
+
+    const std::size_t base32 = idx * 3;
+    const std::uint32_t w0 = __ldg(packed32 + base32 + 0);
+    const std::uint32_t w1 = __ldg(packed32 + base32 + 1);
+    const std::uint32_t w2 = __ldg(packed32 + base32 + 2);
+
+    const std::uint32_t g0 = w0;
+    const std::uint32_t g1 = (w0 >> 24) | (w1 << 8);
+    const std::uint32_t g2 = (w1 >> 16) | (w2 << 16);
+    const std::uint32_t g3 = w2 >> 8;
+
+    unpacked16[idx] = make_uint4(
+        unpack4_i6_to_u32(g0),
+        unpack4_i6_to_u32(g1),
+        unpack4_i6_to_u32(g2),
+        unpack4_i6_to_u32(g3));
 }
 
 template <bool Transpose>
@@ -72,12 +107,32 @@ void unpack(BufferLease& packed, BufferLease& unpacked, int n, int k, cudaStream
 
     packed.wait_for_uses_on(stream);
     unpacked.wait_for_uses_on(stream);
-    const std::size_t groups = output_bytes / 4;
     constexpr int threads = 256;
-    const auto blocks = static_cast<unsigned>((groups + threads - 1) / threads);
-    unpack_int6_kernel<Transpose><<<blocks, threads, 0, stream>>>(
-        static_cast<const std::uint8_t*>(packed.data()),
-        static_cast<std::int8_t*>(unpacked.data()), n, k, output_bytes);
+    if constexpr (!Transpose) {
+        const auto packed_addr = reinterpret_cast<std::uintptr_t>(packed.data());
+        const auto unpacked_addr = reinterpret_cast<std::uintptr_t>(unpacked.data());
+        if ((output_bytes % 16) == 0 &&
+            (packed_addr % alignof(std::uint32_t)) == 0 &&
+            (unpacked_addr % alignof(uint4)) == 0) {
+            const std::size_t vec16_count = output_bytes / 16;
+            const auto blocks = static_cast<unsigned>((vec16_count + threads - 1) / threads);
+            unpack_int6_vec16_kernel<<<blocks, threads, 0, stream>>>(
+                static_cast<const std::uint32_t*>(packed.data()),
+                static_cast<uint4*>(unpacked.data()), vec16_count);
+        } else {
+            const std::size_t groups = output_bytes / 4;
+            const auto blocks = static_cast<unsigned>((groups + threads - 1) / threads);
+            unpack_int6_kernel<false><<<blocks, threads, 0, stream>>>(
+                static_cast<const std::uint8_t*>(packed.data()),
+                static_cast<std::int8_t*>(unpacked.data()), n, k, output_bytes);
+        }
+    } else {
+        const std::size_t groups = output_bytes / 4;
+        const auto blocks = static_cast<unsigned>((groups + threads - 1) / threads);
+        unpack_int6_kernel<true><<<blocks, threads, 0, stream>>>(
+            static_cast<const std::uint8_t*>(packed.data()),
+            static_cast<std::int8_t*>(unpacked.data()), n, k, output_bytes);
+    }
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) throw std::runtime_error(std::string("HomeQuant INT6 unpack launch: ") + cudaGetErrorString(status));
     packed.record_use(stream);

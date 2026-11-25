@@ -66,8 +66,7 @@ void homequant_w6a8_linear(W8A8Gemm& gemm,
         throw std::invalid_argument("HomeQuant W6A8 linear scratch capacity is too small");
     }
 
-    homequant_int6_to_int8_kn(packed_weights, unpacked_weights_i8, n, k, stream);
-    gemm.prepare_weights_in_place(unpacked_weights_i8, n, k, stream);
+    homequant_int6_to_int8(packed_weights, unpacked_weights_i8, n, k, stream);
     quantize_bf16_to_int8(input_bf16, input_offset_bytes, activation_i8, activation_scales, m, k, stream);
     gemm.matmul_prepared_dequantized(activation_i8, unpacked_weights_i8, accumulators_i32,
                                      activation_scales, weight_scales, output_bf16,

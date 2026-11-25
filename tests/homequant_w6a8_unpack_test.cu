@@ -28,11 +28,9 @@ std::array<std::uint8_t, 3> pack(std::array<int, 4> values) {
     return bytes;
 }
 
-std::pair<std::vector<std::uint8_t>, std::vector<std::int8_t>> make_case() {
-    constexpr int n = 48;
-    constexpr int k = 12;  // Deliberately not a multiple of 128.
-    constexpr std::size_t packed_bytes = static_cast<std::size_t>(n) * k * 3 / 4;
-    constexpr std::size_t output_bytes = static_cast<std::size_t>(n) * k;
+std::pair<std::vector<std::uint8_t>, std::vector<std::int8_t>> make_case(int n, int k) {
+    const std::size_t packed_bytes = static_cast<std::size_t>(n) * k * 3 / 4;
+    const std::size_t output_bytes = static_cast<std::size_t>(n) * k;
 
     std::vector<std::uint8_t> packed(packed_bytes);
     std::vector<std::int8_t> expected(output_bytes);
@@ -55,33 +53,62 @@ std::pair<std::vector<std::uint8_t>, std::vector<std::int8_t>> make_case() {
 }
 
 void run_reference() {
-    auto [packed, expected] = make_case();
+    auto [packed, expected] = make_case(48, 12);
     std::vector<std::int8_t> reference(expected.size());
     homeengine::cuda::homequant_int6_to_int8_reference(packed, reference, 48, 12);
     if (reference != expected) throw std::runtime_error("host HomeQuant unpack differs from packed codes");
 }
 
 void run_cuda() {
-    auto [packed, expected] = make_case();
-    constexpr int n = 48;
-    constexpr int k = 12;
-    const std::size_t packed_bytes = packed.size();
-    const std::size_t output_bytes = expected.size();
-
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count < 1) throw std::runtime_error("no CUDA device available");
     check(cudaSetDevice(0), "cudaSetDevice");
-    homeengine::cuda::DeviceBufferPool input_pool(0, {packed_bytes});
-    homeengine::cuda::DeviceBufferPool output_pool(0, {output_bytes});
-    auto input = input_pool.acquire(packed_bytes);
-    auto output = output_pool.acquire(output_bytes);
-    check(cudaMemcpy(input.data(), packed.data(), packed_bytes, cudaMemcpyHostToDevice), "upload packed INT6");
-    homeengine::cuda::homequant_int6_to_int8(input, output, n, k, nullptr);
-    check(cudaDeviceSynchronize(), "synchronize unpack");
-    std::vector<std::int8_t> actual(output_bytes);
-    check(cudaMemcpy(actual.data(), output.data(), output_bytes, cudaMemcpyDeviceToHost), "download INT8");
-    if (actual != expected) throw std::runtime_error("CUDA HomeQuant unpack differs from packed codes");
+
+    struct Shape {
+        int n;
+        int k;
+    };
+    const std::array<Shape, 12> shapes{{
+        {48, 12},       // fallback: output_bytes not divisible by 16
+        {7, 20},        // fallback: odd N, K not divisible by 16
+        {24, 5120},     // Qwen3.8 GDN local N=24
+        {48, 5120},     // Qwen3.8 GDN N=48
+        {1024, 5120},   // Qwen3.8 Q/K/V/O TP=2
+        {5120, 5120},   // Qwen3.8 square
+        {5120, 8704},   // Qwen3.8 down_proj TP=2 K-sharded
+        {6144, 5120},   // Qwen3.8 GDN in_proj_qkv TP=2
+        {8704, 5120},   // Qwen3.8 gate/up TP=2
+        {10240, 5120},  // Qwen3.8 attn_qkv
+        {12288, 5120},  // Qwen3.8 GDN in_proj_qkv
+        {17408, 5120},  // Qwen3.8 full gate/up
+    }};
+
+    for (const auto& shape : shapes) {
+        auto [packed, expected] = make_case(shape.n, shape.k);
+        std::vector<std::int8_t> reference(expected.size());
+        homeengine::cuda::homequant_int6_to_int8_reference(packed, reference, shape.n, shape.k);
+        if (reference != expected) {
+            throw std::runtime_error("host HomeQuant unpack differs for shape " +
+                                     std::to_string(shape.n) + "x" + std::to_string(shape.k));
+        }
+
+        const std::size_t packed_bytes = packed.size();
+        const std::size_t output_bytes = expected.size();
+        homeengine::cuda::DeviceBufferPool input_pool(0, {packed_bytes});
+        homeengine::cuda::DeviceBufferPool output_pool(0, {output_bytes});
+        auto input = input_pool.acquire(packed_bytes);
+        auto output = output_pool.acquire(output_bytes);
+        check(cudaMemcpy(input.data(), packed.data(), packed_bytes, cudaMemcpyHostToDevice), "upload packed INT6");
+        homeengine::cuda::homequant_int6_to_int8(input, output, shape.n, shape.k, nullptr);
+        check(cudaDeviceSynchronize(), "synchronize unpack");
+        std::vector<std::int8_t> actual(output_bytes);
+        check(cudaMemcpy(actual.data(), output.data(), output_bytes, cudaMemcpyDeviceToHost), "download INT8");
+        if (actual != expected) {
+            throw std::runtime_error("CUDA HomeQuant unpack differs from packed codes for shape " +
+                                     std::to_string(shape.n) + "x" + std::to_string(shape.k));
+        }
+    }
 }
 
 }  // namespace
