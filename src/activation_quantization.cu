@@ -83,6 +83,16 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
                            int m,
                            int k,
                            cudaStream_t stream) {
+    quantize_bf16_to_int8(input_bf16, 0, output_int8, row_scales, m, k, stream);
+}
+
+void quantize_bf16_to_int8(BufferLease& input_bf16,
+                           std::size_t input_offset_bytes,
+                           BufferLease& output_int8,
+                           BufferLease& row_scales,
+                           int m,
+                           int k,
+                           cudaStream_t stream) {
     if (m <= 0 || k <= 0) throw std::invalid_argument("activation dimensions M and K must be positive");
     const auto rows = static_cast<std::size_t>(m);
     const auto columns = static_cast<std::size_t>(k);
@@ -95,7 +105,14 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
     }
     int device = -1;
     check_cuda(cudaGetDevice(&device), "cudaGetDevice");
-    validate_lease(input_bf16, device, elements * sizeof(__nv_bfloat16), "BF16 input");
+    if (input_offset_bytes % alignof(__nv_bfloat16) != 0 ||
+        input_offset_bytes > input_bf16.capacity() ||
+        elements * sizeof(__nv_bfloat16) > input_bf16.capacity() - input_offset_bytes) {
+        throw std::invalid_argument("BF16 input range exceeds lease capacity or is misaligned");
+    }
+    if (!input_bf16 || input_bf16.device() != device) {
+        throw std::invalid_argument("BF16 input lease is empty or on a different CUDA device");
+    }
     validate_lease(output_int8, device, elements * sizeof(signed char), "INT8 output");
     validate_lease(row_scales, device, rows * sizeof(float), "row scales");
 
@@ -109,7 +126,7 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
     output_int8.wait_for_uses_on(stream);
     row_scales.wait_for_uses_on(stream);
     quantize_rows_kernel<<<m, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(input_bf16.data()),
+        reinterpret_cast<const __nv_bfloat16*>(static_cast<const std::byte*>(input_bf16.data()) + input_offset_bytes),
         static_cast<signed char*>(output_int8.data()),
         static_cast<float*>(row_scales.data()), k);
     check_cuda(cudaGetLastError(), "launch BF16-to-INT8 activation quantization");

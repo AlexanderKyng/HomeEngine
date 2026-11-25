@@ -18,4 +18,12 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
                            int k,
                            cudaStream_t stream);
 
+void quantize_bf16_to_int8(BufferLease& input_bf16,
+                           std::size_t input_offset_bytes,
+                           BufferLease& output_int8,
+                           BufferLease& row_scales,
+                           int m,
+                           int k,
+                           cudaStream_t stream);
+
 }  // namespace homeengine::cuda

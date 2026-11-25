@@ -37,6 +37,7 @@ struct Qwen38AdaptiveRuntimeConfig {
     KvarnPvMmaMode kvarn_pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
     int max_kv_sequences = 1;
     bool enable_w6a8_otf = false;
+    bool enable_homequant_native_w6a8 = false;
     bool force_w6a8_opt3a_prefill = false;
     bool enable_tp2 = false;
     RopeProfile rope_profile = RopeProfile::Native;

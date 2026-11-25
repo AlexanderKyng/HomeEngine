@@ -13,7 +13,9 @@ struct Qwen38AdaptiveTextRuntime::Impl {
 
 Qwen38AdaptiveTextRuntime::Qwen38AdaptiveTextRuntime(Qwen38AdaptiveRuntimeConfig config)
     : config_(std::move(config)),
-      checkpoint_info_(inspect_qwen38_checkpoint(config_.checkpoint_dir)),
+      checkpoint_info_(config_.enable_homequant_native_w6a8
+                           ? inspect_qwen38_homequant_checkpoint(config_.checkpoint_dir)
+                           : inspect_qwen38_checkpoint(config_.checkpoint_dir)),
       impl_(std::make_unique<Impl>()) {
     if (config_.max_context <= 0 || config_.max_forward_tokens <= 0 ||
         config_.max_forward_tokens > config_.max_context || config_.device_id < 0 ||
@@ -24,6 +26,10 @@ Qwen38AdaptiveTextRuntime::Qwen38AdaptiveTextRuntime(Qwen38AdaptiveRuntimeConfig
     if (checkpoint_info_.family == Qwen38ModelFamily::Qwen38_27B &&
         config_.flash_next_n_cpu_moe != 0) {
         throw std::invalid_argument("Qwen3.8-27B is dense and does not support --n-cpu-moe");
+    }
+    if (config_.enable_homequant_native_w6a8 &&
+        (!config_.enable_tp2 || config_.enable_w6a8_otf || config_.force_w6a8_opt3a_prefill)) {
+        throw std::invalid_argument("--w6a8-native requires --tp2 and cannot be combined with EXL3 W6A8 options");
     }
 }
 
@@ -74,6 +80,7 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.kvarn_pv_mma_mode = config_.kvarn_pv_mma_mode;
         model_config.max_kv_sequences = config_.max_kv_sequences;
         model_config.enable_w6a8_otf = config_.enable_w6a8_otf;
+        model_config.enable_homequant_native_w6a8 = config_.enable_homequant_native_w6a8;
         model_config.force_w6a8_opt3a_prefill = config_.force_w6a8_opt3a_prefill;
         model_config.enable_w6a8_temp_i8_prefill =
             config_.enable_w6a8_otf && config_.enable_tp2 &&

@@ -2,11 +2,13 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <limits>
 #include <iterator>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -268,7 +270,17 @@ BufferLease DeviceBufferPool::acquire(std::size_t minimum_capacity) {
     }();
 
     if (best == state_->blocks.size()) {
-        throw std::runtime_error("no free preallocated CUDA buffer satisfies the request");
+        std::size_t largest_block = 0;
+        std::size_t leased_blocks = 0;
+        for (const auto& block : state_->blocks) {
+            largest_block = std::max(largest_block, block.capacity);
+            leased_blocks += block.leased;
+        }
+        throw std::runtime_error(
+            "no free preallocated CUDA buffer satisfies request " + std::to_string(minimum_capacity) +
+            " bytes (largest block " + std::to_string(largest_block) +
+            " bytes; " + std::to_string(leased_blocks) + "/" +
+            std::to_string(state_->blocks.size()) + " blocks leased)");
     }
     state_->blocks[best].leased = true;
     return BufferLease(state_, best);

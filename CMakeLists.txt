@@ -202,6 +202,16 @@ target_link_libraries(cpu_exl3_expert_bench PRIVATE homeengine_cpu_exl3)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(homequant_native_eval
+        tests/homequant_native_eval.cpp
+    )
+    target_link_libraries(homequant_native_eval PRIVATE homeengine_runtime CUDA::cudart)
+
+    add_executable(homequant_checkpoint_linear_test
+        tests/homequant_checkpoint_linear_test.cu
+    )
+    target_link_libraries(homequant_checkpoint_linear_test PRIVATE homeengine_runtime CUDA::cudart CUDA::cublasLt)
+
     add_executable(homequant_w6a8_linear_test
         tests/homequant_w6a8_linear_test.cu
     )
