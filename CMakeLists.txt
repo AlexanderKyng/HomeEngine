@@ -174,6 +174,7 @@ add_library(homeengine_runtime STATIC
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
     src/homequant_w6a8.cu
+    src/homequant_checkpoint.cpp
 )
 target_include_directories(homeengine_runtime PUBLIC include)
 if(HOMEENGINE_NVTX3_INCLUDE_DIR)
@@ -200,6 +201,16 @@ target_link_libraries(cpu_exl3_expert_bench PRIVATE homeengine_cpu_exl3)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(homequant_checkpoint_test
+        tests/homequant_checkpoint_test.cpp
+    )
+    target_link_libraries(homequant_checkpoint_test PRIVATE homeengine_runtime)
+    add_test(NAME homequant_checkpoint COMMAND homequant_checkpoint_test)
+    set_tests_properties(homequant_checkpoint PROPERTIES
+        PASS_REGULAR_EXPRESSION "HOMEQUANT_CHECKPOINT_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_executable(homequant_w6a8_unpack_test
         tests/homequant_w6a8_unpack_test.cu
     )
