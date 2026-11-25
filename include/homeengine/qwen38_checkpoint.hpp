@@ -42,4 +42,7 @@ struct Qwen38CheckpointInfo {
 [[nodiscard]] Qwen38CheckpointInfo inspect_qwen38_checkpoint(
     const std::filesystem::path& checkpoint_dir);
 
+[[nodiscard]] Qwen38CheckpointInfo inspect_qwen38_homequant_checkpoint(
+    const std::filesystem::path& checkpoint_dir);
+
 }  // namespace homeengine::runtime

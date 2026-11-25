@@ -1,4 +1,5 @@
 #include "homeengine/homequant_checkpoint.hpp"
+#include "homeengine/qwen38_checkpoint.hpp"
 
 #include <array>
 #include <cmath>
@@ -84,6 +85,10 @@ void run() {
 
 void run_checkpoint(const std::filesystem::path& checkpoint) {
     using namespace homeengine;
+    const auto model = runtime::inspect_qwen38_homequant_checkpoint(checkpoint);
+    require(model.family == runtime::Qwen38ModelFamily::Qwen38_27B &&
+                model.num_hidden_layers == 64 && model.intermediate_size == 17408,
+            "HomeQuant checkpoint architecture validation is wrong");
     runtime::HomeQuantCheckpointStore store(checkpoint);
     const auto& projection = store.info("model.language_model.layers.0.mlp.gate_proj.weight");
     require(projection.kind == runtime::HomeQuantTensorKind::QuantizedLinearWeight,

@@ -1,5 +1,6 @@
 #include "homeengine/qwen38_checkpoint.hpp"
 
+#include "homeengine/homequant_checkpoint.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/safetensors.hpp"
 
@@ -238,6 +239,15 @@ std::filesystem::path resolve_checkpoint_dir(const std::filesystem::path& path) 
     throw std::runtime_error("checkpoint needs config.json and model.safetensors.index.json: " + path.string());
 }
 
+std::filesystem::path resolve_homequant_dir(const std::filesystem::path& path) {
+    if (std::filesystem::exists(path / "config.json") &&
+        std::filesystem::exists(path / "manifest.json")) return path;
+    const auto nested = path / "checkpoint";
+    if (std::filesystem::exists(nested / "config.json") &&
+        std::filesystem::exists(nested / "manifest.json")) return nested;
+    throw std::runtime_error("HomeQuant checkpoint needs config.json and manifest.json: " + path.string());
+}
+
 JsonValue read_config(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot open checkpoint config: " + path.string());
@@ -375,10 +385,77 @@ void validate_flash_next(const CheckpointStore& store, const Qwen38CheckpointInf
     }
 }
 
+void validate_homequant(const HomeQuantCheckpointStore& store, const Qwen38CheckpointInfo& info) {
+    if (info.family != Qwen38ModelFamily::Qwen38_27B)
+        throw std::runtime_error("HomeQuant W6A8 supports only Qwen3.8-27B");
+    const auto H = static_cast<std::uint64_t>(info.hidden_size);
+    const auto I = static_cast<std::uint64_t>(info.intermediate_size);
+    const auto V = static_cast<std::uint64_t>(info.vocab_size);
+    std::size_t quantized_count = 0;
+    std::size_t fp32_norm_count = 0;
+
+    const auto require_excluded = [&](const std::string& key,
+                                      safetensors::DType dtype,
+                                      std::initializer_list<std::uint64_t> shape) {
+        const auto& entry = store.info(key);
+        if (entry.kind != HomeQuantTensorKind::ExcludedTensor || entry.dtype != dtype ||
+            !std::equal(entry.shape.begin(), entry.shape.end(), shape.begin(), shape.end()))
+            throw std::runtime_error("HomeQuant excluded tensor metadata mismatch: " + key);
+    };
+    const auto require_quantized = [&](const std::string& key, std::uint64_t n, std::uint64_t k) {
+        const auto& entry = store.info(key);
+        if (entry.kind != HomeQuantTensorKind::QuantizedLinearWeight ||
+            entry.shape != std::vector<std::uint64_t>{n, k} || entry.group_size != static_cast<int>(k))
+            throw std::runtime_error("HomeQuant INT6 projection metadata mismatch: " + key);
+        ++quantized_count;
+    };
+
+    require_excluded("lm_head.weight", safetensors::DType::BF16, {V, H});
+    require_excluded("model.language_model.embed_tokens.weight", safetensors::DType::BF16, {V, H});
+    require_excluded("model.language_model.norm.weight", safetensors::DType::BF16, {H});
+
+    for (int layer = 0; layer < info.num_hidden_layers; ++layer) {
+        const auto prefix = "model.language_model.layers." + std::to_string(layer) + ".";
+        for (const char* norm : {"input_layernorm.weight", "post_attention_layernorm.weight"}) {
+            const auto& entry = store.info(prefix + norm);
+            if (entry.kind != HomeQuantTensorKind::ExcludedTensor || entry.dtype != safetensors::DType::F32 ||
+                entry.shape != std::vector<std::uint64_t>{H})
+                throw std::runtime_error("HomeQuant SmoothQuant RMSNorm must be FP32: " + prefix + norm);
+            ++fp32_norm_count;
+        }
+        require_quantized(prefix + "mlp.gate_proj.weight", I, H);
+        require_quantized(prefix + "mlp.up_proj.weight", I, H);
+        require_quantized(prefix + "mlp.down_proj.weight", H, I);
+
+        if (info.layer_kinds[static_cast<std::size_t>(layer)] == Qwen38CheckpointLayerKind::Gdn) {
+            require_quantized(prefix + "linear_attn.in_proj_qkv.weight", 10240, H);
+            require_quantized(prefix + "linear_attn.in_proj_z.weight", 6144, H);
+            require_quantized(prefix + "linear_attn.out_proj.weight", H, 6144);
+            require_quantized(prefix + "linear_attn.in_proj_a.weight", 48, H);
+            require_quantized(prefix + "linear_attn.in_proj_b.weight", 48, H);
+            require_excluded(prefix + "linear_attn.conv1d.weight", safetensors::DType::BF16,
+                             {10240, 1, static_cast<std::uint64_t>(info.linear_conv_kernel_dim)});
+            require_excluded(prefix + "linear_attn.A_log", safetensors::DType::BF16, {48});
+            require_excluded(prefix + "linear_attn.dt_bias", safetensors::DType::BF16, {48});
+            require_excluded(prefix + "linear_attn.norm.weight", safetensors::DType::BF16, {128});
+        } else {
+            require_quantized(prefix + "self_attn.q_proj.weight", 12288, H);
+            require_quantized(prefix + "self_attn.k_proj.weight", 1024, H);
+            require_quantized(prefix + "self_attn.v_proj.weight", 1024, H);
+            require_quantized(prefix + "self_attn.o_proj.weight", H, 6144);
+            require_excluded(prefix + "self_attn.q_norm.weight", safetensors::DType::BF16, {256});
+            require_excluded(prefix + "self_attn.k_norm.weight", safetensors::DType::BF16, {256});
+        }
+    }
+    if (quantized_count != 496 || fp32_norm_count != 128 || store.info("lm_head.weight").kind != HomeQuantTensorKind::ExcludedTensor)
+        throw std::runtime_error("HomeQuant manifest does not contain the expected 496 INT6 projections and 128 FP32 norms");
+}
+
 }  // namespace
 
-Qwen38CheckpointInfo inspect_qwen38_checkpoint(const std::filesystem::path& checkpoint_dir) {
-    const auto root = resolve_checkpoint_dir(checkpoint_dir);
+static Qwen38CheckpointInfo inspect_qwen38_checkpoint_impl(
+    const std::filesystem::path& checkpoint_dir, bool homequant) {
+    const auto root = homequant ? resolve_homequant_dir(checkpoint_dir) : resolve_checkpoint_dir(checkpoint_dir);
     const auto config = read_config(root / "config.json");
     const auto& top = object(config, "root");
     const auto model_type = string_value(required(top, "model_type"), "model_type");
@@ -435,10 +512,23 @@ Qwen38CheckpointInfo inspect_qwen38_checkpoint(const std::filesystem::path& chec
                                  model_type + " / " + architecture);
     }
 
-    const CheckpointStore store(root);
-    if (result.family == Qwen38ModelFamily::Qwen38_27B) validate_dense_27b(store, result);
-    else validate_flash_next(store, result);
+    if (homequant) {
+        HomeQuantCheckpointStore store(root);
+        validate_homequant(store, result);
+    } else {
+        const CheckpointStore store(root);
+        if (result.family == Qwen38ModelFamily::Qwen38_27B) validate_dense_27b(store, result);
+        else validate_flash_next(store, result);
+    }
     return result;
+}
+
+Qwen38CheckpointInfo inspect_qwen38_checkpoint(const std::filesystem::path& checkpoint_dir) {
+    return inspect_qwen38_checkpoint_impl(checkpoint_dir, false);
+}
+
+Qwen38CheckpointInfo inspect_qwen38_homequant_checkpoint(const std::filesystem::path& checkpoint_dir) {
+    return inspect_qwen38_checkpoint_impl(checkpoint_dir, true);
 }
 
 }  // namespace homeengine::runtime
