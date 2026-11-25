@@ -56,6 +56,7 @@ void print_usage(std::ostream& out) {
 void print_generate_usage(std::ostream& out) {
     out << "Usage: homeengine generate --checkpoint PATH --prompt TEXT [options]\n"
         << "  --checkpoint PATH     Model checkpoint directory; HomeQuant requires --w6a8-native\n"
+        << "  --tokenizer PATH      Tokenizer directory if separate from --checkpoint\n"
         << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
         << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
         << "  --n-cpu-moe N         Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
@@ -86,6 +87,7 @@ void print_generate_usage(std::ostream& out) {
 void print_chat_usage(std::ostream& out) {
     out << "Usage: homeengine chat --checkpoint PATH [options]\n"
         << "  --checkpoint PATH      Model checkpoint directory; HomeQuant requires --w6a8-native\n"
+        << "  --tokenizer PATH       Tokenizer directory if separate from --checkpoint\n"
         << "  --system TEXT          Optional initial system message\n"
         << "  --n-cpu-moe N          Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
         << "  --tp2                  Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
@@ -634,6 +636,7 @@ int run_qwen38_exl3(int argc, char** argv) {
 int run_generate(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[2]) == "--help") { print_generate_usage(std::cout); return 0; }
     std::filesystem::path checkpoint;
+    std::filesystem::path tokenizer_dir;
     std::filesystem::path logits_output;
     std::string prompt;
     bool prompt_set = false;
@@ -688,6 +691,7 @@ int run_generate(int argc, char** argv) {
         if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
         const std::string_view value(argv[++i]);
         if (arg == "--checkpoint") checkpoint = value;
+        else if (arg == "--tokenizer") tokenizer_dir = value;
         else if (arg == "--prompt") { prompt = value; prompt_set = true; }
         else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
         else if (arg == "--gpu-memory-limit-mib") gpu_memory_limit_mib = parse_gpu_memory_limit_mib(value);
@@ -727,7 +731,7 @@ int run_generate(int argc, char** argv) {
     if (max_new_tokens < 0 || max_new_tokens > 4096)
         throw std::invalid_argument("--max-new-tokens must be in [0, 4096]");
 
-    CheckpointTokenizer tokenizer(checkpoint);
+    CheckpointTokenizer tokenizer(tokenizer_dir.empty() ? checkpoint : tokenizer_dir);
     std::vector<int> eos_ids;
     const auto prompt_ids = tokenizer.encode(prompt, eos_ids);
     if (prompt_ids.empty()) throw std::invalid_argument("prompt produced no tokens");
@@ -930,6 +934,7 @@ int run_generate(int argc, char** argv) {
 int run_chat(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[2]) == "--help") { print_chat_usage(std::cout); return 0; }
     std::filesystem::path checkpoint;
+    std::filesystem::path tokenizer_dir;
     std::filesystem::path token_trace;
     std::string system_message;
     int n_cpu_moe = 0;
@@ -989,6 +994,7 @@ int run_chat(int argc, char** argv) {
         if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + " requires a value");
         const std::string_view value(argv[++i]);
         if (arg == "--checkpoint") checkpoint = value;
+        else if (arg == "--tokenizer") tokenizer_dir = value;
         else if (arg == "--system") system_message = value;
         else if (arg == "--n-cpu-moe") n_cpu_moe = parse_int(value, "--n-cpu-moe");
         else if (arg == "--gpu-memory-limit-mib") gpu_memory_limit_mib = parse_gpu_memory_limit_mib(value);
@@ -1028,7 +1034,7 @@ int run_chat(int argc, char** argv) {
     if (max_forward_tokens < 1 || max_forward_tokens > max_context)
         throw std::invalid_argument("--max-forward-tokens must be in [1, --max-context]");
 
-    CheckpointChatTokenizer tokenizer(checkpoint);
+    CheckpointChatTokenizer tokenizer(tokenizer_dir.empty() ? checkpoint : tokenizer_dir);
     std::cout << "HomeEngine chat ready. Enter /exit to finish.\n> " << std::flush;
     std::string user_text;
     if (!std::getline(std::cin, user_text) || user_text == "/exit") return 0;
