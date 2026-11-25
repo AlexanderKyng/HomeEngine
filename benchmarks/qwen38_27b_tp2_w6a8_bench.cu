@@ -40,8 +40,11 @@ runtime::Qwen35DenseTextModelConfig make_base_config(const std::filesystem::path
                                                      int max_forward_tokens,
                                                      int max_batch_size,
                                                      bool enable_tp2,
-                                                     bool enable_w6a8_otf) {
-    const auto info = runtime::inspect_qwen38_checkpoint(checkpoint);
+                                                     bool enable_w6a8_otf,
+                                                     bool enable_homequant_native = false) {
+    const auto info = enable_homequant_native
+        ? runtime::inspect_qwen38_homequant_checkpoint(checkpoint)
+        : runtime::inspect_qwen38_checkpoint(checkpoint);
     if (info.family != runtime::Qwen38ModelFamily::Qwen38_27B) {
         throw std::runtime_error("Expected a Qwen3.8-27B checkpoint");
     }
@@ -66,7 +69,8 @@ runtime::Qwen35DenseTextModelConfig make_base_config(const std::filesystem::path
     cfg.device_id = 0;
     cfg.enable_tp2 = enable_tp2;
     cfg.tp_devices = {0, 1};
-    cfg.enable_w6a8_otf = enable_w6a8_otf;
+    cfg.enable_homequant_native_w6a8 = enable_homequant_native;
+    cfg.enable_w6a8_otf = enable_w6a8_otf && !enable_homequant_native;
     cfg.enable_sage_sm86_prefill = true;
     cfg.enable_splitkv_decode = true;
     return cfg;
@@ -457,6 +461,8 @@ int main(int argc, char** argv) {
         bool check_tp1 = true;
         bool skip_fp16_32k = true;
         bool w6a8_only = false;
+        bool w6a8_native = false;
+        bool prefill_only = false;
         bool run_stage_profile = true;
         bool profile_prefill_once = false;
         bool prefill_cuda_graph = false;
@@ -465,6 +471,7 @@ int main(int argc, char** argv) {
         bool gdn_wy_prefill = false;
         bool gdn_rec_prefill = false;
         bool w6a8_auto_dispatch = false;
+        std::filesystem::path token_file;
         std::filesystem::path direct_fidelity_ids;
         auto w6a8_backend = runtime::PrefillAttentionBackend::Auto;
         int sage_int8_pv_mode = 1;
@@ -475,6 +482,9 @@ int main(int argc, char** argv) {
             else if (arg == "--no-tp1") check_tp1 = false;
             else if (arg == "--include-fp16-32k") skip_fp16_32k = false;
             else if (arg == "--w6a8-only") { w6a8_only = true; check_tp1 = false; }
+            else if (arg == "--w6a8-native") { w6a8_native = true; w6a8_only = true; check_tp1 = false; }
+            else if (arg == "--prefill-only") { prefill_only = true; run_stage_profile = false; }
+            else if (arg == "--token-file" && i + 1 < argc) token_file = argv[++i];
             else if (arg == "--no-stage-profile") run_stage_profile = false;
             else if (arg == "--profile-prefill-once") profile_prefill_once = true;
             else if (arg == "--prefill-cuda-graph") prefill_cuda_graph = true;
@@ -501,24 +511,31 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--gdn-wy-prefill and --gdn-rec-prefill cannot be used together");
         }
 
-        const std::vector<std::int32_t> prompt_ids{
+        std::vector<std::int32_t> prompt_ids{
             248045, 846, 198, 814, 20139, 2923, 539, 2923, 1204, 32449,
             25204, 9237, 8948, 23, 5979, 44896, 13771, 942, 3349, 3992,
             1558, 829, 7320, 13, 248046, 198, 248045, 74455, 198};
+        if (!token_file.empty()) prompt_ids = read_token_ids(token_file);
+        if (!token_file.empty() && prompt_ids.size() < 32768) {
+            throw std::runtime_error("benchmark prompt must contain at least 32768 token IDs");
+        }
 
         const auto vram_init = query_vram({0, 1});
         std::cout << std::fixed << std::setprecision(2)
                   << "initial_used_mib=" << (vram_init.used_bytes[0] / (1024.0 * 1024.0))
                   << "/" << (vram_init.used_bytes[1] / (1024.0 * 1024.0)) << '\n';
 
-        const int V = runtime::inspect_qwen38_checkpoint(checkpoint).vocab_size;
+        const auto checkpoint_info = w6a8_native
+            ? runtime::inspect_qwen38_homequant_checkpoint(checkpoint)
+            : runtime::inspect_qwen38_checkpoint(checkpoint);
+        const int V = checkpoint_info.vocab_size;
         void* d_logits = nullptr;
         cuda_ok(cudaSetDevice(0), "select device 0 for logits buffer");
         cuda_ok(cudaMalloc(&d_logits, static_cast<std::size_t>(16) * V * sizeof(std::uint16_t)),
                 "allocate host-benchmark logits buffer");
 
         if (w6a8_auto_dispatch) {
-            auto cfg = make_base_config(checkpoint, 32768, 2048, 16, true, true);
+            auto cfg = make_base_config(checkpoint, 32768, 2048, 16, true, true, w6a8_native);
             cfg.prefill_attention_backend = runtime::PrefillAttentionBackend::SageInt8;
             cfg.enable_w6a8_temp_i8_prefill = cfg.enable_w6a8_otf && cfg.enable_tp2 &&
                 cfg.max_seq_len <= 32768 && cfg.max_forward_tokens >= 1024 &&
@@ -669,8 +686,9 @@ int main(int argc, char** argv) {
         }
 
         {
-            std::cout << "\nLoading TP=2 W6A8 OTF resident model...\n";
-            auto cfg_w6a8 = make_base_config(checkpoint, 32768, 2048, 16, true, true);
+            std::cout << "\nLoading TP=2 W6A8 resident model...\n";
+            auto cfg_w6a8 = make_base_config(checkpoint, 32768, 2048, 16, true, true,
+                                             w6a8_native);
             cfg_w6a8.prefill_attention_backend = w6a8_backend;
             cfg_w6a8.sage_int8_pv_mode = sage_int8_pv_mode;
             cfg_w6a8.sage_int8_k_smooth_mode = sage_int8_k_smooth_mode;
@@ -681,13 +699,24 @@ int main(int argc, char** argv) {
                 : (gdn_wy_prefill ? runtime::GdnPrefillBackend::WyV4 : runtime::GdnPrefillBackend::Auto);
             cfg_w6a8.enable_gdn_wy_prefill = gdn_wy_prefill;
             runtime::Qwen35DenseTextModel m_w6a8(std::move(cfg_w6a8));
+            const auto load_begin = std::chrono::steady_clock::now();
             m_w6a8.load();
             const bool active_sage_int8 = m_w6a8.using_sage_int8_sm86_prefill();
+            std::cout << "MODEL_LOAD_SECONDS=" << std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - load_begin).count() << '\n';
             std::cout << "prefill_attention_backend="
                       << (active_sage_int8 ? "sage_int8_sm86" : "fa2_bf16")
                       << " gdn_prefill_backend="
                       << (m_w6a8.using_gdn_wy_prefill() ? "gdn_wy_v4" : "gdn_rec_fp32") << '\n';
-            const char* w6_label = active_sage_int8 ? "tp2_w6a8_otf_sage_int8" : "tp2_w6a8_otf_fa2_bf16";
+            const char* w6_label = w6a8_native
+                ? (active_sage_int8 ? "tp2_homequant_w6a8_sage_int8" : "tp2_homequant_w6a8_fa2_bf16")
+                : (active_sage_int8 ? "tp2_w6a8_otf_sage_int8" : "tp2_w6a8_otf_fa2_bf16");
+            std::cout << "PREFILL_CONFIG route=" << (w6a8_native ? "homequant_w6a8_native" : "exl3_w6a8")
+                      << " max_forward_tokens=2048 batch=1 kv=contiguous_bf16 graph="
+                      << (m_w6a8.config().enable_prefill_cuda_graph ? "on" : "off")
+                      << " temp_i8=" << m_w6a8.config().enable_w6a8_temp_i8_prefill
+                      << " sage_int8=" << active_sage_int8
+                      << " gdn_wy=" << m_w6a8.using_gdn_wy_prefill() << '\n';
             if (!w6a8_only && !compare_prefill_cuda_graph) {
                 const auto w6_trace = run_fidelity_trace(m_w6a8, prompt_ids, 32, d_logits);
                 const auto cmp_pre = compare_logits_bf16(w6_trace.prefill_logits, fp16_trace.prefill_logits);
@@ -851,7 +880,8 @@ int main(int argc, char** argv) {
                               << (cap_stats.graph_vram_delta_bytes[1] / (1024.0 * 1024.0)) << '\n';
                 }
                 benchmark_suite_for_model(w6_label, m_w6a8, d_logits, prompt_ids,
-                                          {2048, 8192, 32768}, {1, 4, 16}, 32,
+                                          {2048, 8192, 32768},
+                                          prefill_only ? std::vector<int>{} : std::vector<int>{1, 4, 16}, 32,
                                           vram_init.used_bytes, profile_prefill_once);
                 if (prefill_cuda_graph) {
                     const auto gs = m_w6a8.prefill_cuda_graph_stats();
