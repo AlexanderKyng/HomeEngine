@@ -52,13 +52,9 @@ struct Qwen35StageTimingsMs {
     double nvlink_comm_ms = 0.0;
     double other_ms = 0.0;
     double total_ms = 0.0;
-    std::uint64_t native_a8_quant_calls = 0;
-    std::uint64_t native_a8_quant_reused = 0;
     std::uint64_t exl3_temp_i8_calls = 0;
     std::uint64_t exl3_w6a8_opt3a_calls = 0;
     std::uint64_t exl3_fp16_fallback_calls = 0;
-    std::uint64_t native_w6a8_calls = 0;
-    std::uint64_t native_bf16_calls = 0;
 };
 
 enum class PrefillAttentionBackend : std::uint8_t {
@@ -152,7 +148,6 @@ struct Qwen35DenseTextModelConfig {
     KvarnPvMmaMode kvarn_pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
     int max_kv_sequences = 1;
     bool enable_w6a8_otf = false;
-    bool enable_homequant_native_w6a8 = false;
     bool enable_w6a8_temp_i8_prefill = false;
     bool force_w6a8_opt3a_prefill = false;
     bool enable_tp2 = false;

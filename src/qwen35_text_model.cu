@@ -2,8 +2,6 @@
 
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/gdn_wy_prefill.hpp"
-#include "homeengine/homequant_checkpoint.hpp"
-#include "homeengine/homequant_w6a8_linear.hpp"
 #include "homeengine/qwen38_checkpoint.hpp"
 #include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/nvtx_profile.hpp"
@@ -95,11 +93,7 @@ struct Exl3Projection {
     cuda::DeviceTensor suh;
     cuda::DeviceTensor svh;
     cuda::DeviceTensor w_scales_f32;
-    cuda::DeviceTensor native_int6_packed;
-    cuda::DeviceTensor native_bf16_weight;
     cuda::Exl3GpuPtrs ptrs{};
-    bool native_homequant_w6a8 = false;
-    bool native_bf16 = false;
 };
 
 void compute_projection_w_scales(Exl3Projection& proj,
@@ -377,139 +371,6 @@ std::array<cuda::DeviceTensor, 2> load_conv1d_qkv_shards_pair(
     return out;
 }
 
-std::array<Exl3Projection, 2> load_homequant_projection_shards_pair(
-    const HomeQuantCheckpointStore& store,
-    const std::string& key,
-    int full_n,
-    int full_k,
-    std::array<std::vector<int>, 2> row_indices,
-    std::array<int, 2> k_offsets,
-    int local_k,
-    const std::array<int, 2>& devices,
-    const std::array<cuda::DeviceBufferPool*, 2>& pools) {
-    if (full_n <= 0 || full_k <= 0 || local_k <= 0 || (local_k % 4) != 0) {
-        throw std::invalid_argument("invalid HomeQuant TP shard dimensions: " + key);
-    }
-    if (row_indices[0].empty() || row_indices[0].size() != row_indices[1].size()) {
-        throw std::invalid_argument("HomeQuant TP ranks must select equal nonzero output rows: " + key);
-    }
-    const auto packed = store.load_cpu(key, HomeQuantPayload::Packed);
-    const auto scales = store.load_cpu(key, HomeQuantPayload::Scales);
-    const std::size_t source_row_bytes = static_cast<std::size_t>(full_k) * 3 / 4;
-    const std::size_t shard_row_bytes = static_cast<std::size_t>(local_k) * 3 / 4;
-    const std::size_t local_n = row_indices[0].size();
-    const std::size_t local_packed_bytes = local_n * shard_row_bytes;
-    if (packed.size() != static_cast<std::size_t>(full_n) * source_row_bytes ||
-        scales.size() != static_cast<std::size_t>(full_n) * sizeof(float)) {
-        throw std::runtime_error("HomeQuant payload byte size mismatch: " + key);
-    }
-
-    std::array<Exl3Projection, 2> result;
-    for (int rank = 0; rank < 2; ++rank) {
-        std::vector<std::byte> packed_shard(local_packed_bytes);
-        std::vector<float> scale_shard(local_n);
-        const std::size_t packed_k_offset = static_cast<std::size_t>(k_offsets[rank]) * 3 / 4;
-        for (std::size_t local_row = 0; local_row < local_n; ++local_row) {
-            const int source_row = row_indices[rank][local_row];
-            if (source_row < 0 || source_row >= full_n || k_offsets[rank] < 0 ||
-                k_offsets[rank] + local_k > full_k || (k_offsets[rank] % 4) != 0) {
-                throw std::invalid_argument("HomeQuant TP shard index is outside source projection: " + key);
-            }
-            std::memcpy(packed_shard.data() + local_row * shard_row_bytes,
-                        packed.data() + static_cast<std::size_t>(source_row) * source_row_bytes + packed_k_offset,
-                        shard_row_bytes);
-            std::memcpy(&scale_shard[local_row],
-                        scales.data() + static_cast<std::size_t>(source_row) * sizeof(float), sizeof(float));
-        }
-        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
-        auto& pool = *pools[static_cast<std::size_t>(rank)];
-        auto& out = result[static_cast<std::size_t>(rank)];
-        out.native_int6_packed = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::U8,
-            {static_cast<std::int64_t>(local_n), static_cast<std::int64_t>(shard_row_bytes)});
-        out.w_scales_f32 = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::F32, {static_cast<std::int64_t>(local_n)});
-        cuda::cuda_check(cudaMemcpy(out.native_int6_packed.data(), packed_shard.data(), local_packed_bytes,
-                                    cudaMemcpyHostToDevice), "upload HomeQuant packed TP shard");
-        cuda::cuda_check(cudaMemcpy(out.w_scales_f32.data(), scale_shard.data(), local_n * sizeof(float),
-                                    cudaMemcpyHostToDevice), "upload HomeQuant scales TP shard");
-        out.native_homequant_w6a8 = true;
-        out.ptrs.n = static_cast<int>(local_n);
-        out.ptrs.k = local_k;
-    }
-    return result;
-}
-
-std::array<Exl3Projection, 2> load_homequant_output_shards_pair(
-    const HomeQuantCheckpointStore& store,
-    const std::string& key,
-    int n,
-    int k,
-    const std::array<int, 2>& devices,
-    const std::array<cuda::DeviceBufferPool*, 2>& pools) {
-    if ((n % 2) != 0) throw std::runtime_error("HomeQuant output dimension is not divisible by TP=2: " + key);
-    const int local_n = n / 2;
-    std::array<std::vector<int>, 2> rows;
-    for (int rank = 0; rank < 2; ++rank) {
-        rows[rank].resize(static_cast<std::size_t>(local_n));
-        for (int i = 0; i < local_n; ++i) rows[rank][static_cast<std::size_t>(i)] = rank * local_n + i;
-    }
-    return load_homequant_projection_shards_pair(
-        store, key, n, k, std::move(rows), {0, 0}, k, devices, pools);
-}
-
-std::array<Exl3Projection, 2> load_homequant_input_shards_pair(
-    const HomeQuantCheckpointStore& store,
-    const std::string& key,
-    int n,
-    int k,
-    const std::array<int, 2>& devices,
-    const std::array<cuda::DeviceBufferPool*, 2>& pools) {
-    if ((k % 2) != 0 || ((k / 2) % 4) != 0)
-        throw std::runtime_error("HomeQuant input dimension is not INT6-aligned for TP=2: " + key);
-    std::array<std::vector<int>, 2> rows;
-    for (int rank = 0; rank < 2; ++rank) {
-        rows[rank].resize(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) rows[rank][static_cast<std::size_t>(i)] = i;
-    }
-    const int local_k = k / 2;
-    return load_homequant_projection_shards_pair(
-        store, key, n, k, std::move(rows), {0, local_k}, local_k, devices, pools);
-}
-
-std::array<cuda::DeviceTensor, 2> load_homequant_dense_rows_pair(
-    const HomeQuantCheckpointStore& store,
-    const std::string& key,
-    safetensors::DType dtype,
-    int full_rows,
-    int columns,
-    const std::array<int, 2>& devices,
-    const std::array<cuda::DeviceBufferPool*, 2>& pools,
-    const std::array<std::vector<int>, 2>& row_indices) {
-    const auto full = store.load_cpu(key);
-    const std::size_t element_bytes = safetensors::dtype_size(dtype);
-    const std::size_t row_bytes = static_cast<std::size_t>(columns) * element_bytes;
-    std::array<cuda::DeviceTensor, 2> result;
-    for (int rank = 0; rank < 2; ++rank) {
-        std::vector<std::byte> rows(row_indices[rank].size() * row_bytes);
-        for (std::size_t row = 0; row < row_indices[rank].size(); ++row) {
-            const int source_row = row_indices[rank][row];
-            if (source_row < 0 || source_row >= full_rows ||
-                (static_cast<std::size_t>(source_row) + 1) * row_bytes > full.size())
-                throw std::invalid_argument("HomeQuant dense TP shard row is out of bounds: " + key);
-            std::memcpy(rows.data() + row * row_bytes,
-                        full.data() + static_cast<std::size_t>(source_row) * row_bytes, row_bytes);
-        }
-        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
-        auto& out = result[static_cast<std::size_t>(rank)];
-        out = cuda::DeviceTensor::allocate(*pools[static_cast<std::size_t>(rank)], dtype,
-                                           {static_cast<std::int64_t>(row_indices[rank].size()), columns});
-        cuda::cuda_check(cudaMemcpy(out.data(), rows.data(), rows.size(), cudaMemcpyHostToDevice),
-                         "upload HomeQuant dense TP shard");
-    }
-    return result;
-}
-
 void validate_exl3_metadata(const CheckpointStore& store,
                             const std::string& base,
                             int k,
@@ -669,8 +530,6 @@ struct LayerWeights {
     Exl3Projection mlp_down;
     cuda::DeviceTensor in_proj_a;
     cuda::DeviceTensor in_proj_b;
-    Exl3Projection native_in_proj_a;
-    Exl3Projection native_in_proj_b;
     cuda::DeviceTensor conv1d;
     cuda::DeviceTensor a_log;
     cuda::DeviceTensor dt_bias;
@@ -849,140 +708,6 @@ std::array<LayerWeights, 2> load_layer_tp2(
     return w;
 }
 
-void append_homequant_projection_capacity(std::vector<std::size_t>& caps, int n, int k) {
-    caps.push_back(static_cast<std::size_t>(n) * static_cast<std::size_t>(k) * 3 / 4);
-    caps.push_back(static_cast<std::size_t>(n) * sizeof(float));
-}
-
-std::array<LayerWeights, 2> load_layer_homequant_tp2(
-    const HomeQuantCheckpointStore& store,
-    const Qwen35DenseTextConfig& cfg,
-    int layer,
-    const std::array<int, 2>& devices,
-    const std::array<cuda::DeviceBufferPool*, 2>& pools) {
-    const int H = cfg.hidden_size;
-    const int I = cfg.intermediate_size;
-    std::array<LayerWeights, 2> w;
-    auto assign_pair = [&](auto member_ptr, std::array<Exl3Projection, 2>&& pair) {
-        w[0].*member_ptr = std::move(pair[0]);
-        w[1].*member_ptr = std::move(pair[1]);
-    };
-
-    if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-        const int local_q = kGdnKeyDim / 2;
-        const int local_v = kGdnValueDim / 2;
-        std::array<std::vector<int>, 2> qkv_rows;
-        for (int rank = 0; rank < 2; ++rank) {
-            auto& rows = qkv_rows[static_cast<std::size_t>(rank)];
-            rows.reserve(static_cast<std::size_t>(local_q * 2 + local_v));
-            for (int i = 0; i < local_q; ++i) rows.push_back(rank * local_q + i);
-            for (int i = 0; i < local_q; ++i) rows.push_back(kGdnKeyDim + rank * local_q + i);
-            for (int i = 0; i < local_v; ++i) rows.push_back(2 * kGdnKeyDim + rank * local_v + i);
-        }
-        assign_pair(&LayerWeights::qkv, load_homequant_projection_shards_pair(
-            store, layer_key(layer, "linear_attn.in_proj_qkv.weight"), kGdnConvDim, H,
-            qkv_rows, {0, 0}, H, devices, pools));
-        assign_pair(&LayerWeights::z, load_homequant_output_shards_pair(
-            store, layer_key(layer, "linear_attn.in_proj_z.weight"), kGdnValueDim, H, devices, pools));
-        assign_pair(&LayerWeights::gdn_out, load_homequant_input_shards_pair(
-            store, layer_key(layer, "linear_attn.out_proj.weight"), H, kGdnValueDim, devices, pools));
-        assign_pair(&LayerWeights::native_in_proj_a, load_homequant_output_shards_pair(
-            store, layer_key(layer, "linear_attn.in_proj_a.weight"), kGdnHeads, H, devices, pools));
-        assign_pair(&LayerWeights::native_in_proj_b, load_homequant_output_shards_pair(
-            store, layer_key(layer, "linear_attn.in_proj_b.weight"), kGdnHeads, H, devices, pools));
-        auto conv_pair = load_homequant_dense_rows_pair(
-            store, layer_key(layer, "linear_attn.conv1d.weight"), safetensors::DType::BF16,
-            kGdnConvDim, cfg.linear_conv_kernel_dim, devices, pools, qkv_rows);
-        for (int rank = 0; rank < 2; ++rank) {
-            cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
-            auto& pool = *pools[static_cast<std::size_t>(rank)];
-            auto& out = w[static_cast<std::size_t>(rank)];
-            const int heads = kGdnHeads / 2;
-            out.conv1d = std::move(conv_pair[static_cast<std::size_t>(rank)]);
-            out.a_log = store.load_device_range(
-                layer_key(layer, "linear_attn.A_log"), HomeQuantPayload::Tensor,
-                safetensors::DType::BF16, {heads},
-                static_cast<std::uint64_t>(rank * heads) * sizeof(std::uint16_t),
-                static_cast<std::size_t>(heads) * sizeof(std::uint16_t), pool);
-            out.dt_bias = store.load_device_range(
-                layer_key(layer, "linear_attn.dt_bias"), HomeQuantPayload::Tensor,
-                safetensors::DType::BF16, {heads},
-                static_cast<std::uint64_t>(rank * heads) * sizeof(std::uint16_t),
-                static_cast<std::size_t>(heads) * sizeof(std::uint16_t), pool);
-            out.gdn_norm = store.load_device(layer_key(layer, "linear_attn.norm.weight"),
-                                             HomeQuantPayload::Tensor, pool);
-        }
-    } else {
-        const int qn = cfg.num_attention_heads * 2 * cfg.head_dim;
-        const int kv = cfg.num_key_value_heads * cfg.head_dim;
-        assign_pair(&LayerWeights::q, load_homequant_output_shards_pair(
-            store, layer_key(layer, "self_attn.q_proj.weight"), qn, H, devices, pools));
-        assign_pair(&LayerWeights::k, load_homequant_output_shards_pair(
-            store, layer_key(layer, "self_attn.k_proj.weight"), kv, H, devices, pools));
-        assign_pair(&LayerWeights::v, load_homequant_output_shards_pair(
-            store, layer_key(layer, "self_attn.v_proj.weight"), kv, H, devices, pools));
-        assign_pair(&LayerWeights::attn_out, load_homequant_input_shards_pair(
-            store, layer_key(layer, "self_attn.o_proj.weight"), H, cfg.num_attention_heads * cfg.head_dim,
-            devices, pools));
-        for (int rank = 0; rank < 2; ++rank) {
-            cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
-            auto& pool = *pools[static_cast<std::size_t>(rank)];
-            auto& out = w[static_cast<std::size_t>(rank)];
-            out.q_norm = store.load_device(layer_key(layer, "self_attn.q_norm.weight"),
-                                           HomeQuantPayload::Tensor, pool);
-            out.k_norm = store.load_device(layer_key(layer, "self_attn.k_norm.weight"),
-                                           HomeQuantPayload::Tensor, pool);
-        }
-    }
-
-    assign_pair(&LayerWeights::mlp_gate, load_homequant_output_shards_pair(
-        store, layer_key(layer, "mlp.gate_proj.weight"), I, H, devices, pools));
-    assign_pair(&LayerWeights::mlp_up, load_homequant_output_shards_pair(
-        store, layer_key(layer, "mlp.up_proj.weight"), I, H, devices, pools));
-    assign_pair(&LayerWeights::mlp_down, load_homequant_input_shards_pair(
-        store, layer_key(layer, "mlp.down_proj.weight"), H, I, devices, pools));
-    for (int rank = 0; rank < 2; ++rank) {
-        cuda::DeviceGuard guard(devices[static_cast<std::size_t>(rank)]);
-        auto& pool = *pools[static_cast<std::size_t>(rank)];
-        auto& out = w[static_cast<std::size_t>(rank)];
-        out.input_norm = store.load_device(layer_key(layer, "input_layernorm.weight"),
-                                           HomeQuantPayload::Tensor, pool);
-        out.post_norm = store.load_device(layer_key(layer, "post_attention_layernorm.weight"),
-                                          HomeQuantPayload::Tensor, pool);
-    }
-    return w;
-}
-
-void append_homequant_layer_capacities(const Qwen35DenseTextConfig& cfg,
-                                       int layer,
-                                       std::vector<std::size_t>& caps) {
-    const int H = cfg.hidden_size;
-    const int I = cfg.intermediate_size / 2;
-    if (cfg.layer_kind(layer) == Qwen35LayerKind::Gdn) {
-        append_homequant_projection_capacity(caps, kGdnConvDim / 2, H);
-        append_homequant_projection_capacity(caps, kGdnValueDim / 2, H);
-        append_homequant_projection_capacity(caps, H, kGdnValueDim / 2);
-        append_homequant_projection_capacity(caps, kGdnHeads / 2, H);
-        append_homequant_projection_capacity(caps, kGdnHeads / 2, H);
-        caps.push_back(static_cast<std::size_t>(kGdnConvDim / 2) * cfg.linear_conv_kernel_dim * sizeof(std::uint16_t));
-        caps.push_back(static_cast<std::size_t>(kGdnHeads / 2) * sizeof(std::uint16_t));
-        caps.push_back(static_cast<std::size_t>(kGdnHeads / 2) * sizeof(std::uint16_t));
-        caps.push_back(static_cast<std::size_t>(kGdnHeadDim) * sizeof(std::uint16_t));
-    } else {
-        append_homequant_projection_capacity(caps, cfg.num_attention_heads * cfg.head_dim, H); // local Q + gate rows
-        append_homequant_projection_capacity(caps, cfg.num_key_value_heads * cfg.head_dim, H);
-        append_homequant_projection_capacity(caps, cfg.num_key_value_heads * cfg.head_dim, H);
-        append_homequant_projection_capacity(caps, H, cfg.num_attention_heads * cfg.head_dim / 2);
-        caps.push_back(static_cast<std::size_t>(cfg.head_dim) * sizeof(std::uint16_t));
-        caps.push_back(static_cast<std::size_t>(cfg.head_dim) * sizeof(std::uint16_t));
-    }
-    append_homequant_projection_capacity(caps, I, H);
-    append_homequant_projection_capacity(caps, I, H);
-    append_homequant_projection_capacity(caps, H, I);
-    caps.push_back(static_cast<std::size_t>(H) * sizeof(float));
-    caps.push_back(static_cast<std::size_t>(H) * sizeof(float));
-}
-
 void validate_checkpoint(const CheckpointStore& store, const Qwen35DenseTextConfig& cfg) {
     const int H = cfg.hidden_size;
     validate_dtype_shape(store, text_key("embed_tokens.weight"), safetensors::DType::BF16,
@@ -1043,14 +768,6 @@ struct RankRuntime {
     std::unique_ptr<cuda::DeviceBufferPool> layer_pool;
     std::unique_ptr<cuda::DeviceBufferPool> scratch_pool;
     std::unique_ptr<cuda::CublasBf16Gemm> gemm;
-    std::unique_ptr<cuda::DeviceBufferPool> native_w8a8_pool;
-    cuda::DeviceTensor native_w8a8_workspace;
-    cuda::DeviceTensor native_w8a8_tensor_b;
-    cuda::DeviceTensor native_w8a8_unpacked_weights;
-    cuda::DeviceTensor native_w8a8_activation_i8;
-    cuda::DeviceTensor native_w8a8_activation_scales;
-    cuda::DeviceTensor native_w8a8_accumulators;
-    std::unique_ptr<cuda::W8A8Gemm> native_w8a8_gemm;
 
     cuda::DeviceTensor embedding;
     cuda::DeviceTensor final_norm;
@@ -1236,7 +953,6 @@ struct Qwen35DenseTextModel::Impl {
     }
 
     std::unique_ptr<CheckpointStore> store;
-    std::unique_ptr<HomeQuantCheckpointStore> homequant_store;
     std::array<RankRuntime, 2> ranks;
     std::unique_ptr<cuda::NvlinkAllReduceBf16> ar_hidden;
     std::unique_ptr<cuda::NvlinkAllReduceBf16> ar_logits;
@@ -1656,12 +1372,6 @@ Qwen35DenseTextModel::Qwen35DenseTextModel(Qwen35DenseTextModelConfig config)
           config_.enable_sage_int8_sm86_prefill) && (config_.enable_paged_int8_kv || use_kvarn))) {
         throw std::invalid_argument("Qwen35DenseTextModel requires valid sequence/cache settings");
     }
-    if (config_.enable_homequant_native_w6a8 &&
-        (!config_.enable_tp2 || config_.enable_w6a8_otf || config_.enable_w6a8_temp_i8_prefill ||
-         config_.enable_prefill_cuda_graph)) {
-        throw std::invalid_argument(
-            "native HomeQuant W6A8 currently requires TP=2 and eager execution without EXL3 W6A8 transforms");
-    }
     if (config_.enable_tp2) {
         if (config_.tp_devices[0] < 0 || config_.tp_devices[1] < 0 ||
             config_.tp_devices[0] == config_.tp_devices[1]) {
@@ -1682,14 +1392,8 @@ Qwen35DenseTextModel::~Qwen35DenseTextModel() = default;
 
 void Qwen35DenseTextModel::load() {
     if (impl_->loaded) return;
-    const bool native_homequant = config_.enable_homequant_native_w6a8;
-    if (native_homequant) {
-        impl_->homequant_store = std::make_unique<HomeQuantCheckpointStore>(config_.model.checkpoint_dir);
-        (void)inspect_qwen38_homequant_checkpoint(config_.model.checkpoint_dir);
-    } else {
-        impl_->store = std::make_unique<CheckpointStore>(config_.model.checkpoint_dir);
-        validate_checkpoint(*impl_->store, config_.model);
-    }
+    impl_->store = std::make_unique<CheckpointStore>(config_.model.checkpoint_dir);
+    validate_checkpoint(*impl_->store, config_.model);
 
     const int num_ranks = config_.enable_tp2 ? 2 : 1;
     const int tp_div = config_.enable_tp2 ? 2 : 1;
@@ -1761,32 +1465,13 @@ void Qwen35DenseTextModel::load() {
         }
         impl_->resolved_sage_int8_prefill = true;
     } else {
-        impl_->resolved_sage_int8_prefill =
-            (config_.enable_w6a8_otf || config_.enable_homequant_native_w6a8) && sage_int8_compatible;
+        impl_->resolved_sage_int8_prefill = config_.enable_w6a8_otf && sage_int8_compatible;
     }
 
     for (int r = 0; r < num_ranks; ++r) {
         auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
         rank.init_stream();
         cuda::DeviceGuard guard(rank.device_id);
-
-        if (native_homequant) {
-            const auto& store = *impl_->homequant_store;
-            std::vector<std::size_t> model_caps{
-                static_cast<std::size_t>(V) * H * sizeof(std::uint16_t),
-                static_cast<std::size_t>(H) * sizeof(float),
-                static_cast<std::size_t>(local_V) * H * sizeof(std::uint16_t),
-            };
-            for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
-                append_homequant_layer_capacities(config_.model, layer, model_caps);
-            }
-            rank.model_pool = std::make_unique<cuda::DeviceBufferPool>(rank.device_id, model_caps);
-            rank.embedding = store.load_device(text_key("embed_tokens.weight"), HomeQuantPayload::Tensor,
-                                               *rank.model_pool);
-            rank.final_norm = store.load_device(text_key("norm.weight"), HomeQuantPayload::Tensor,
-                                                *rank.model_pool);
-            continue;
-        }
 
         const auto& store = *impl_->store;
         std::vector<std::size_t> model_caps{
@@ -1819,51 +1504,19 @@ void Qwen35DenseTextModel::load() {
             impl_->ranks[0].model_pool.get(), impl_->ranks[1].model_pool.get()};
         std::array<cudaStream_t, 2> streams{
             impl_->ranks[0].stream, impl_->ranks[1].stream};
-        if (native_homequant) {
-            const auto& hq_store = *impl_->homequant_store;
-            const std::array<std::vector<int>, 2> lm_rows = [&] {
-                std::array<std::vector<int>, 2> rows;
-                for (int rank = 0; rank < 2; ++rank) {
-                    rows[static_cast<std::size_t>(rank)].resize(static_cast<std::size_t>(local_V));
-                    for (int i = 0; i < local_V; ++i)
-                        rows[static_cast<std::size_t>(rank)][static_cast<std::size_t>(i)] = rank * local_V + i;
-                }
-                return rows;
-            }();
-            auto lm_pair = load_homequant_dense_rows_pair(
-                hq_store, "lm_head.weight", safetensors::DType::BF16, V, H,
-                config_.tp_devices, m_pools, lm_rows);
-            for (int rank = 0; rank < 2; ++rank) {
-                auto& lm = impl_->ranks[static_cast<std::size_t>(rank)].lm_head;
-                lm.native_bf16_weight = std::move(lm_pair[static_cast<std::size_t>(rank)]);
-                lm.native_bf16 = true;
-                lm.ptrs.n = local_V;
-                lm.ptrs.k = H;
-            }
-            for (auto& rank : impl_->ranks) {
-                rank.resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
-            }
-            for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
-                auto layer_pair = load_layer_homequant_tp2(
-                    hq_store, config_.model, layer, config_.tp_devices, m_pools);
-                impl_->ranks[0].resident_layers.push_back(std::move(layer_pair[0]));
-                impl_->ranks[1].resident_layers.push_back(std::move(layer_pair[1]));
-            }
-        } else {
-            const auto& store = *impl_->store;
-            auto lm_pair = load_exl3_output_shards_pair(
-                store, "lm_head", H, V, config_.tp_devices, m_pools, streams, config_.enable_w6a8_otf);
-            impl_->ranks[0].lm_head = std::move(lm_pair[0]);
-            impl_->ranks[1].lm_head = std::move(lm_pair[1]);
+        const auto& store = *impl_->store;
+        auto lm_pair = load_exl3_output_shards_pair(
+            store, "lm_head", H, V, config_.tp_devices, m_pools, streams, config_.enable_w6a8_otf);
+        impl_->ranks[0].lm_head = std::move(lm_pair[0]);
+        impl_->ranks[1].lm_head = std::move(lm_pair[1]);
 
-            impl_->ranks[0].resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
-            impl_->ranks[1].resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
-            for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
-                auto layer_pair = load_layer_tp2(
-                    store, config_.model, layer, config_.tp_devices, m_pools, streams, config_.enable_w6a8_otf);
-                impl_->ranks[0].resident_layers.push_back(std::move(layer_pair[0]));
-                impl_->ranks[1].resident_layers.push_back(std::move(layer_pair[1]));
-            }
+        impl_->ranks[0].resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
+        impl_->ranks[1].resident_layers.reserve(static_cast<std::size_t>(config_.model.num_hidden_layers));
+        for (int layer = 0; layer < config_.model.num_hidden_layers; ++layer) {
+            auto layer_pair = load_layer_tp2(
+                store, config_.model, layer, config_.tp_devices, m_pools, streams, config_.enable_w6a8_otf);
+            impl_->ranks[0].resident_layers.push_back(std::move(layer_pair[0]));
+            impl_->ranks[1].resident_layers.push_back(std::move(layer_pair[1]));
         }
         impl_->weight_bytes_per_rank[0] = impl_->ranks[0].model_pool->reserved_bytes();
         impl_->weight_bytes_per_rank[1] = impl_->ranks[1].model_pool->reserved_bytes();
@@ -1974,48 +1627,6 @@ void Qwen35DenseTextModel::load() {
         }
 
         rank.scratch_pool = std::make_unique<cuda::DeviceBufferPool>(rank.device_id, scratch_caps);
-        if (native_homequant) {
-            const std::size_t max_nk = std::max({
-                static_cast<std::size_t>(gdn_conv_local) * H,
-                static_cast<std::size_t>(gdn_val_local) * H,
-                static_cast<std::size_t>(H) * gdn_val_local,
-                static_cast<std::size_t>(gdn_heads_local) * H,
-                static_cast<std::size_t>(local_q * 2) * H,
-                static_cast<std::size_t>(local_kv) * H,
-                static_cast<std::size_t>(H) * local_q,
-                static_cast<std::size_t>(local_I) * H,
-                static_cast<std::size_t>(H) * local_I});
-            const std::size_t max_k = static_cast<std::size_t>(
-                std::max({H, local_I, local_q}));
-            const std::size_t max_n = static_cast<std::size_t>(
-                std::max({gdn_conv_local, gdn_val_local, H, local_q * 2, local_kv, local_I}));
-            const std::size_t max_mk = M * max_k;
-            const std::size_t max_mn = M * max_n;
-            constexpr std::size_t workspace_bytes = 32u * 1024u * 1024u;
-            rank.native_w8a8_pool = std::make_unique<cuda::DeviceBufferPool>(rank.device_id,
-                std::vector<std::size_t>{workspace_bytes, max_nk, max_mk, M * sizeof(float), max_nk,
-                                         max_mn * sizeof(std::int32_t)});
-            rank.native_w8a8_workspace = cuda::DeviceTensor::allocate(
-                *rank.native_w8a8_pool, safetensors::DType::U8,
-                {static_cast<std::int64_t>(workspace_bytes)});
-            rank.native_w8a8_unpacked_weights = cuda::DeviceTensor::allocate(
-                *rank.native_w8a8_pool, safetensors::DType::I8,
-                {static_cast<std::int64_t>(max_nk)});
-            rank.native_w8a8_activation_i8 = cuda::DeviceTensor::allocate(
-                *rank.native_w8a8_pool, safetensors::DType::I8,
-                {static_cast<std::int64_t>(max_mk)});
-            rank.native_w8a8_activation_scales = cuda::DeviceTensor::allocate(
-                *rank.native_w8a8_pool, safetensors::DType::F32, {M_int});
-            rank.native_w8a8_accumulators = cuda::DeviceTensor::allocate(
-                *rank.native_w8a8_pool, safetensors::DType::I32,
-                {static_cast<std::int64_t>(max_mn)});
-            rank.native_w8a8_tensor_b = cuda::DeviceTensor::allocate(
-                *rank.native_w8a8_pool, safetensors::DType::I8,
-                {static_cast<std::int64_t>(max_nk)});
-            rank.native_w8a8_gemm = std::make_unique<cuda::W8A8Gemm>(
-                rank.native_w8a8_workspace.lease(), rank.native_w8a8_activation_i8.lease(),
-                rank.native_w8a8_tensor_b.lease(), rank.native_w8a8_accumulators.lease());
-        }
         rank.ids = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::I32, {M_int});
         rank.x = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, H});
         rank.residual = cuda::DeviceTensor::allocate(*rank.scratch_pool, safetensors::DType::BF16, {M_int, H});
@@ -2216,7 +1827,7 @@ void Qwen35DenseTextModel::load() {
         wy_query.requested_backend = config_.gdn_prefill_backend;
         wy_query.legacy_enable_gdn_wy_prefill = config_.enable_gdn_wy_prefill;
         wy_query.enable_tp2 = config_.enable_tp2;
-        wy_query.enable_w6a8_otf = config_.enable_w6a8_otf || config_.enable_homequant_native_w6a8;
+        wy_query.enable_w6a8_otf = config_.enable_w6a8_otf;
         wy_query.all_ranks_sm86 = all_wy_sm86;
         wy_query.enable_prefill_cuda_graph = config_.enable_prefill_cuda_graph;
         wy_query.kv_cache_backend = impl_->resolved_kv_backend;
@@ -2487,9 +2098,6 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
 
     impl_->last_timings = {};
     const bool prof = config_.enable_stage_profiling && impl_->prof_start != nullptr;
-    const char* disable_reuse_env = std::getenv("HOMEENGINE_DISABLE_NATIVE_W6A8_ACT_REUSE");
-    const bool allow_native_w6a8_act_reuse =
-        !(disable_reuse_env != nullptr && disable_reuse_env[0] == '1');
     auto& r0 = impl_->ranks[0];
     cudaEvent_t sync_ev = nullptr;
     if (stream != nullptr && config_.enable_tp2) {
@@ -2606,55 +2214,6 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                                               cudaStream_t s) {
             auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
             cuda::DeviceGuard guard(rank.device_id);
-            if (proj.native_homequant_w6a8) {
-                const auto input_address = reinterpret_cast<std::uintptr_t>(in_bf16);
-                const auto lease_address = reinterpret_cast<std::uintptr_t>(in_lease.data());
-                if (input_address < lease_address) throw std::invalid_argument("native W6A8 input is outside its lease");
-                const std::size_t input_offset = input_address - lease_address;
-                if (r == 0) {
-                    ++impl_->last_timings.native_a8_quant_calls;
-                    ++impl_->last_timings.native_w6a8_calls;
-                }
-                if (prof && r == 0) {
-                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native quant start");
-                    {
-                        NvtxRange nvtx("native_a8_quant");
-                        cuda::quantize_bf16_to_int8(
-                            in_lease, input_offset, rank.native_w8a8_activation_i8.lease(),
-                            rank.native_w8a8_activation_scales.lease(), m_rows, proj.ptrs.k, s);
-                    }
-                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native quant end");
-                    impl_->last_timings.input_quant_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
-
-                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native gemm start");
-                    {
-                        NvtxRange nvtx("native_w6a8_gemm");
-                        cuda::homequant_w6a8_linear_prequantized(
-                            *rank.native_w8a8_gemm, rank.native_w8a8_activation_i8.lease(),
-                            rank.native_w8a8_activation_scales.lease(),
-                            proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
-                            rank.native_w8a8_unpacked_weights.lease(),
-                            rank.native_w8a8_accumulators.lease(),
-                            out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
-                    }
-                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native gemm end");
-                    impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
-                } else {
-                    cuda::homequant_w6a8_linear(
-                        *rank.native_w8a8_gemm, in_lease, input_offset,
-                        proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
-                        rank.native_w8a8_unpacked_weights.lease(), rank.native_w8a8_activation_i8.lease(),
-                        rank.native_w8a8_activation_scales.lease(), rank.native_w8a8_accumulators.lease(),
-                        out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
-                }
-                return;
-            }
-            if (proj.native_bf16) {
-                if (r == 0) ++impl_->last_timings.native_bf16_calls;
-                rank.gemm->linear(in_bf16, proj.native_bf16_weight.data(), out_bf16,
-                                  m_rows, proj.ptrs.n, proj.ptrs.k, s);
-                return;
-            }
             if (config_.enable_w6a8_otf) {
                 const bool use_temp_i8 =
                     config_.enable_w6a8_temp_i8_prefill &&
@@ -2888,47 +2447,6 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
         }
         end_prof(impl_->last_timings.embed_ms);
 
-        const bool reuse_native_w6a8_activations =
-            config_.enable_homequant_native_w6a8 && allow_native_w6a8_act_reuse && (chunk_t > 1);
-        struct PreparedNativeW6A8Input {
-            const void* src_ptr = nullptr;
-            int m = 0;
-            int k = 0;
-            int uses = 0;
-            bool valid = false;
-        };
-        const auto prepare_native_w6a8_input = [&](int r,
-                                                   const void* in_bf16,
-                                                   cuda::BufferLease& in_lease,
-                                                   int m_rows,
-                                                   int k,
-                                                   cudaStream_t s) -> PreparedNativeW6A8Input {
-            if (!reuse_native_w6a8_activations) return {};
-            auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-            cuda::DeviceGuard guard(rank.device_id);
-            const auto input_address = reinterpret_cast<std::uintptr_t>(in_bf16);
-            const auto lease_address = reinterpret_cast<std::uintptr_t>(in_lease.data());
-            if (input_address < lease_address) throw std::invalid_argument("native W6A8 input is outside its lease");
-            const std::size_t input_offset = input_address - lease_address;
-            if (r == 0) ++impl_->last_timings.native_a8_quant_calls;
-            if (prof && r == 0) {
-                cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native shared quant start");
-                {
-                    NvtxRange nvtx("native_a8_quant");
-                    cuda::quantize_bf16_to_int8(
-                        in_lease, input_offset, rank.native_w8a8_activation_i8.lease(),
-                        rank.native_w8a8_activation_scales.lease(), m_rows, k, s);
-                }
-                cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native shared quant end");
-                impl_->last_timings.input_quant_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
-            } else {
-                NvtxRange nvtx("native_a8_quant");
-                cuda::quantize_bf16_to_int8(
-                    in_lease, input_offset, rank.native_w8a8_activation_i8.lease(),
-                    rank.native_w8a8_activation_scales.lease(), m_rows, k, s);
-            }
-            return PreparedNativeW6A8Input{in_bf16, m_rows, k, 0, true};
-        };
         const auto run_linear = [&](int r,
                                     const void* in_bf16,
                                     cuda::BufferLease& in_lease,
@@ -2937,65 +2455,6 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                                     cuda::BufferLease& out_lease,
                                     int m_rows) {
             run_linear_on_stream(r, in_bf16, in_lease, proj, out_bf16, out_lease, m_rows, rank_stream(r));
-        };
-        const auto run_linear_shared = [&](int r,
-                                           PreparedNativeW6A8Input& prepared,
-                                           const void* in_bf16,
-                                           cuda::BufferLease& in_lease,
-                                           Exl3Projection& proj,
-                                           void* out_bf16,
-                                           cuda::BufferLease& out_lease,
-                                           int m_rows) {
-            if (prepared.valid && proj.native_homequant_w6a8 &&
-                prepared.src_ptr == in_bf16 && prepared.m == m_rows && prepared.k == proj.ptrs.k) {
-                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                const cudaStream_t s = rank_stream(r);
-                cuda::DeviceGuard guard(rank.device_id);
-                if (r == 0) {
-                    ++impl_->last_timings.native_w6a8_calls;
-                    if (prepared.uses > 0) ++impl_->last_timings.native_a8_quant_reused;
-                }
-                ++prepared.uses;
-                if (prof && r == 0) {
-                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native prequant gemm start");
-                    {
-                        NvtxRange nvtx("native_w6a8_gemm");
-                        cuda::homequant_w6a8_linear_prequantized(
-                            *rank.native_w8a8_gemm, rank.native_w8a8_activation_i8.lease(),
-                            rank.native_w8a8_activation_scales.lease(),
-                            proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
-                            rank.native_w8a8_unpacked_weights.lease(),
-                            rank.native_w8a8_accumulators.lease(),
-                            out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
-                    }
-                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native prequant gemm end");
-                    impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
-                } else {
-                    cuda::homequant_w6a8_linear_prequantized(
-                        *rank.native_w8a8_gemm, rank.native_w8a8_activation_i8.lease(),
-                        rank.native_w8a8_activation_scales.lease(),
-                        proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
-                        rank.native_w8a8_unpacked_weights.lease(),
-                        rank.native_w8a8_accumulators.lease(),
-                        out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
-                }
-                return;
-            }
-            run_linear(r, in_bf16, in_lease, proj, out_bf16, out_lease, m_rows);
-        };
-        const auto run_native_rms_norm = [&](const void* input,
-                                             const cuda::DeviceTensor& weight,
-                                             void* output,
-                                             int tokens,
-                                             cudaStream_t s) {
-            if (weight.dtype() == safetensors::DType::F32) {
-                cuda::grouped_rms_norm_zero_centered_f32w_bf16(
-                    input, weight.data_as<const float>(), output,
-                    tokens, H, H, config_.model.rms_norm_eps, s);
-            } else {
-                cuda::grouped_rms_norm_zero_centered_bf16(
-                    input, weight.data(), output, tokens, H, H, config_.model.rms_norm_eps, s);
-            }
         };
 
         std::array<LayerWeights, 2> streamed_layers;
@@ -3023,14 +2482,9 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
                 const cudaStream_t s = rank_stream(r);
                 cuda::DeviceGuard guard(rank.device_id);
-                if (config_.enable_homequant_native_w6a8) {
-                    run_native_rms_norm(rank.x.data(), get_layer(r, 0).input_norm,
-                                        rank.normalized.data(), M, s);
-                } else {
-                    cuda::grouped_rms_norm_zero_centered_bf16(
-                        rank.x.data(), get_layer(r, 0).input_norm.data(), rank.normalized.data(),
-                        M, H, H, config_.model.rms_norm_eps, s);
-                }
+                cuda::grouped_rms_norm_zero_centered_bf16(
+                    rank.x.data(), get_layer(r, 0).input_norm.data(), rank.normalized.data(),
+                    M, H, H, config_.model.rms_norm_eps, s);
             }
         }
         end_prof(impl_->last_timings.other_ms);
@@ -3064,28 +2518,19 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const cudaStream_t s = rank_stream(r);
                     cuda::DeviceGuard guard(rank.device_id);
 
-                    auto shared_in = prepare_native_w6a8_input(
-                        r, rank.normalized.data(), rank.normalized.lease(), M, H, s);
-                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.qkv,
-                                      rank.qkv.data(), rank.qkv.lease(), M);
+                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.qkv,
+                               rank.qkv.data(), rank.qkv.lease(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("qkv_out", rank.qkv.data(), static_cast<std::size_t>(M) * gdn_conv_local, layer, M, s);
                     }
-                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.z,
-                                      rank.z.data(), rank.z.lease(), M);
+                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.z,
+                               rank.z.data(), rank.z.lease(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("z_out", rank.z.data(), static_cast<std::size_t>(M) * gdn_val_local, layer, M, s);
                     }
 
-                    if (config_.enable_homequant_native_w6a8) {
-                        NvtxRange nvtx("gdn_proj_ab");
-                        run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(),
-                                          w.native_in_proj_a, rank.a_bf16.data(), rank.a_bf16.lease(), M);
-                        run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(),
-                                          w.native_in_proj_b, rank.b_bf16.data(), rank.b_bf16.lease(), M);
-                    }
                     if (r == 0) start_prof();
-                    if (!config_.enable_homequant_native_w6a8) {
+                    {
                         NvtxRange nvtx("gdn_proj_ab");
                         if (w.in_proj_a.dtype() == safetensors::DType::F16 ||
                             w.in_proj_b.dtype() == safetensors::DType::F16) {
@@ -3179,14 +2624,12 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const cudaStream_t s = rank_stream(r);
                     cuda::DeviceGuard guard(rank.device_id);
 
-                    auto shared_in = prepare_native_w6a8_input(
-                        r, rank.normalized.data(), rank.normalized.lease(), M, H, s);
-                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.q,
-                                      rank.q_raw.data(), rank.q_raw.lease(), M);
-                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.k,
-                                      rank.k_raw.data(), rank.k_raw.lease(), M);
-                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.v,
-                                      rank.v_raw.data(), rank.v_raw.lease(), M);
+                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.q,
+                               rank.q_raw.data(), rank.q_raw.lease(), M);
+                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.k,
+                               rank.k_raw.data(), rank.k_raw.lease(), M);
+                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.v,
+                               rank.v_raw.data(), rank.v_raw.lease(), M);
 
                     if (r == 0) start_prof();
                     const auto& pos_cos = (state.rope_profile == RopeProfile::Yarn2)
@@ -3387,27 +2830,12 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     NvtxRange nvtx("nvlink_all_reduce");
                     const std::array<const void*, 2> ar_in{impl_->ranks[0].branch.data(), impl_->ranks[1].branch.data()};
                     const std::array<void*, 2> ar_out{impl_->ranks[0].normalized.data(), impl_->ranks[1].normalized.data()};
-                    if (config_.enable_homequant_native_w6a8) {
-                        // Each K shard is dequantized to BF16 with its own activation and weight scales
-                        // before the collective; raw INT32 partials with different scales are never summed.
-                        impl_->ar_hidden->all_reduce(ar_in, ar_out, M, {rank_stream(0), rank_stream(1)});
-                        for (int r = 0; r < 2; ++r) {
-                            auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                            cuda::DeviceGuard guard(rank.device_id);
-                            const cudaStream_t s = rank_stream(r);
-                            cuda::residual_add_bf16(rank.x.data(), rank.normalized.data(),
-                                                    rank.residual.data(), M * H, s);
-                            run_native_rms_norm(rank.residual.data(), get_layer(r, layer).post_norm,
-                                                rank.normalized.data(), M, s);
-                        }
-                    } else {
-                        const std::array<const void*, 2> ar_res{impl_->ranks[0].x.data(), impl_->ranks[1].x.data()};
-                        const std::array<const void*, 2> ar_nw{get_layer(0, layer).post_norm.data(), get_layer(1, layer).post_norm.data()};
-                        const std::array<void*, 2> ar_pre{impl_->ranks[0].residual.data(), impl_->ranks[1].residual.data()};
-                        impl_->ar_hidden->all_reduce(
-                            ar_in, ar_out, M, {rank_stream(0), rank_stream(1)},
-                            ar_res, ar_nw, config_.model.rms_norm_eps, ar_pre);
-                    }
+                    const std::array<const void*, 2> ar_res{impl_->ranks[0].x.data(), impl_->ranks[1].x.data()};
+                    const std::array<const void*, 2> ar_nw{get_layer(0, layer).post_norm.data(), get_layer(1, layer).post_norm.data()};
+                    const std::array<void*, 2> ar_pre{impl_->ranks[0].residual.data(), impl_->ranks[1].residual.data()};
+                    impl_->ar_hidden->all_reduce(
+                        ar_in, ar_out, M, {rank_stream(0), rank_stream(1)},
+                        ar_res, ar_nw, config_.model.rms_norm_eps, ar_pre);
                 }
                 end_prof(impl_->last_timings.nvlink_comm_ms);
             } else {
@@ -3430,12 +2858,10 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 const cudaStream_t s = rank_stream(r);
                 cuda::DeviceGuard guard(rank.device_id);
 
-                auto shared_in = prepare_native_w6a8_input(
-                    r, rank.normalized.data(), rank.normalized.lease(), M, H, s);
-                run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.mlp_gate,
-                                  rank.mlp_gate.data(), rank.mlp_gate.lease(), M);
-                run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.mlp_up,
-                                  rank.mlp_up.data(), rank.mlp_up.lease(), M);
+                run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.mlp_gate,
+                           rank.mlp_gate.data(), rank.mlp_gate.lease(), M);
+                run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.mlp_up,
+                           rank.mlp_up.data(), rank.mlp_up.lease(), M);
                 if (r == 0) start_prof();
                 {
                     NvtxRange nvtx("mlp_swiglu");
@@ -3456,32 +2882,18 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     NvtxRange nvtx("nvlink_all_reduce");
                     const std::array<const void*, 2> ar_in{impl_->ranks[0].branch.data(), impl_->ranks[1].branch.data()};
                     const std::array<void*, 2> ar_out{impl_->ranks[0].normalized.data(), impl_->ranks[1].normalized.data()};
-                    if (config_.enable_homequant_native_w6a8) {
-                        impl_->ar_hidden->all_reduce(ar_in, ar_out, M, {rank_stream(0), rank_stream(1)});
-                        for (int r = 0; r < 2; ++r) {
-                            auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                            cuda::DeviceGuard guard(rank.device_id);
-                            const cudaStream_t s = rank_stream(r);
-                            cuda::residual_add_bf16(rank.residual.data(), rank.normalized.data(),
-                                                    rank.x.data(), M * H, s);
-                            const auto& next_norm = layer + 1 < config_.model.num_hidden_layers
-                                ? get_layer(r, layer + 1).input_norm : rank.final_norm;
-                            run_native_rms_norm(rank.x.data(), next_norm, rank.normalized.data(), M, s);
-                        }
-                    } else {
-                        const std::array<const void*, 2> ar_res{impl_->ranks[0].residual.data(), impl_->ranks[1].residual.data()};
-                        const std::array<void*, 2> ar_pre{impl_->ranks[0].x.data(), impl_->ranks[1].x.data()};
-                        const std::array<const void*, 2> ar_nw = (layer + 1 < config_.model.num_hidden_layers)
-                            ? std::array<const void*, 2>{
-                                  get_layer(0, layer + 1).input_norm.data(),
-                                  get_layer(1, layer + 1).input_norm.data()}
-                            : std::array<const void*, 2>{
-                                  impl_->ranks[0].final_norm.data(),
-                                  impl_->ranks[1].final_norm.data()};
-                        impl_->ar_hidden->all_reduce(
-                            ar_in, ar_out, M, {rank_stream(0), rank_stream(1)},
-                            ar_res, ar_nw, config_.model.rms_norm_eps, ar_pre);
-                    }
+                    const std::array<const void*, 2> ar_res{impl_->ranks[0].residual.data(), impl_->ranks[1].residual.data()};
+                    const std::array<void*, 2> ar_pre{impl_->ranks[0].x.data(), impl_->ranks[1].x.data()};
+                    const std::array<const void*, 2> ar_nw = (layer + 1 < config_.model.num_hidden_layers)
+                        ? std::array<const void*, 2>{
+                              get_layer(0, layer + 1).input_norm.data(),
+                              get_layer(1, layer + 1).input_norm.data()}
+                        : std::array<const void*, 2>{
+                              impl_->ranks[0].final_norm.data(),
+                              impl_->ranks[1].final_norm.data()};
+                    impl_->ar_hidden->all_reduce(
+                        ar_in, ar_out, M, {rank_stream(0), rank_stream(1)},
+                        ar_res, ar_nw, config_.model.rms_norm_eps, ar_pre);
                 }
                 end_prof(impl_->last_timings.nvlink_comm_ms);
             } else {

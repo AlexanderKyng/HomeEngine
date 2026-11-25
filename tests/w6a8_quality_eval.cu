@@ -138,11 +138,11 @@ Args parse_args(int argc, char** argv) {
     const bool has_manifest = (args.mode == "both")
         ? (!args.ppl_manifest.empty() || !args.gen_manifest.empty())
         : (!args.manifest.empty() || !args.ppl_manifest.empty() || !args.gen_manifest.empty());
-    if ((args.backend != "exl3" && args.backend != "native") ||
+    if (args.backend != "exl3" ||
         (args.mode != "ppl" && args.mode != "gen" && args.mode != "both") ||
         args.checkpoint.empty() || !has_manifest || args.out_dir.empty()) {
         throw std::invalid_argument(
-            "usage: w6a8_quality_eval --backend exl3|native --mode ppl|gen|both "
+            "usage: w6a8_quality_eval --backend exl3 --mode ppl|gen|both "
             "--checkpoint PATH (--manifest PATH | --ppl-manifest PATH --gen-manifest PATH) --out-dir PATH "
             "[--max-forward-tokens N] [--max-seq-len N] [--bf16-prefill-attention] [--gdn-rec-prefill]");
     }
@@ -177,14 +177,10 @@ struct DispatchTotals {
     std::uint64_t exl3_temp_i8 = 0;
     std::uint64_t exl3_opt3a = 0;
     std::uint64_t exl3_fp16_fallback = 0;
-    std::uint64_t native_w6a8 = 0;
-    std::uint64_t native_bf16 = 0;
-    std::uint64_t native_a8_calls = 0;
-    std::uint64_t native_a8_reused = 0;
 };
 
 void verify_chunk_dispatch(const runtime::Qwen35StageTimingsMs& t,
-                           const std::string& backend,
+                           const std::string& /*backend*/,
                            bool sage_int8_enabled,
                            int past_seq_len,
                            int chunk_t,
@@ -198,44 +194,21 @@ void verify_chunk_dispatch(const runtime::Qwen35StageTimingsMs& t,
         throw std::runtime_error("Forbidden EXL3 FP16 fallback detected: calls=" +
                                  std::to_string(t.exl3_fp16_fallback_calls));
     }
-    if (backend == "exl3") {
-        const bool expect_temp_i8 =
-            sage_int8_enabled && (chunk_t >= 1024) && (past_seq_len + chunk_t <= 32768);
-        const std::uint64_t expected_temp = expect_temp_i8 ? 400ULL : 0ULL;
-        const std::uint64_t expected_opt3a = (expect_temp_i8 ? 0ULL : 400ULL) + expected_lm_slices;
-        if (t.exl3_temp_i8_calls != expected_temp || t.exl3_w6a8_opt3a_calls != expected_opt3a) {
-            throw std::runtime_error(
-                "EXL3 dispatch mismatch (past=" + std::to_string(past_seq_len) +
-                ", chunk_t=" + std::to_string(chunk_t) + "): temp_i8=" +
-                std::to_string(t.exl3_temp_i8_calls) + " (exp " + std::to_string(expected_temp) +
-                "), opt3a=" + std::to_string(t.exl3_w6a8_opt3a_calls) + " (exp " +
-                std::to_string(expected_opt3a) + ")");
-        }
-        if (t.native_w6a8_calls != 0 || t.native_bf16_calls != 0) {
-            throw std::runtime_error("Unexpected native calls during EXL3 run");
-        }
-    } else {
-        const std::uint64_t exp_a8_calls = (chunk_t > 1) ? 256ULL : 496ULL;
-        const std::uint64_t exp_a8_reused = (chunk_t > 1) ? 240ULL : 0ULL;
-        if (t.exl3_temp_i8_calls != 0 || t.exl3_w6a8_opt3a_calls != 0 ||
-            t.native_w6a8_calls != 496ULL || t.native_bf16_calls != expected_lm_slices ||
-            t.native_a8_quant_calls != exp_a8_calls || t.native_a8_quant_reused != exp_a8_reused) {
-            throw std::runtime_error(
-                "Native dispatch mismatch (past=" + std::to_string(past_seq_len) +
-                ", chunk_t=" + std::to_string(chunk_t) + "): native_w6a8=" +
-                std::to_string(t.native_w6a8_calls) + ", native_bf16=" +
-                std::to_string(t.native_bf16_calls) + " (exp " + std::to_string(expected_lm_slices) +
-                "), a8_calls=" + std::to_string(t.native_a8_quant_calls) + ", a8_reused=" +
-                std::to_string(t.native_a8_quant_reused));
-        }
+    const bool expect_temp_i8 =
+        sage_int8_enabled && (chunk_t >= 1024) && (past_seq_len + chunk_t <= 32768);
+    const std::uint64_t expected_temp = expect_temp_i8 ? 400ULL : 0ULL;
+    const std::uint64_t expected_opt3a = (expect_temp_i8 ? 0ULL : 400ULL) + expected_lm_slices;
+    if (t.exl3_temp_i8_calls != expected_temp || t.exl3_w6a8_opt3a_calls != expected_opt3a) {
+        throw std::runtime_error(
+            "EXL3 dispatch mismatch (past=" + std::to_string(past_seq_len) +
+            ", chunk_t=" + std::to_string(chunk_t) + "): temp_i8=" +
+            std::to_string(t.exl3_temp_i8_calls) + " (exp " + std::to_string(expected_temp) +
+            "), opt3a=" + std::to_string(t.exl3_w6a8_opt3a_calls) + " (exp " +
+            std::to_string(expected_opt3a) + ")");
     }
     totals.exl3_temp_i8 += t.exl3_temp_i8_calls;
     totals.exl3_opt3a += t.exl3_w6a8_opt3a_calls;
     totals.exl3_fp16_fallback += t.exl3_fp16_fallback_calls;
-    totals.native_w6a8 += t.native_w6a8_calls;
-    totals.native_bf16 += t.native_bf16_calls;
-    totals.native_a8_calls += t.native_a8_quant_calls;
-    totals.native_a8_reused += t.native_a8_quant_reused;
 }
 
 struct PplCase {
@@ -426,17 +399,12 @@ void run_ppl_mode(runtime::Qwen35DenseTextModel& model, const Args& args, const 
               << ",\"elapsed_ms\":" << elapsed_ms
               << ",\"dispatch\":{\"exl3_temp_i8\":" << totals.exl3_temp_i8
               << ",\"exl3_opt3a\":" << totals.exl3_opt3a
-              << ",\"exl3_fp16_fallback\":" << totals.exl3_fp16_fallback
-              << ",\"native_w6a8\":" << totals.native_w6a8
-              << ",\"native_bf16\":" << totals.native_bf16
-              << ",\"native_a8_calls\":" << totals.native_a8_calls
-              << ",\"native_a8_reused\":" << totals.native_a8_reused << "}}\n"
+              << ",\"exl3_fp16_fallback\":" << totals.exl3_fp16_fallback << "}}\n"
               << std::flush;
         std::cout << "[PPL " << args.backend << "] " << c.doc_id
                   << " len=" << c.length << " ce=" << std::setprecision(6) << mean_ce
                   << " ppl=" << ppl << " nonfinite=" << nonfinite_total
                   << " temp_i8=" << totals.exl3_temp_i8 << " opt3a=" << totals.exl3_opt3a
-                  << " native_w6a8=" << totals.native_w6a8 << " a8_reused=" << totals.native_a8_reused
                   << " (" << std::setprecision(1) << std::fixed << elapsed_ms << " ms)\n"
                   << std::flush;
     }
@@ -572,11 +540,7 @@ void run_gen_mode(runtime::Qwen35DenseTextModel& model, const Args& args, const 
             jsonl << (i ? "," : "") << generated_ids[i];
         jsonl << "],\"dispatch\":{\"exl3_temp_i8\":" << totals.exl3_temp_i8
               << ",\"exl3_opt3a\":" << totals.exl3_opt3a
-              << ",\"exl3_fp16_fallback\":" << totals.exl3_fp16_fallback
-              << ",\"native_w6a8\":" << totals.native_w6a8
-              << ",\"native_bf16\":" << totals.native_bf16
-              << ",\"native_a8_calls\":" << totals.native_a8_calls
-              << ",\"native_a8_reused\":" << totals.native_a8_reused << "}}\n"
+              << ",\"exl3_fp16_fallback\":" << totals.exl3_fp16_fallback << "}}\n"
               << std::flush;
         std::cout << "[GEN " << args.backend << "] " << c.case_id
                   << " len=" << prompt_len << " gen=" << generated_ids.size()
@@ -594,10 +558,7 @@ int main(int argc, char** argv) {
         const Args args = parse_args(argc, argv);
         std::filesystem::create_directories(args.out_dir);
 
-        const bool is_native = (args.backend == "native");
-        const auto info = is_native
-            ? runtime::inspect_qwen38_homequant_checkpoint(args.checkpoint)
-            : runtime::inspect_qwen38_checkpoint(args.checkpoint);
+        const auto info = runtime::inspect_qwen38_checkpoint(args.checkpoint);
         if (info.family != runtime::Qwen38ModelFamily::Qwen38_27B) {
             throw std::runtime_error("Expected Qwen3.8-27B checkpoint");
         }
@@ -623,9 +584,8 @@ int main(int argc, char** argv) {
         cfg.device_id = 0;
         cfg.enable_tp2 = true;
         cfg.tp_devices = {0, 1};
-        cfg.enable_homequant_native_w6a8 = is_native;
-        cfg.enable_w6a8_otf = !is_native;
-        cfg.enable_w6a8_temp_i8_prefill = !is_native;
+        cfg.enable_w6a8_otf = true;
+        cfg.enable_w6a8_temp_i8_prefill = true;
         cfg.force_w6a8_opt3a_prefill = false;
         cfg.kv_cache_backend = runtime::KvCacheBackend::ContiguousBf16;
         cfg.rope_profile = runtime::RopeProfile::Native;

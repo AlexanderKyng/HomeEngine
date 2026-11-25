@@ -95,12 +95,6 @@ add_executable(exl3_w6a8_bench
 target_include_directories(exl3_w6a8_bench PRIVATE include)
 target_link_libraries(exl3_w6a8_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
-add_executable(homequant_w6a8_unpack_bench
-    benchmarks/homequant_w6a8_unpack_bench.cu
-)
-target_include_directories(homequant_w6a8_unpack_bench PRIVATE include)
-target_link_libraries(homequant_w6a8_unpack_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublasLt)
-
 add_executable(qwen38_27b_tp2_w6a8_bench
     benchmarks/qwen38_27b_tp2_w6a8_bench.cu
 )
@@ -179,9 +173,6 @@ add_library(homeengine_runtime STATIC
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
-    src/homequant_w6a8.cu
-    src/homequant_w6a8_linear.cu
-    src/homequant_checkpoint.cpp
 )
 target_include_directories(homeengine_runtime PUBLIC include)
 if(HOMEENGINE_NVTX3_INCLUDE_DIR)
@@ -208,51 +199,6 @@ target_link_libraries(cpu_exl3_expert_bench PRIVATE homeengine_cpu_exl3)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(homequant_native_eval
-        tests/homequant_native_eval.cpp
-    )
-    target_link_libraries(homequant_native_eval PRIVATE homeengine_runtime CUDA::cudart)
-
-    add_executable(homequant_checkpoint_linear_test
-        tests/homequant_checkpoint_linear_test.cu
-    )
-    target_link_libraries(homequant_checkpoint_linear_test PRIVATE homeengine_runtime CUDA::cudart CUDA::cublasLt)
-
-    add_executable(homequant_w6a8_linear_test
-        tests/homequant_w6a8_linear_test.cu
-    )
-    target_link_libraries(homequant_w6a8_linear_test PRIVATE homeengine_runtime CUDA::cudart CUDA::cublasLt)
-    add_test(NAME homequant_w6a8_linear COMMAND homequant_w6a8_linear_test)
-    set_tests_properties(homequant_w6a8_linear PROPERTIES
-        PASS_REGULAR_EXPRESSION "HOMEQUANT_W6A8_LINEAR_TEST_STATUS: PASS"
-        TIMEOUT 120
-    )
-
-    add_executable(homequant_checkpoint_test
-        tests/homequant_checkpoint_test.cpp
-    )
-    target_link_libraries(homequant_checkpoint_test PRIVATE homeengine_runtime)
-    add_test(NAME homequant_checkpoint COMMAND homequant_checkpoint_test)
-    set_tests_properties(homequant_checkpoint PROPERTIES
-        PASS_REGULAR_EXPRESSION "HOMEQUANT_CHECKPOINT_TEST_STATUS: PASS"
-        TIMEOUT 120
-    )
-
-    add_executable(homequant_w6a8_unpack_test
-        tests/homequant_w6a8_unpack_test.cu
-    )
-    target_link_libraries(homequant_w6a8_unpack_test PRIVATE homeengine_runtime CUDA::cudart)
-    add_test(NAME homequant_w6a8_unpack_reference COMMAND homequant_w6a8_unpack_test --reference-only)
-    set_tests_properties(homequant_w6a8_unpack_reference PROPERTIES
-        PASS_REGULAR_EXPRESSION "HOMEQUANT_W6A8_REFERENCE_TEST_STATUS: PASS"
-        TIMEOUT 30
-    )
-    add_test(NAME homequant_w6a8_unpack COMMAND homequant_w6a8_unpack_test)
-    set_tests_properties(homequant_w6a8_unpack PROPERTIES
-        PASS_REGULAR_EXPRESSION "HOMEQUANT_W6A8_UNPACK_TEST_STATUS: PASS"
-        TIMEOUT 120
-    )
-
     add_test(NAME qsa_paged_attention_sm86 COMMAND qsa_sm86_bench --self-test)
     set_tests_properties(qsa_paged_attention_sm86 PROPERTIES
         PASS_REGULAR_EXPRESSION "VERIFY_PAGED_ATTENTION_STATUS,PASS"

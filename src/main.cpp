@@ -55,14 +55,13 @@ void print_usage(std::ostream& out) {
 
 void print_generate_usage(std::ostream& out) {
     out << "Usage: homeengine generate --checkpoint PATH --prompt TEXT [options]\n"
-        << "  --checkpoint PATH     Model checkpoint directory; HomeQuant requires --w6a8-native\n"
+        << "  --checkpoint PATH     Model checkpoint directory\n"
         << "  --tokenizer PATH      Tokenizer directory if separate from --checkpoint\n"
         << "  --prompt TEXT         Raw prompt text; tokenized with checkpoint tokenizer assets\n"
         << "  --max-new-tokens N    Maximum generated tokens (default 128)\n"
         << "  --n-cpu-moe N         Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
         << "  --tp2                 Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
         << "  --w6a8-otf            Use W6A8 OTF INT8 Tensor Core GEMMs for Qwen3.8-27B\n"
-        << "  --w6a8-native         Select the native HomeQuant INT6 checkpoint backend (requires --tp2)\n"
         << "  --w6a8-opt3a          Force the opt3a W6A8 prefill fallback\n"
         << "  --gdn-wy-prefill      Force Chunkwise WY v4 GDN prefill on qualified SM86 GPUs (default: auto)\n"
         << "  --gdn-rec-prefill     Force historical FP32 recurrent GDN prefill\n"
@@ -86,13 +85,12 @@ void print_generate_usage(std::ostream& out) {
 
 void print_chat_usage(std::ostream& out) {
     out << "Usage: homeengine chat --checkpoint PATH [options]\n"
-        << "  --checkpoint PATH      Model checkpoint directory; HomeQuant requires --w6a8-native\n"
+        << "  --checkpoint PATH      Model checkpoint directory\n"
         << "  --tokenizer PATH       Tokenizer directory if separate from --checkpoint\n"
         << "  --system TEXT          Optional initial system message\n"
         << "  --n-cpu-moe N          Flash-Next only: CPU routed MoE layers [0,N) (0..48; default 0)\n"
         << "  --tp2                  Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
         << "  --w6a8-otf             Use W6A8 OTF INT8 Tensor Core GEMMs for Qwen3.8-27B\n"
-        << "  --w6a8-native          Select the native HomeQuant INT6 checkpoint backend (requires --tp2)\n"
         << "  --w6a8-opt3a           Force the opt3a W6A8 prefill fallback\n"
         << "  --gdn-wy-prefill       Force Chunkwise WY v4 GDN prefill on qualified SM86 GPUs (default: auto)\n"
         << "  --gdn-rec-prefill      Force historical FP32 recurrent GDN prefill\n"
@@ -642,7 +640,6 @@ int run_generate(int argc, char** argv) {
     bool prompt_set = false;
     bool enable_tp2 = false;
     bool enable_w6a8_otf = false;
-    bool enable_homequant_native_w6a8 = false;
     bool force_w6a8_opt3a_prefill = false;
     bool enable_gdn_wy_prefill = false;
     bool force_gdn_rec_prefill = false;
@@ -665,7 +662,6 @@ int run_generate(int argc, char** argv) {
         if (arg == "--help") { print_generate_usage(std::cout); return 0; }
         if (arg == "--tp2") { enable_tp2 = true; continue; }
         if (arg == "--w6a8-otf") { enable_w6a8_otf = true; continue; }
-        if (arg == "--w6a8-native") { enable_homequant_native_w6a8 = true; continue; }
         if (arg == "--w6a8-opt3a") { force_w6a8_opt3a_prefill = true; continue; }
         if (arg == "--gdn-wy-prefill") { enable_gdn_wy_prefill = true; continue; }
         if (arg == "--gdn-rec-prefill") { force_gdn_rec_prefill = true; continue; }
@@ -723,8 +719,6 @@ int run_generate(int argc, char** argv) {
     if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
     if (enable_gdn_wy_prefill && force_gdn_rec_prefill)
         throw std::invalid_argument("--gdn-wy-prefill and --gdn-rec-prefill cannot be used together");
-    if (enable_homequant_native_w6a8 && (!enable_tp2 || enable_w6a8_otf || force_w6a8_opt3a_prefill))
-        throw std::invalid_argument("--w6a8-native requires --tp2 and cannot be combined with EXL3 W6A8 options");
     if (!prompt_set) throw std::invalid_argument("--prompt is required");
     if (n_cpu_moe < 0 || n_cpu_moe > 48)
         throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
@@ -750,7 +744,6 @@ int run_generate(int argc, char** argv) {
     config.enable_splitkv_decode = enable_splitkv_decode;
     config.enable_tp2 = enable_tp2;
     config.enable_w6a8_otf = enable_w6a8_otf;
-    config.enable_homequant_native_w6a8 = enable_homequant_native_w6a8;
     config.force_w6a8_opt3a_prefill = force_w6a8_opt3a_prefill;
     config.gdn_prefill_backend = force_gdn_rec_prefill
         ? GdnPrefillBackend::RecurrenceFp32
@@ -948,7 +941,6 @@ int run_chat(int argc, char** argv) {
     bool enable_thinking = true;
     bool enable_tp2 = false;
     bool enable_w6a8_otf = false;
-    bool enable_homequant_native_w6a8 = false;
     bool force_w6a8_opt3a_prefill = false;
     bool enable_gdn_wy_prefill = false;
     bool force_gdn_rec_prefill = false;
@@ -968,7 +960,6 @@ int run_chat(int argc, char** argv) {
         if (arg == "--no-thinking") { enable_thinking = false; continue; }
         if (arg == "--tp2") { enable_tp2 = true; continue; }
         if (arg == "--w6a8-otf") { enable_w6a8_otf = true; continue; }
-        if (arg == "--w6a8-native") { enable_homequant_native_w6a8 = true; continue; }
         if (arg == "--w6a8-opt3a") { force_w6a8_opt3a_prefill = true; continue; }
         if (arg == "--gdn-wy-prefill") { enable_gdn_wy_prefill = true; continue; }
         if (arg == "--gdn-rec-prefill") { force_gdn_rec_prefill = true; continue; }
@@ -1023,8 +1014,6 @@ int run_chat(int argc, char** argv) {
     if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
     if (enable_gdn_wy_prefill && force_gdn_rec_prefill)
         throw std::invalid_argument("--gdn-wy-prefill and --gdn-rec-prefill cannot be used together");
-    if (enable_homequant_native_w6a8 && (!enable_tp2 || enable_w6a8_otf || force_w6a8_opt3a_prefill))
-        throw std::invalid_argument("--w6a8-native requires --tp2 and cannot be combined with EXL3 W6A8 options");
     if (n_cpu_moe < 0 || n_cpu_moe > 48)
         throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
     if (max_new_tokens < 1 || max_new_tokens > 4096)
@@ -1059,7 +1048,6 @@ int run_chat(int argc, char** argv) {
     config.enable_splitkv_decode = enable_splitkv_decode;
     config.enable_tp2 = enable_tp2;
     config.enable_w6a8_otf = enable_w6a8_otf;
-    config.enable_homequant_native_w6a8 = enable_homequant_native_w6a8;
     config.force_w6a8_opt3a_prefill = force_w6a8_opt3a_prefill;
     config.gdn_prefill_backend = force_gdn_rec_prefill
         ? GdnPrefillBackend::RecurrenceFp32
