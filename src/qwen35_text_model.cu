@@ -2487,6 +2487,9 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
 
     impl_->last_timings = {};
     const bool prof = config_.enable_stage_profiling && impl_->prof_start != nullptr;
+    const char* disable_reuse_env = std::getenv("HOMEENGINE_DISABLE_NATIVE_W6A8_ACT_REUSE");
+    const bool allow_native_w6a8_act_reuse =
+        !(disable_reuse_env != nullptr && disable_reuse_env[0] == '1');
     auto& r0 = impl_->ranks[0];
     cudaEvent_t sync_ev = nullptr;
     if (stream != nullptr && config_.enable_tp2) {
@@ -2608,12 +2611,39 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 const auto lease_address = reinterpret_cast<std::uintptr_t>(in_lease.data());
                 if (input_address < lease_address) throw std::invalid_argument("native W6A8 input is outside its lease");
                 const std::size_t input_offset = input_address - lease_address;
-                cuda::homequant_w6a8_linear(
-                    *rank.native_w8a8_gemm, in_lease, input_offset,
-                    proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
-                    rank.native_w8a8_unpacked_weights.lease(), rank.native_w8a8_activation_i8.lease(),
-                    rank.native_w8a8_activation_scales.lease(), rank.native_w8a8_accumulators.lease(),
-                    out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
+                if (r == 0) ++impl_->last_timings.native_a8_quant_calls;
+                if (prof && r == 0) {
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native quant start");
+                    {
+                        NvtxRange nvtx("native_a8_quant");
+                        cuda::quantize_bf16_to_int8(
+                            in_lease, input_offset, rank.native_w8a8_activation_i8.lease(),
+                            rank.native_w8a8_activation_scales.lease(), m_rows, proj.ptrs.k, s);
+                    }
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native quant end");
+                    impl_->last_timings.input_quant_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native gemm start");
+                    {
+                        NvtxRange nvtx("native_w6a8_gemm");
+                        cuda::homequant_w6a8_linear_prequantized(
+                            *rank.native_w8a8_gemm, rank.native_w8a8_activation_i8.lease(),
+                            rank.native_w8a8_activation_scales.lease(),
+                            proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
+                            rank.native_w8a8_unpacked_weights.lease(),
+                            rank.native_w8a8_accumulators.lease(),
+                            out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
+                    }
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native gemm end");
+                    impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+                } else {
+                    cuda::homequant_w6a8_linear(
+                        *rank.native_w8a8_gemm, in_lease, input_offset,
+                        proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
+                        rank.native_w8a8_unpacked_weights.lease(), rank.native_w8a8_activation_i8.lease(),
+                        rank.native_w8a8_activation_scales.lease(), rank.native_w8a8_accumulators.lease(),
+                        out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
+                }
                 return;
             }
             if (proj.native_bf16) {
@@ -2849,6 +2879,47 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
         }
         end_prof(impl_->last_timings.embed_ms);
 
+        const bool reuse_native_w6a8_activations =
+            config_.enable_homequant_native_w6a8 && allow_native_w6a8_act_reuse && (chunk_t > 1);
+        struct PreparedNativeW6A8Input {
+            const void* src_ptr = nullptr;
+            int m = 0;
+            int k = 0;
+            int uses = 0;
+            bool valid = false;
+        };
+        const auto prepare_native_w6a8_input = [&](int r,
+                                                   const void* in_bf16,
+                                                   cuda::BufferLease& in_lease,
+                                                   int m_rows,
+                                                   int k,
+                                                   cudaStream_t s) -> PreparedNativeW6A8Input {
+            if (!reuse_native_w6a8_activations) return {};
+            auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+            cuda::DeviceGuard guard(rank.device_id);
+            const auto input_address = reinterpret_cast<std::uintptr_t>(in_bf16);
+            const auto lease_address = reinterpret_cast<std::uintptr_t>(in_lease.data());
+            if (input_address < lease_address) throw std::invalid_argument("native W6A8 input is outside its lease");
+            const std::size_t input_offset = input_address - lease_address;
+            if (r == 0) ++impl_->last_timings.native_a8_quant_calls;
+            if (prof && r == 0) {
+                cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native shared quant start");
+                {
+                    NvtxRange nvtx("native_a8_quant");
+                    cuda::quantize_bf16_to_int8(
+                        in_lease, input_offset, rank.native_w8a8_activation_i8.lease(),
+                        rank.native_w8a8_activation_scales.lease(), m_rows, k, s);
+                }
+                cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native shared quant end");
+                impl_->last_timings.input_quant_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+            } else {
+                NvtxRange nvtx("native_a8_quant");
+                cuda::quantize_bf16_to_int8(
+                    in_lease, input_offset, rank.native_w8a8_activation_i8.lease(),
+                    rank.native_w8a8_activation_scales.lease(), m_rows, k, s);
+            }
+            return PreparedNativeW6A8Input{in_bf16, m_rows, k, 0, true};
+        };
         const auto run_linear = [&](int r,
                                     const void* in_bf16,
                                     cuda::BufferLease& in_lease,
@@ -2857,6 +2928,48 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                                     cuda::BufferLease& out_lease,
                                     int m_rows) {
             run_linear_on_stream(r, in_bf16, in_lease, proj, out_bf16, out_lease, m_rows, rank_stream(r));
+        };
+        const auto run_linear_shared = [&](int r,
+                                           PreparedNativeW6A8Input& prepared,
+                                           const void* in_bf16,
+                                           cuda::BufferLease& in_lease,
+                                           Exl3Projection& proj,
+                                           void* out_bf16,
+                                           cuda::BufferLease& out_lease,
+                                           int m_rows) {
+            if (prepared.valid && proj.native_homequant_w6a8 &&
+                prepared.src_ptr == in_bf16 && prepared.m == m_rows && prepared.k == proj.ptrs.k) {
+                auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
+                const cudaStream_t s = rank_stream(r);
+                cuda::DeviceGuard guard(rank.device_id);
+                if (r == 0 && prepared.uses > 0) ++impl_->last_timings.native_a8_quant_reused;
+                ++prepared.uses;
+                if (prof && r == 0) {
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_start, s), "prof native prequant gemm start");
+                    {
+                        NvtxRange nvtx("native_w6a8_gemm");
+                        cuda::homequant_w6a8_linear_prequantized(
+                            *rank.native_w8a8_gemm, rank.native_w8a8_activation_i8.lease(),
+                            rank.native_w8a8_activation_scales.lease(),
+                            proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
+                            rank.native_w8a8_unpacked_weights.lease(),
+                            rank.native_w8a8_accumulators.lease(),
+                            out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
+                    }
+                    cuda::cuda_check(cudaEventRecord(impl_->prof_end, s), "prof native prequant gemm end");
+                    impl_->last_timings.gemm_ms += event_elapsed_ms(impl_->prof_start, impl_->prof_end);
+                } else {
+                    cuda::homequant_w6a8_linear_prequantized(
+                        *rank.native_w8a8_gemm, rank.native_w8a8_activation_i8.lease(),
+                        rank.native_w8a8_activation_scales.lease(),
+                        proj.native_int6_packed.lease(), proj.w_scales_f32.lease(),
+                        rank.native_w8a8_unpacked_weights.lease(),
+                        rank.native_w8a8_accumulators.lease(),
+                        out_lease, m_rows, proj.ptrs.n, proj.ptrs.k, s);
+                }
+                return;
+            }
+            run_linear(r, in_bf16, in_lease, proj, out_bf16, out_lease, m_rows);
         };
         const auto run_native_rms_norm = [&](const void* input,
                                              const cuda::DeviceTensor& weight,
@@ -2939,46 +3052,48 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const cudaStream_t s = rank_stream(r);
                     cuda::DeviceGuard guard(rank.device_id);
 
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.qkv,
-                               rank.qkv.data(), rank.qkv.lease(), M);
+                    auto shared_in = prepare_native_w6a8_input(
+                        r, rank.normalized.data(), rank.normalized.lease(), M, H, s);
+                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.qkv,
+                                      rank.qkv.data(), rank.qkv.lease(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("qkv_out", rank.qkv.data(), static_cast<std::size_t>(M) * gdn_conv_local, layer, M, s);
                     }
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.z,
-                               rank.z.data(), rank.z.lease(), M);
+                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.z,
+                                      rank.z.data(), rank.z.lease(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("z_out", rank.z.data(), static_cast<std::size_t>(M) * gdn_val_local, layer, M, s);
                     }
 
-                    if (r == 0) start_prof();
-                    {
+                    if (config_.enable_homequant_native_w6a8) {
                         NvtxRange nvtx("gdn_proj_ab");
-                        if (config_.enable_homequant_native_w6a8) {
-                            run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.native_in_proj_a,
-                                       rank.a_bf16.data(), rank.a_bf16.lease(), M);
-                            run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.native_in_proj_b,
-                                       rank.b_bf16.data(), rank.b_bf16.lease(), M);
-                        } else {
-                            if (w.in_proj_a.dtype() == safetensors::DType::F16 ||
-                                w.in_proj_b.dtype() == safetensors::DType::F16) {
-                                cuda::bf16_to_f16(rank.normalized.data(), rank.input_f16.data(), Hbytes / 2, s);
-                            }
-                            const auto linear_ab = [&](const cuda::DeviceTensor& weight,
-                                                       cuda::DeviceTensor& out_f16,
-                                                       cuda::DeviceTensor& out_bf16) {
-                                if (weight.dtype() == safetensors::DType::F16) {
-                                    rank.gemm->linear_f16(rank.input_f16.data(), weight.data(), out_f16.data(),
-                                                          M, gdn_heads_local, H, s);
-                                    cuda::f16_to_bf16(out_f16.data(), out_bf16.data(),
-                                                      static_cast<std::size_t>(M) * gdn_heads_local, s);
-                                } else {
-                                    rank.gemm->linear(rank.normalized.data(), weight.data(), out_bf16.data(),
-                                                      M, gdn_heads_local, H, s);
-                                }
-                            };
-                            linear_ab(w.in_proj_a, rank.a_f16, rank.a_bf16);
-                            linear_ab(w.in_proj_b, rank.b_f16, rank.b_bf16);
+                        run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(),
+                                          w.native_in_proj_a, rank.a_bf16.data(), rank.a_bf16.lease(), M);
+                        run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(),
+                                          w.native_in_proj_b, rank.b_bf16.data(), rank.b_bf16.lease(), M);
+                    }
+                    if (r == 0) start_prof();
+                    if (!config_.enable_homequant_native_w6a8) {
+                        NvtxRange nvtx("gdn_proj_ab");
+                        if (w.in_proj_a.dtype() == safetensors::DType::F16 ||
+                            w.in_proj_b.dtype() == safetensors::DType::F16) {
+                            cuda::bf16_to_f16(rank.normalized.data(), rank.input_f16.data(), Hbytes / 2, s);
                         }
+                        const auto linear_ab = [&](const cuda::DeviceTensor& weight,
+                                                   cuda::DeviceTensor& out_f16,
+                                                   cuda::DeviceTensor& out_bf16) {
+                            if (weight.dtype() == safetensors::DType::F16) {
+                                rank.gemm->linear_f16(rank.input_f16.data(), weight.data(), out_f16.data(),
+                                                      M, gdn_heads_local, H, s);
+                                cuda::f16_to_bf16(out_f16.data(), out_bf16.data(),
+                                                  static_cast<std::size_t>(M) * gdn_heads_local, s);
+                            } else {
+                                rank.gemm->linear(rank.normalized.data(), weight.data(), out_bf16.data(),
+                                                  M, gdn_heads_local, H, s);
+                            }
+                        };
+                        linear_ab(w.in_proj_a, rank.a_f16, rank.a_bf16);
+                        linear_ab(w.in_proj_b, rank.b_f16, rank.b_bf16);
                     }
 
                     auto& conv_state = (r == 0) ? state.gdn_conv_states[gdn_index]
@@ -3052,12 +3167,14 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const cudaStream_t s = rank_stream(r);
                     cuda::DeviceGuard guard(rank.device_id);
 
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.q,
-                               rank.q_raw.data(), rank.q_raw.lease(), M);
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.k,
-                               rank.k_raw.data(), rank.k_raw.lease(), M);
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.v,
-                               rank.v_raw.data(), rank.v_raw.lease(), M);
+                    auto shared_in = prepare_native_w6a8_input(
+                        r, rank.normalized.data(), rank.normalized.lease(), M, H, s);
+                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.q,
+                                      rank.q_raw.data(), rank.q_raw.lease(), M);
+                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.k,
+                                      rank.k_raw.data(), rank.k_raw.lease(), M);
+                    run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.v,
+                                      rank.v_raw.data(), rank.v_raw.lease(), M);
 
                     if (r == 0) start_prof();
                     const auto& pos_cos = (state.rope_profile == RopeProfile::Yarn2)
@@ -3301,10 +3418,12 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 const cudaStream_t s = rank_stream(r);
                 cuda::DeviceGuard guard(rank.device_id);
 
-                run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.mlp_gate,
-                           rank.mlp_gate.data(), rank.mlp_gate.lease(), M);
-                run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.mlp_up,
-                           rank.mlp_up.data(), rank.mlp_up.lease(), M);
+                auto shared_in = prepare_native_w6a8_input(
+                    r, rank.normalized.data(), rank.normalized.lease(), M, H, s);
+                run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.mlp_gate,
+                                  rank.mlp_gate.data(), rank.mlp_gate.lease(), M);
+                run_linear_shared(r, shared_in, rank.normalized.data(), rank.normalized.lease(), w.mlp_up,
+                                  rank.mlp_up.data(), rank.mlp_up.lease(), M);
                 if (r == 0) start_prof();
                 {
                     NvtxRange nvtx("mlp_swiglu");

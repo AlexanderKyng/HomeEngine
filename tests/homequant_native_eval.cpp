@@ -41,6 +41,7 @@ struct Args {
     std::filesystem::path decode_logits_out;
     std::filesystem::path reference_logits;
     int prompt_tokens = 0;
+    int max_forward_tokens = 0;
     int generation_tokens = 32;
     bool native = false;
     bool bf16_prefill_attention = false;
@@ -58,6 +59,7 @@ Args parse_args(int argc, char** argv) {
         else if (key == "--token-file") args.token_file = value();
         else if (key == "--forced-ids") args.forced_ids_file = value();
         else if (key == "--tokens") args.prompt_tokens = std::stoi(value());
+        else if (key == "--max-forward-tokens") args.max_forward_tokens = std::stoi(value());
         else if (key == "--generation-tokens") args.generation_tokens = std::stoi(value());
         else if (key == "--logits-out") args.logits_out = value();
         else if (key == "--decode-logits-out") args.decode_logits_out = value();
@@ -67,10 +69,11 @@ Args parse_args(int argc, char** argv) {
         else throw std::invalid_argument("unknown argument: " + key);
     }
     if (args.checkpoint.empty() || (args.token_file.empty() && args.prompt_tokens <= 0) ||
-        (!args.token_file.empty() && args.prompt_tokens < 0) || args.generation_tokens < 0) {
+        (!args.token_file.empty() && args.prompt_tokens < 0) || args.max_forward_tokens < 0 ||
+        args.generation_tokens < 0) {
         throw std::invalid_argument(
             "usage: homequant_native_eval --checkpoint PATH (--tokens N | --token-file PATH) "
-            "[--native] [--generation-tokens N] [--forced-ids PATH] "
+            "[--native] [--max-forward-tokens N] [--generation-tokens N] [--forced-ids PATH] "
             "[--logits-out PATH] [--decode-logits-out PATH] [--reference-logits PATH]");
     }
     return args;
@@ -307,7 +310,9 @@ int main(int argc, char** argv) {
         config.model.linear_conv_kernel_dim = info.linear_conv_kernel_dim;
         config.model.rms_norm_eps = info.rms_norm_eps;
         config.max_seq_len = static_cast<int>(ids.size()) + args.generation_tokens + 1;
-        config.max_forward_tokens = std::min(256, config.max_seq_len);
+        config.max_forward_tokens = args.max_forward_tokens > 0
+            ? std::min(args.max_forward_tokens, config.max_seq_len)
+            : std::min(256, config.max_seq_len);
         config.enable_tp2 = true;
         config.enable_homequant_native_w6a8 = args.native;
         config.enable_stage_profiling = true;
@@ -340,8 +345,12 @@ int main(int argc, char** argv) {
                   << " PREFILL_TOKENS_PER_SECOND=" << ids.size() / prefill_elapsed.count() << '\n';
         if (args.native) {
             std::cout << "PREFILL_STAGE_MS total=" << model.last_stage_timings().total_ms
+                      << " gemm=" << model.last_stage_timings().gemm_ms
+                      << " quant=" << model.last_stage_timings().input_quant_ms
                       << " comm=" << model.last_stage_timings().nvlink_comm_ms
-                      << " native_linear_stage_breakdown=unavailable\n";
+                      << " a8_quant_calls=" << model.last_stage_timings().native_a8_quant_calls
+                      << " a8_quant_reused=" << model.last_stage_timings().native_a8_quant_reused
+                      << '\n';
         } else {
             std::cout << "PREFILL_STAGE_MS total=" << model.last_stage_timings().total_ms
                       << " gemm=" << model.last_stage_timings().gemm_ms

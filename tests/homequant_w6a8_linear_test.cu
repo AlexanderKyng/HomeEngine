@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -163,6 +164,162 @@ void run_shape(int m, int n, int k) {
     }
 }
 
+void run_shared_reuse_case(int m, int k, std::span<const int> n_list) {
+    const int max_n = *std::max_element(n_list.begin(), n_list.end());
+    const std::size_t max_weight_elements = static_cast<std::size_t>(max_n) * k;
+    const std::size_t max_packed_bytes = max_weight_elements * 3 / 4;
+    const std::size_t input_elements = static_cast<std::size_t>(m) * k;
+    const std::size_t max_output_elements = static_cast<std::size_t>(m) * max_n;
+    const std::size_t input_bytes = input_elements * sizeof(__nv_bfloat16);
+    const std::size_t activation_scale_bytes = static_cast<std::size_t>(m) * sizeof(float);
+
+    std::vector<__nv_bfloat16> input(input_elements);
+    for (std::size_t index = 0; index < input_elements; ++index) {
+        const int centered = static_cast<int>((index * 37 + index / k * 53 + 11) % 2001) - 1000;
+        input[index] = __float2bfloat16_rn(static_cast<float>(centered) * 0.001953125f);
+    }
+
+    std::vector<std::int8_t> oracle_act(input_elements);
+    std::vector<float> oracle_scales(m);
+    for (int row = 0; row < m; ++row) {
+        float max_abs = 0.0f;
+        for (int inner = 0; inner < k; ++inner) {
+            max_abs = std::max(max_abs, std::fabs(__bfloat162float(input[static_cast<std::size_t>(row) * k + inner])));
+        }
+        const float scale = max_abs == 0.0f ? 1.0f : max_abs / 127.0f;
+        oracle_scales[static_cast<std::size_t>(row)] = scale;
+        for (int inner = 0; inner < k; ++inner) {
+            const float value = __bfloat162float(input[static_cast<std::size_t>(row) * k + inner]);
+            oracle_act[static_cast<std::size_t>(row) * k + inner] = static_cast<std::int8_t>(quantize(value, scale));
+        }
+    }
+
+    homeengine::cuda::DeviceBufferPool pool(0, {
+        max_packed_bytes,
+        max_weight_elements,
+        input_bytes,
+        input_elements,
+        input_elements,
+        activation_scale_bytes,
+        activation_scale_bytes,
+        static_cast<std::size_t>(max_n) * sizeof(float),
+        max_output_elements * sizeof(std::int32_t),
+        max_output_elements * sizeof(__nv_bfloat16),
+        max_output_elements * sizeof(__nv_bfloat16),
+        32ull * 1024 * 1024,
+        input_elements,
+        static_cast<std::size_t>(k) * std::max<std::size_t>(max_n, ((max_n + 7) / 8) * 8),
+        static_cast<std::size_t>(m) * ((max_n + 31) / 32 * 32) * sizeof(std::int32_t),
+    });
+    auto packed_lease = pool.acquire(max_packed_bytes);
+    auto unpacked_lease = pool.acquire(max_weight_elements);
+    auto input_lease = pool.acquire(input_bytes);
+    auto shared_act_lease = pool.acquire(input_elements);
+    auto indep_act_lease = pool.acquire(input_elements);
+    auto shared_scales_lease = pool.acquire(activation_scale_bytes);
+    auto indep_scales_lease = pool.acquire(activation_scale_bytes);
+    auto weight_scales_lease = pool.acquire(static_cast<std::size_t>(max_n) * sizeof(float));
+    auto accumulators_lease = pool.acquire(max_output_elements * sizeof(std::int32_t));
+    auto shared_output_lease = pool.acquire(max_output_elements * sizeof(__nv_bfloat16));
+    auto indep_output_lease = pool.acquire(max_output_elements * sizeof(__nv_bfloat16));
+    auto workspace = pool.acquire(32ull * 1024 * 1024);
+    auto tensor_a = pool.acquire(input_elements);
+    auto tensor_b = pool.acquire(static_cast<std::size_t>(k) * ((max_n + 7) / 8 * 8));
+    auto tensor_c = pool.acquire(static_cast<std::size_t>(m) * ((max_n + 31) / 32 * 32) * sizeof(std::int32_t));
+
+    check(cudaMemcpy(input_lease.data(), input.data(), input_bytes, cudaMemcpyHostToDevice), "upload BF16 input");
+    homeengine::cuda::W8A8Gemm gemm(workspace, tensor_a, tensor_b, tensor_c);
+
+    homeengine::cuda::quantize_bf16_to_int8(input_lease, 0, shared_act_lease, shared_scales_lease, m, k, nullptr);
+    check(cudaDeviceSynchronize(), "synchronize shared activation quantization");
+
+    std::vector<std::int8_t> initial_act(input_elements);
+    std::vector<float> initial_scales(m);
+    check(cudaMemcpy(initial_act.data(), shared_act_lease.data(), input_elements, cudaMemcpyDeviceToHost),
+          "download initial shared activation_i8");
+    check(cudaMemcpy(initial_scales.data(), shared_scales_lease.data(), activation_scale_bytes, cudaMemcpyDeviceToHost),
+          "download initial shared activation_scales");
+    if (std::memcmp(initial_act.data(), oracle_act.data(), input_elements) != 0 ||
+        std::memcmp(initial_scales.data(), oracle_scales.data(), activation_scale_bytes) != 0) {
+        throw std::runtime_error("shared activation quantization differs from CPU oracle");
+    }
+
+    for (std::size_t proj_idx = 0; proj_idx < n_list.size(); ++proj_idx) {
+        const int n = n_list[proj_idx];
+        const std::size_t weight_elements = static_cast<std::size_t>(n) * k;
+        const std::size_t packed_bytes = weight_elements * 3 / 4;
+        const std::size_t output_elements = static_cast<std::size_t>(m) * n;
+        const std::size_t output_bytes = output_elements * sizeof(__nv_bfloat16);
+
+        std::vector<std::uint8_t> packed(packed_bytes);
+        for (std::size_t index = 0; index < weight_elements; index += 4) {
+            std::array<int, 4> codes{};
+            for (std::size_t j = 0; j < 4; ++j) {
+                codes[j] = static_cast<int>(((index + proj_idx * 19) * 13 + j * 17 + 5) % 63) - 31;
+            }
+            const auto bytes = pack(codes);
+            std::copy(bytes.begin(), bytes.end(), packed.begin() + static_cast<std::ptrdiff_t>(index * 3 / 4));
+        }
+        std::vector<float> w_scales(n);
+        for (int column = 0; column < n; ++column) {
+            w_scales[column] = 0.003125f + ((column + static_cast<int>(proj_idx) * 7) % 64) * 0.00003125f;
+        }
+        check(cudaMemcpy(packed_lease.data(), packed.data(), packed_bytes, cudaMemcpyHostToDevice), "upload INT6 weights");
+        check(cudaMemcpy(weight_scales_lease.data(), w_scales.data(), static_cast<std::size_t>(n) * sizeof(float),
+                         cudaMemcpyHostToDevice), "upload weight scales");
+
+        homeengine::cuda::homequant_w6a8_linear_prequantized(
+            gemm, shared_act_lease, shared_scales_lease, packed_lease, weight_scales_lease,
+            unpacked_lease, accumulators_lease, shared_output_lease, m, n, k, nullptr);
+
+        homeengine::cuda::homequant_w6a8_linear(
+            gemm, input_lease, packed_lease, weight_scales_lease,
+            unpacked_lease, indep_act_lease, indep_scales_lease,
+            accumulators_lease, indep_output_lease, m, n, k, nullptr);
+        check(cudaDeviceSynchronize(), "synchronize shared vs independent projection");
+
+        std::vector<__nv_bfloat16> shared_out(output_elements);
+        std::vector<__nv_bfloat16> indep_out(output_elements);
+        check(cudaMemcpy(shared_out.data(), shared_output_lease.data(), output_bytes, cudaMemcpyDeviceToHost),
+              "download shared output");
+        check(cudaMemcpy(indep_out.data(), indep_output_lease.data(), output_bytes, cudaMemcpyDeviceToHost),
+              "download independent output");
+        if (std::memcmp(shared_out.data(), indep_out.data(), output_bytes) != 0) {
+            throw std::runtime_error("prequantized shared output differs from independent linear for N=" +
+                                     std::to_string(n));
+        }
+
+        for (int row = 0; row < m; ++row) {
+            const float activation_scale = oracle_scales[static_cast<std::size_t>(row)];
+            for (int column = 0; column < n; ++column) {
+                std::int32_t accumulator = 0;
+                for (int inner = 0; inner < k; ++inner) {
+                    const auto qx = static_cast<int>(oracle_act[static_cast<std::size_t>(row) * k + inner]);
+                    const auto qw = unpack_code(packed.data(), static_cast<std::size_t>(column) * k + inner);
+                    accumulator += qx * qw;
+                }
+                const __nv_bfloat16 exp = __float2bfloat16_rn(
+                    (static_cast<float>(accumulator) * activation_scale) * w_scales[static_cast<std::size_t>(column)]);
+                if (std::memcmp(&shared_out[static_cast<std::size_t>(row) * n + column], &exp, sizeof(__nv_bfloat16)) != 0) {
+                    throw std::runtime_error("prequantized shared output differs from CPU oracle for N=" +
+                                             std::to_string(n));
+                }
+            }
+        }
+    }
+
+    std::vector<std::int8_t> final_act(input_elements);
+    std::vector<float> final_scales(m);
+    check(cudaMemcpy(final_act.data(), shared_act_lease.data(), input_elements, cudaMemcpyDeviceToHost),
+          "download final shared activation_i8");
+    check(cudaMemcpy(final_scales.data(), shared_scales_lease.data(), activation_scale_bytes, cudaMemcpyDeviceToHost),
+          "download final shared activation_scales");
+    if (std::memcmp(initial_act.data(), final_act.data(), input_elements) != 0 ||
+        std::memcmp(initial_scales.data(), final_scales.data(), activation_scale_bytes) != 0) {
+        throw std::runtime_error("shared activation_i8 or activation_scales mutated across prequantized calls");
+    }
+}
+
 void run() {
     int device_count = 0;
     check(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
@@ -185,6 +342,15 @@ void run() {
     for (const auto& c : cases) {
         run_shape(c.m, c.n, c.k);
     }
+
+    const std::array<int, 2> mlp_ns{8704, 8704};
+    const std::array<int, 3> attn_ns{6144, 512, 512};
+    const std::array<int, 4> gdn_ns{5120, 3072, 24, 24};
+    const std::array<int, 2> small_ns{48, 32};
+    run_shared_reuse_case(32, 5120, mlp_ns);
+    run_shared_reuse_case(32, 5120, attn_ns);
+    run_shared_reuse_case(32, 5120, gdn_ns);
+    run_shared_reuse_case(1, 64, small_ns);
 }
 
 }  // namespace

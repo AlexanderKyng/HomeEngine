@@ -429,7 +429,12 @@ void print_stage_breakdown(const char* label,
                   << ",attn_gdn_ms=" << s.attn_gdn_ms << "(" << (100.0 * s.attn_gdn_ms / denom) << "%)"
                   << ",nvlink_comm_ms=" << s.nvlink_comm_ms << "(" << (100.0 * s.nvlink_comm_ms / denom) << "%)"
                   << ",other_ms=" << (s.other_ms + s.embed_ms)
-                  << "(" << (100.0 * (s.other_ms + s.embed_ms) / denom) << "%)\n";
+                  << "(" << (100.0 * (s.other_ms + s.embed_ms) / denom) << "%)";
+        if (s.native_a8_quant_calls > 0 || s.native_a8_quant_reused > 0) {
+            std::cout << ",a8_quant_calls=" << s.native_a8_quant_calls
+                      << ",a8_quant_reused=" << s.native_a8_quant_reused;
+        }
+        std::cout << '\n';
     };
 
     // Prefill T=2048

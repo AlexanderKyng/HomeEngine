@@ -240,13 +240,189 @@ void run_bench(int device) {
     cudaStreamDestroy(stream);
 }
 
+void run_act_reuse_bench(int device) {
+    check(cudaSetDevice(device), "cudaSetDevice");
+    check(cudaFree(nullptr), "init CUDA context");
+    cudaDeviceProp props{};
+    check(cudaGetDeviceProperties(&props, device), "cudaGetDeviceProperties");
+
+    constexpr int m = 2048;
+    constexpr int k = 5120;
+    constexpr int max_n = 8704;
+    constexpr int warmups = 7;
+    constexpr int iterations = 31;
+    constexpr std::size_t workspace_bytes = 32ull * 1024ull * 1024ull;
+
+    const std::size_t max_weight_elements = static_cast<std::size_t>(max_n) * k;
+    const std::size_t max_packed_bytes = max_weight_elements * 3 / 4;
+    const std::size_t input_elements = static_cast<std::size_t>(m) * k;
+    const std::size_t max_output_elements = static_cast<std::size_t>(m) * max_n;
+
+    homeengine::cuda::DeviceBufferPool pool(device, {
+        max_packed_bytes,
+        max_weight_elements,
+        input_elements * sizeof(__nv_bfloat16),
+        input_elements,
+        static_cast<std::size_t>(m) * sizeof(float),
+        static_cast<std::size_t>(max_n) * sizeof(float),
+        max_output_elements * sizeof(std::int32_t),
+        max_output_elements * sizeof(__nv_bfloat16),
+        max_output_elements * sizeof(__nv_bfloat16),
+        workspace_bytes,
+        input_elements,
+        max_weight_elements,
+        static_cast<std::size_t>(m) * ((max_n + 31) / 32 * 32) * sizeof(std::int32_t),
+    });
+
+    auto packed_lease = pool.acquire(max_packed_bytes);
+    auto unpacked_direct = pool.acquire(max_weight_elements);
+    auto input_bf16 = pool.acquire(input_elements * sizeof(__nv_bfloat16));
+    auto act_i8 = pool.acquire(input_elements);
+    auto act_scales = pool.acquire(static_cast<std::size_t>(m) * sizeof(float));
+    auto weight_scales = pool.acquire(static_cast<std::size_t>(max_n) * sizeof(float));
+    auto accum_i32 = pool.acquire(max_output_elements * sizeof(std::int32_t));
+    auto output_indep = pool.acquire(max_output_elements * sizeof(__nv_bfloat16));
+    auto output_reused = pool.acquire(max_output_elements * sizeof(__nv_bfloat16));
+    auto workspace = pool.acquire(workspace_bytes);
+    auto tensor_a = pool.acquire(input_elements);
+    auto tensor_b = pool.acquire(max_weight_elements);
+    auto tensor_c = pool.acquire(static_cast<std::size_t>(m) * ((max_n + 31) / 32 * 32) * sizeof(std::int32_t));
+
+    std::mt19937 rng(20261125);
+    std::uniform_int_distribution<int> code_dist(-31, 31);
+    std::uniform_real_distribution<float> scale_dist(0.001f, 0.02f);
+    std::uniform_real_distribution<float> act_dist(-1.5f, 1.5f);
+
+    std::vector<std::uint8_t> h_packed(max_packed_bytes);
+    for (std::size_t idx = 0; idx < max_weight_elements; idx += 4) {
+        const auto bytes = pack4({code_dist(rng), code_dist(rng), code_dist(rng), code_dist(rng)});
+        std::copy(bytes.begin(), bytes.end(), h_packed.begin() + static_cast<std::ptrdiff_t>(idx * 3 / 4));
+    }
+    std::vector<float> h_scales(max_n);
+    for (int i = 0; i < max_n; ++i) h_scales[static_cast<std::size_t>(i)] = scale_dist(rng);
+    std::vector<__nv_bfloat16> h_input(input_elements);
+    for (std::size_t i = 0; i < input_elements; ++i) h_input[i] = __float2bfloat16_rn(act_dist(rng));
+
+    check(cudaMemcpy(packed_lease.data(), h_packed.data(), max_packed_bytes, cudaMemcpyHostToDevice), "upload packed");
+    check(cudaMemcpy(weight_scales.data(), h_scales.data(), static_cast<std::size_t>(max_n) * sizeof(float), cudaMemcpyHostToDevice), "upload scales");
+    check(cudaMemcpy(input_bf16.data(), h_input.data(), input_elements * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload input");
+
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreate(&stream), "create stream");
+    homeengine::cuda::W8A8Gemm gemm(workspace, tensor_a, tensor_b, tensor_c);
+
+    std::cout << "ACT_REUSE_BENCH DEVICE=" << props.name << " M=" << m << " K=" << k
+              << " warmups=" << warmups << " samples=" << iterations << '\n';
+    std::cout << std::fixed << std::setprecision(2);
+
+    const auto act_quant = benchmark_op(stream, warmups, iterations, [&]() {
+        homeengine::cuda::quantize_bf16_to_int8(input_bf16, 0, act_i8, act_scales, m, k, stream);
+    });
+    std::cout << "STANDALONE_ACT_QUANT_US=" << act_quant.median_us
+              << " [" << act_quant.p10_us << "," << act_quant.p90_us << "]\n";
+
+    struct GroupSpec {
+        const char* name;
+        std::vector<int> ns;
+    };
+    const std::array<GroupSpec, 3> groups{{
+        {"mlp_gate_up", {8704, 8704}},
+        {"attn_qkv", {6144, 512, 512}},
+        {"gdn_qkv_z_ab", {5120, 3072, 24, 24}},
+    }};
+
+    for (const auto& g : groups) {
+        // Bit-exact verification across every projection in the group.
+        homeengine::cuda::quantize_bf16_to_int8(input_bf16, 0, act_i8, act_scales, m, k, stream);
+        for (const int n : g.ns) {
+            homeengine::cuda::homequant_w6a8_linear_prequantized(
+                gemm, act_i8, act_scales, packed_lease, weight_scales,
+                unpacked_direct, accum_i32, output_reused, m, n, k, stream);
+            homeengine::cuda::homequant_w6a8_linear(
+                gemm, input_bf16, packed_lease, weight_scales,
+                unpacked_direct, act_i8, act_scales, accum_i32, output_indep, m, n, k, stream);
+            check(cudaStreamSynchronize(stream), "sync group parity");
+            const std::size_t out_count = static_cast<std::size_t>(m) * n;
+            std::vector<std::uint16_t> out_r(out_count);
+            std::vector<std::uint16_t> out_i(out_count);
+            check(cudaMemcpy(out_r.data(), output_reused.data(), out_count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "download reused");
+            check(cudaMemcpy(out_i.data(), output_indep.data(), out_count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "download indep");
+            if (out_r != out_i) {
+                throw std::runtime_error(std::string("BF16 parity mismatch in group ") + g.name + " N=" + std::to_string(n));
+            }
+            homeengine::cuda::quantize_bf16_to_int8(input_bf16, 0, act_i8, act_scales, m, k, stream);
+        }
+
+        auto run_old = [&]() {
+            for (const int n : g.ns) {
+                homeengine::cuda::homequant_w6a8_linear(
+                    gemm, input_bf16, packed_lease, weight_scales,
+                    unpacked_direct, act_i8, act_scales, accum_i32, output_indep, m, n, k, stream);
+            }
+        };
+        auto run_new = [&]() {
+            homeengine::cuda::quantize_bf16_to_int8(input_bf16, 0, act_i8, act_scales, m, k, stream);
+            for (const int n : g.ns) {
+                homeengine::cuda::homequant_w6a8_linear_prequantized(
+                    gemm, act_i8, act_scales, packed_lease, weight_scales,
+                    unpacked_direct, accum_i32, output_reused, m, n, k, stream);
+            }
+        };
+
+        for (int i = 0; i < warmups; ++i) {
+            run_old();
+            run_new();
+        }
+        check(cudaStreamSynchronize(stream), "sync group warmup");
+
+        std::vector<float> old_samples;
+        std::vector<float> new_samples;
+        old_samples.reserve(iterations);
+        new_samples.reserve(iterations);
+        for (int i = 0; i < iterations; ++i) {
+            if ((i & 1) == 0) {
+                old_samples.push_back(time_one(stream, run_old));
+                new_samples.push_back(time_one(stream, run_new));
+            } else {
+                new_samples.push_back(time_one(stream, run_new));
+                old_samples.push_back(time_one(stream, run_old));
+            }
+        }
+        const auto old_stats = summarize(old_samples);
+        const auto new_stats = summarize(new_samples);
+
+        const double saved_us = old_stats.median_us - new_stats.median_us;
+        const double expected_saved_us = static_cast<double>(g.ns.size() - 1) * act_quant.median_us;
+        const double overhead_us = expected_saved_us - saved_us;
+        std::cout << "GROUP=" << g.name
+                  << " projs=" << g.ns.size()
+                  << " parity=EXACT"
+                  << " old_us=" << old_stats.median_us << " [" << old_stats.p10_us << "," << old_stats.p90_us << "]"
+                  << " new_us=" << new_stats.median_us << " [" << new_stats.p10_us << "," << new_stats.p90_us << "]"
+                  << " saved_us=" << saved_us
+                  << " expected_quant_saved_us=" << expected_saved_us
+                  << " reuse_overhead_us=" << overhead_us << '\n';
+    }
+
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         int device = 0;
-        if (argc == 2) device = std::stoi(argv[1]);
-        run_bench(device);
+        bool act_reuse = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--act-reuse") act_reuse = true;
+            else device = std::stoi(arg);
+        }
+        if (act_reuse) {
+            run_act_reuse_bench(device);
+        } else {
+            run_bench(device);
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "HOMEQUANT_W6A8_UNPACK_BENCH_FAIL: " << error.what() << '\n';

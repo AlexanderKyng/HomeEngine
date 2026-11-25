@@ -39,4 +39,21 @@ void homequant_w6a8_linear(W8A8Gemm& gemm,
                            int k,
                            cudaStream_t stream);
 
+// Enqueues one HomeQuant INT6 x pre-quantized INT8 linear projection.
+// `activation_i8` [M,K] and `activation_scales` [M] must already contain
+// the output of quantize_bf16_to_int8() for the input BF16 tensor and are
+// read-only across calls so they may be reused by multiple projections.
+void homequant_w6a8_linear_prequantized(W8A8Gemm& gemm,
+                                        BufferLease& activation_i8,
+                                        BufferLease& activation_scales,
+                                        BufferLease& packed_weights,
+                                        BufferLease& weight_scales,
+                                        BufferLease& unpacked_weights_i8,
+                                        BufferLease& accumulators_i32,
+                                        BufferLease& output_bf16,
+                                        int m,
+                                        int n,
+                                        int k,
+                                        cudaStream_t stream);
+
 }  // namespace homeengine::cuda
