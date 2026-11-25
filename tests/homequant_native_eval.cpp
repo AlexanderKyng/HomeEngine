@@ -43,6 +43,7 @@ struct Args {
     int prompt_tokens = 0;
     int generation_tokens = 32;
     bool native = false;
+    bool bf16_prefill_attention = false;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -62,6 +63,7 @@ Args parse_args(int argc, char** argv) {
         else if (key == "--decode-logits-out") args.decode_logits_out = value();
         else if (key == "--reference-logits") args.reference_logits = value();
         else if (key == "--native") args.native = true;
+        else if (key == "--bf16-prefill-attention") args.bf16_prefill_attention = true;
         else throw std::invalid_argument("unknown argument: " + key);
     }
     if (args.checkpoint.empty() || (args.token_file.empty() && args.prompt_tokens <= 0) ||
@@ -309,6 +311,10 @@ int main(int argc, char** argv) {
         config.enable_tp2 = true;
         config.enable_homequant_native_w6a8 = args.native;
         config.enable_stage_profiling = true;
+        if (args.bf16_prefill_attention) {
+            config.enable_sage_sm86_prefill = true;
+            config.prefill_attention_backend = runtime::PrefillAttentionBackend::FlashAttn2Bf16;
+        }
 
         runtime::Qwen35DenseTextModel model(std::move(config));
         const auto load_begin = std::chrono::steady_clock::now();
