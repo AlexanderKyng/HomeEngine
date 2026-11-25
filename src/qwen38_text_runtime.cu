@@ -75,14 +75,20 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.max_kv_sequences = config_.max_kv_sequences;
         model_config.enable_w6a8_otf = config_.enable_w6a8_otf;
         model_config.force_w6a8_opt3a_prefill = config_.force_w6a8_opt3a_prefill;
-        model_config.enable_w6a8_temp_i8_prefill =
-            config_.enable_w6a8_otf && config_.enable_tp2 &&
-            !config_.force_w6a8_opt3a_prefill &&
-            config_.max_context <= 32768 && config_.max_forward_tokens >= 1024 &&
-            config_.kv_cache_backend == KvCacheBackend::ContiguousBf16 &&
-            !config_.enable_paged_int8_kv && config_.rope_profile == RopeProfile::Native &&
-            !config_.enable_concurrent_rope_profiles &&
-            config_.prefill_attention_backend != PrefillAttentionBackend::FlashAttn2Bf16;
+        model_config.enable_w6a8_temp_i8_prefill = w6a8_temp_i8_model_eligible(W6A8TempI8ModelQuery{
+            .enable_w6a8_otf = config_.enable_w6a8_otf,
+            .force_w6a8_opt3a_prefill = config_.force_w6a8_opt3a_prefill,
+            .enable_tp2 = config_.enable_tp2,
+            .contiguous_bf16_kv = (config_.kv_cache_backend == KvCacheBackend::ContiguousBf16 &&
+                                   !config_.enable_paged_int8_kv),
+            .native_rope_only = (config_.rope_profile == RopeProfile::Native &&
+                                 !config_.enable_concurrent_rope_profiles),
+            .allow_sage_int8_prefill =
+                (config_.prefill_attention_backend != PrefillAttentionBackend::FlashAttn2Bf16),
+            .enable_prefill_cuda_graph = false,
+            .max_context_tokens = config_.max_context,
+            .max_forward_tokens = config_.max_forward_tokens,
+        });
         model_config.enable_tp2 = config_.enable_tp2;
         model_config.rope_profile = config_.rope_profile;
         model_config.enable_concurrent_rope_profiles = config_.enable_concurrent_rope_profiles;

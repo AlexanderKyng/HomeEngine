@@ -529,12 +529,21 @@ int main(int argc, char** argv) {
         if (w6a8_auto_dispatch) {
             auto cfg = make_base_config(checkpoint, 32768, 2048, 16, true, true);
             cfg.prefill_attention_backend = runtime::PrefillAttentionBackend::SageInt8;
-            cfg.enable_w6a8_temp_i8_prefill = cfg.enable_w6a8_otf && cfg.enable_tp2 &&
-                cfg.max_seq_len <= 32768 && cfg.max_forward_tokens >= 1024 &&
-                cfg.kv_cache_backend == runtime::KvCacheBackend::ContiguousBf16 &&
-                !cfg.enable_paged_int8_kv && cfg.rope_profile == runtime::RopeProfile::Native &&
-                !cfg.enable_concurrent_rope_profiles &&
-                cfg.prefill_attention_backend != runtime::PrefillAttentionBackend::FlashAttn2Bf16;
+            cfg.enable_w6a8_temp_i8_prefill = runtime::w6a8_temp_i8_model_eligible(
+                runtime::W6A8TempI8ModelQuery{
+                    .enable_w6a8_otf = cfg.enable_w6a8_otf,
+                    .force_w6a8_opt3a_prefill = cfg.force_w6a8_opt3a_prefill,
+                    .enable_tp2 = cfg.enable_tp2,
+                    .contiguous_bf16_kv = (cfg.kv_cache_backend == runtime::KvCacheBackend::ContiguousBf16 &&
+                                           !cfg.enable_paged_int8_kv),
+                    .native_rope_only = (cfg.rope_profile == runtime::RopeProfile::Native &&
+                                         !cfg.enable_concurrent_rope_profiles),
+                    .allow_sage_int8_prefill =
+                        (cfg.prefill_attention_backend != runtime::PrefillAttentionBackend::FlashAttn2Bf16),
+                    .enable_prefill_cuda_graph = cfg.enable_prefill_cuda_graph,
+                    .max_context_tokens = cfg.max_seq_len,
+                    .max_forward_tokens = cfg.max_forward_tokens,
+                });
             runtime::Qwen35DenseTextModel model(std::move(cfg));
             model.load();
             std::cout << "AUTO_DISPATCH temp_i8=" << model.config().enable_w6a8_temp_i8_prefill

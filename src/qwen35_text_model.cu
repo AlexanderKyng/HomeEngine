@@ -1024,7 +1024,8 @@ PrefillGraphKey build_prefill_graph_key(const Qwen35DenseTextModelConfig& cfg,
     key.sage_int8_k_smooth_mode = cfg.sage_int8_k_smooth_mode;
     key.enable_tp2 = cfg.enable_tp2;
     key.enable_w6a8_otf = cfg.enable_w6a8_otf;
-    key.enable_w6a8_temp_i8_prefill = cfg.enable_w6a8_temp_i8_prefill && (chunk_tokens >= 1024);
+    // Captured prefill graphs always execute opt3a (never temp_i8).
+    key.enable_w6a8_temp_i8_prefill = false;
     return key;
 }
 
@@ -1538,12 +1539,19 @@ void Qwen35DenseTextModel::load() {
         max_temp_w_bytes = std::max(max_temp_w_bytes, static_cast<std::size_t>(sk) * static_cast<std::size_t>(sn));
         max_layer_n = std::max(max_layer_n, sn);
     }
-    const bool alloc_temp_i8 = config_.enable_w6a8_otf && config_.enable_w6a8_temp_i8_prefill &&
-        !config_.force_w6a8_opt3a_prefill && config_.enable_tp2 &&
-        config_.kv_cache_backend == KvCacheBackend::ContiguousBf16 && !config_.enable_paged_int8_kv &&
-        config_.rope_profile == RopeProfile::Native &&
-        !config_.enable_prefill_cuda_graph && impl_->resolved_sage_int8_prefill &&
-        config_.max_seq_len <= 32768 && M_int >= 1024;
+    const bool alloc_temp_i8 =
+        config_.enable_w6a8_temp_i8_prefill &&
+        w6a8_temp_i8_model_eligible(W6A8TempI8ModelQuery{
+            .enable_w6a8_otf = config_.enable_w6a8_otf,
+            .force_w6a8_opt3a_prefill = config_.force_w6a8_opt3a_prefill,
+            .enable_tp2 = config_.enable_tp2,
+            .contiguous_bf16_kv = (impl_->resolved_kv_backend == KvCacheBackend::ContiguousBf16),
+            .native_rope_only = (config_.rope_profile == RopeProfile::Native),
+            .allow_sage_int8_prefill = impl_->resolved_sage_int8_prefill,
+            .enable_prefill_cuda_graph = config_.enable_prefill_cuda_graph,
+            .max_context_tokens = config_.max_seq_len,
+            .max_forward_tokens = M_int,
+        });
 
     std::size_t split_f32_elems = 0;
     std::size_t split_i32_elems = 0;
@@ -1662,6 +1670,7 @@ void Qwen35DenseTextModel::load() {
                         temp_rank.w6a8_temp_i8_pool.reset();
                     }
                     config_.enable_w6a8_temp_i8_prefill = false;
+                    break;
                 }
             }
         } else {
@@ -2204,26 +2213,31 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
             }
         };
 
+        const bool chunk_temp_i8_eligible = w6a8_temp_i8_chunk_eligible(W6A8TempI8ChunkQuery{
+            .enable_w6a8_temp_i8_prefill = config_.enable_w6a8_temp_i8_prefill,
+            .force_w6a8_opt3a_prefill = config_.force_w6a8_opt3a_prefill,
+            .enable_tp2 = config_.enable_tp2,
+            .contiguous_bf16_kv = (impl_->resolved_kv_backend == KvCacheBackend::ContiguousBf16),
+            .native_rope_state = (state.rope_profile == RopeProfile::Native),
+            .resolved_sage_int8_prefill = impl_->resolved_sage_int8_prefill,
+            .enable_prefill_cuda_graph = config_.enable_prefill_cuda_graph,
+            .request_context_tokens = request_context_tokens,
+            .past_context_tokens = state.sequence_length,
+            .chunk_tokens = chunk_t,
+            .m_rows = M,
+        });
+
         const auto run_linear_on_stream = [&](int r,
                                               const void* in_bf16,
-                                              cuda::BufferLease& in_lease,
                                               Exl3Projection& proj,
                                               void* out_bf16,
-                                              cuda::BufferLease& out_lease,
                                               int m_rows,
                                               cudaStream_t s) {
             auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
             cuda::DeviceGuard guard(rank.device_id);
             if (config_.enable_w6a8_otf) {
                 const bool use_temp_i8 =
-                    config_.enable_w6a8_temp_i8_prefill &&
-                    !config_.force_w6a8_opt3a_prefill &&
-                    config_.enable_tp2 && state.rope_profile == RopeProfile::Native &&
-                    !config_.enable_prefill_cuda_graph &&
-                    impl_->resolved_kv_backend == KvCacheBackend::ContiguousBf16 &&
-                    impl_->resolved_sage_int8_prefill &&
-                    w6a8_temp_i8_chunk_length_eligible(
-                        request_context_tokens, state.sequence_length, chunk_t, m_rows) &&
+                    chunk_temp_i8_eligible &&
                     rank.w6a8_temp_i8_ctx &&
                     cuda::Exl3W6A8TempI8Context::is_supported(
                         proj.ptrs, m_rows,
@@ -2347,8 +2361,8 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                        static_cast<std::size_t>(row_off) * H;
             };
             if (!config_.enable_tp2) {
-                run_linear_on_stream(0, get_logits_src(0, 0), r0.normalized.lease(), r0.lm_head,
-                                     dst_logits_bf16, r0.branch.lease(), logit_rows, rank_stream(0));
+                run_linear_on_stream(0, get_logits_src(0, 0), r0.lm_head,
+                                     dst_logits_bf16, logit_rows, rank_stream(0));
             } else {
                 const int gather_cap = impl_->max_gather_tokens;
                 auto* dst_base = static_cast<std::uint16_t*>(dst_logits_bf16);
@@ -2356,9 +2370,8 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const int cnt = std::min(gather_cap, logit_rows - off);
                     for (int r = 0; r < 2; ++r) {
                         auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
-                        auto& input = pack_batched_last ? rank.x : rank.normalized;
-                        run_linear_on_stream(r, get_logits_src(r, off), input.lease(), rank.lm_head,
-                                             rank.lm_head_logits_shard.data(), rank.lm_head_logits_shard.lease(),
+                        run_linear_on_stream(r, get_logits_src(r, off), rank.lm_head,
+                                             rank.lm_head_logits_shard.data(),
                                              cnt, rank_stream(r));
                     }
                     start_prof();
@@ -2449,12 +2462,10 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
 
         const auto run_linear = [&](int r,
                                     const void* in_bf16,
-                                    cuda::BufferLease& in_lease,
                                     Exl3Projection& proj,
                                     void* out_bf16,
-                                    cuda::BufferLease& out_lease,
                                     int m_rows) {
-            run_linear_on_stream(r, in_bf16, in_lease, proj, out_bf16, out_lease, m_rows, rank_stream(r));
+            run_linear_on_stream(r, in_bf16, proj, out_bf16, m_rows, rank_stream(r));
         };
 
         std::array<LayerWeights, 2> streamed_layers;
@@ -2518,13 +2529,11 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const cudaStream_t s = rank_stream(r);
                     cuda::DeviceGuard guard(rank.device_id);
 
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.qkv,
-                               rank.qkv.data(), rank.qkv.lease(), M);
+                    run_linear(r, rank.normalized.data(), w.qkv, rank.qkv.data(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("qkv_out", rank.qkv.data(), static_cast<std::size_t>(M) * gdn_conv_local, layer, M, s);
                     }
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.z,
-                               rank.z.data(), rank.z.lease(), M);
+                    run_linear(r, rank.normalized.data(), w.z, rank.z.data(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("z_out", rank.z.data(), static_cast<std::size_t>(M) * gdn_val_local, layer, M, s);
                     }
@@ -2609,8 +2618,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     recurrent_state.record_use(s);
                     if (prof && r == 0) end_prof(impl_->last_timings.attn_gdn_ms);
 
-                    run_linear(r, rank.gated.data(), rank.gated.lease(), w.gdn_out,
-                               rank.branch.data(), rank.branch.lease(), M);
+                    run_linear(r, rank.gated.data(), w.gdn_out, rank.branch.data(), M);
                     if (layer == 0 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("gated_in", rank.gated.data(), static_cast<std::size_t>(M) * gdn_val_local, layer, M, s);
                     }
@@ -2624,12 +2632,9 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     const cudaStream_t s = rank_stream(r);
                     cuda::DeviceGuard guard(rank.device_id);
 
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.q,
-                               rank.q_raw.data(), rank.q_raw.lease(), M);
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.k,
-                               rank.k_raw.data(), rank.k_raw.lease(), M);
-                    run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.v,
-                               rank.v_raw.data(), rank.v_raw.lease(), M);
+                    run_linear(r, rank.normalized.data(), w.q, rank.q_raw.data(), M);
+                    run_linear(r, rank.normalized.data(), w.k, rank.k_raw.data(), M);
+                    run_linear(r, rank.normalized.data(), w.v, rank.v_raw.data(), M);
 
                     if (r == 0) start_prof();
                     const auto& pos_cos = (state.rope_profile == RopeProfile::Yarn2)
@@ -2815,8 +2820,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                     }
                     if (prof && r == 0) end_prof(impl_->last_timings.attn_gdn_ms);
 
-                    run_linear(r, rank.attn_out.data(), rank.attn_out.lease(), w.attn_out,
-                               rank.branch.data(), rank.branch.lease(), M);
+                    run_linear(r, rank.attn_out.data(), w.attn_out, rank.branch.data(), M);
                     if (layer == 3 && r == 0 && !config_.enable_tp2) {
                         dump_bf16_if_env("attn_out_in", rank.attn_out.data(), static_cast<std::size_t>(M) * 24 * 256, layer, M, s);
                     }
@@ -2858,10 +2862,8 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 const cudaStream_t s = rank_stream(r);
                 cuda::DeviceGuard guard(rank.device_id);
 
-                run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.mlp_gate,
-                           rank.mlp_gate.data(), rank.mlp_gate.lease(), M);
-                run_linear(r, rank.normalized.data(), rank.normalized.lease(), w.mlp_up,
-                           rank.mlp_up.data(), rank.mlp_up.lease(), M);
+                run_linear(r, rank.normalized.data(), w.mlp_gate, rank.mlp_gate.data(), M);
+                run_linear(r, rank.normalized.data(), w.mlp_up, rank.mlp_up.data(), M);
                 if (r == 0) start_prof();
                 {
                     NvtxRange nvtx("mlp_swiglu");
@@ -2872,8 +2874,7 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
                 if (layer == 0 && r == 0 && !config_.enable_tp2) {
                     dump_bf16_if_env("mlp_mid_in", rank.mlp_mid.data(), static_cast<std::size_t>(M) * local_I, layer, M, s);
                 }
-                run_linear(r, rank.mlp_mid.data(), rank.mlp_mid.lease(), w.mlp_down,
-                           rank.branch.data(), rank.branch.lease(), M);
+                run_linear(r, rank.mlp_mid.data(), w.mlp_down, rank.branch.data(), M);
             }
 
             if (config_.enable_tp2) {
