@@ -16,6 +16,14 @@ void homequant_int6_to_int8(BufferLease& packed,
                             int k,
                             cudaStream_t stream);
 
+// Same unpacking, with the result stored row-major [K,N] for consumers that
+// accept the conventional unprepared GEMM weight layout.
+void homequant_int6_to_int8_kn(BufferLease& packed,
+                               BufferLease& unpacked,
+                               int n,
+                               int k,
+                               cudaStream_t stream);
+
 // Host reference for tests and checkpoint inspection. The result is row-major [N,K].
 void homequant_int6_to_int8_reference(std::span<const std::uint8_t> packed,
                                       std::span<std::int8_t> unpacked,

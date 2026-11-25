@@ -1,0 +1,163 @@
+#include "homeengine/homequant_w6a8_linear.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void check(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+std::array<std::uint8_t, 3> pack(std::array<int, 4> values) {
+    const auto a = static_cast<std::uint8_t>(values[0] & 0x3f);
+    const auto b = static_cast<std::uint8_t>(values[1] & 0x3f);
+    const auto c = static_cast<std::uint8_t>(values[2] & 0x3f);
+    const auto d = static_cast<std::uint8_t>(values[3] & 0x3f);
+    return {static_cast<std::uint8_t>(a | (b << 6)),
+            static_cast<std::uint8_t>((b >> 2) | (c << 4)),
+            static_cast<std::uint8_t>((c >> 4) | (d << 2))};
+}
+
+int unpack_code(const std::uint8_t* packed, std::size_t index) {
+    const std::size_t group = index / 4;
+    const int offset = static_cast<int>(index % 4);
+    const auto b0 = packed[group * 3];
+    const auto b1 = packed[group * 3 + 1];
+    const auto b2 = packed[group * 3 + 2];
+    std::uint8_t code = 0;
+    switch (offset) {
+        case 0: code = b0 & 0x3fu; break;
+        case 1: code = static_cast<std::uint8_t>((b0 >> 6) | ((b1 & 0x0fu) << 2)); break;
+        case 2: code = static_cast<std::uint8_t>((b1 >> 4) | ((b2 & 0x03u) << 4)); break;
+        default: code = b2 >> 2; break;
+    }
+    return (code & 0x20u) ? static_cast<int>(code) - 64 : code;
+}
+
+int quantize(float value, float scale) {
+    const float rounded = std::nearbyint(value / scale);
+    return std::clamp(static_cast<int>(rounded), -127, 127);
+}
+
+void run() {
+    constexpr int m = 3;
+    constexpr int n = 48;
+    constexpr int k = 64;
+    const std::size_t weight_elements = static_cast<std::size_t>(n) * k;
+    const std::size_t input_elements = static_cast<std::size_t>(m) * k;
+    const std::size_t output_elements = static_cast<std::size_t>(m) * n;
+    const std::size_t packed_bytes = weight_elements * 3 / 4;
+    const std::size_t weight_bytes = weight_elements;
+    const std::size_t input_bytes = input_elements * sizeof(__nv_bfloat16);
+    const std::size_t output_bytes = output_elements * sizeof(__nv_bfloat16);
+    const std::size_t accum_bytes = output_elements * sizeof(std::int32_t);
+    const std::size_t activation_bytes = input_elements;
+    const std::size_t activation_scale_bytes = m * sizeof(float);
+    const std::size_t weight_scale_bytes = n * sizeof(float);
+
+    std::vector<std::uint8_t> packed(packed_bytes);
+    for (std::size_t index = 0; index < weight_elements; index += 4) {
+        std::array<int, 4> codes{};
+        for (std::size_t j = 0; j < 4; ++j) {
+            codes[j] = static_cast<int>((index * 13 + j * 17 + 5) % 63) - 31;
+        }
+        const auto bytes = pack(codes);
+        std::copy(bytes.begin(), bytes.end(), packed.begin() + static_cast<std::ptrdiff_t>(index * 3 / 4));
+    }
+
+    std::vector<float> scales(n);
+    for (int column = 0; column < n; ++column) scales[column] = 0.003125f + column * 0.00003125f;
+    std::vector<__nv_bfloat16> input(input_elements);
+    for (std::size_t index = 0; index < input_elements; ++index) {
+        const int centered = static_cast<int>((index * 29 + index / k * 43) % 2001) - 1000;
+        input[index] = __float2bfloat16_rn(static_cast<float>(centered) * 0.001953125f);
+    }
+
+    std::vector<__nv_bfloat16> expected(output_elements);
+    for (int row = 0; row < m; ++row) {
+        float max_abs = 0.0f;
+        for (int inner = 0; inner < k; ++inner) {
+            max_abs = std::max(max_abs, std::fabs(__bfloat162float(input[static_cast<std::size_t>(row) * k + inner])));
+        }
+        const float activation_scale = max_abs == 0.0f ? 1.0f : max_abs / 127.0f;
+        for (int column = 0; column < n; ++column) {
+            std::int32_t accumulator = 0;
+            for (int inner = 0; inner < k; ++inner) {
+                const float value = __bfloat162float(input[static_cast<std::size_t>(row) * k + inner]);
+                const auto qx = quantize(value, activation_scale);
+                const auto qw = unpack_code(packed.data(), static_cast<std::size_t>(column) * k + inner);
+                accumulator += qx * qw;
+            }
+            const float result = (static_cast<float>(accumulator) * activation_scale) * scales[column];
+            expected[static_cast<std::size_t>(row) * n + column] = __float2bfloat16_rn(result);
+        }
+    }
+
+    int device_count = 0;
+    check(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
+    if (device_count < 1) throw std::runtime_error("no CUDA device available");
+    check(cudaSetDevice(0), "cudaSetDevice");
+
+    homeengine::cuda::DeviceBufferPool pool(0, {
+        packed_bytes, weight_bytes, input_bytes, activation_bytes, activation_scale_bytes,
+        weight_scale_bytes, accum_bytes, output_bytes,
+        8ull * 1024 * 1024,
+        input_elements,
+        static_cast<std::size_t>(k) * std::max<std::size_t>(n, ((n + 7) / 8) * 8),
+        static_cast<std::size_t>(m) * ((n + 31) / 32 * 32) * sizeof(std::int32_t),
+    });
+    auto packed_lease = pool.acquire(packed_bytes);
+    auto unpacked_lease = pool.acquire(weight_bytes);
+    auto input_lease = pool.acquire(input_bytes);
+    auto activation_lease = pool.acquire(activation_bytes);
+    auto activation_scales_lease = pool.acquire(activation_scale_bytes);
+    auto weight_scales_lease = pool.acquire(weight_scale_bytes);
+    auto accumulators_lease = pool.acquire(accum_bytes);
+    auto output_lease = pool.acquire(output_bytes);
+    auto workspace = pool.acquire(8ull * 1024 * 1024);
+    auto tensor_a = pool.acquire(input_elements);
+    auto tensor_b = pool.acquire(static_cast<std::size_t>(k) * ((n + 7) / 8 * 8));
+    auto tensor_c = pool.acquire(static_cast<std::size_t>(m) * ((n + 31) / 32 * 32) * sizeof(std::int32_t));
+
+    check(cudaMemcpy(packed_lease.data(), packed.data(), packed_bytes, cudaMemcpyHostToDevice), "upload INT6 weights");
+    check(cudaMemcpy(input_lease.data(), input.data(), input_bytes, cudaMemcpyHostToDevice), "upload BF16 input");
+    check(cudaMemcpy(weight_scales_lease.data(), scales.data(), weight_scale_bytes, cudaMemcpyHostToDevice), "upload scales");
+    homeengine::cuda::W8A8Gemm gemm(workspace, tensor_a, tensor_b, tensor_c);
+    homeengine::cuda::homequant_w6a8_linear(gemm, input_lease, packed_lease, weight_scales_lease,
+                                             unpacked_lease, activation_lease, activation_scales_lease,
+                                             accumulators_lease, output_lease, m, n, k, nullptr);
+    check(cudaDeviceSynchronize(), "synchronize linear projection");
+
+    std::vector<__nv_bfloat16> actual(output_elements);
+    check(cudaMemcpy(actual.data(), output_lease.data(), output_bytes, cudaMemcpyDeviceToHost), "download output");
+    for (std::size_t index = 0; index < output_elements; ++index) {
+        if (std::memcmp(&actual[index], &expected[index], sizeof(__nv_bfloat16)) != 0) {
+            throw std::runtime_error("native W6A8 linear output differs from CPU INT32 oracle at index " +
+                                     std::to_string(index));
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    try {
+        run();
+        std::cout << "HOMEQUANT_W6A8_LINEAR_TEST_STATUS: PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "HOMEQUANT_W6A8_LINEAR_TEST_STATUS: FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}

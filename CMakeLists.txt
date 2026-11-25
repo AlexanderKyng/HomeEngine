@@ -174,6 +174,7 @@ add_library(homeengine_runtime STATIC
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
     src/homequant_w6a8.cu
+    src/homequant_w6a8_linear.cu
     src/homequant_checkpoint.cpp
 )
 target_include_directories(homeengine_runtime PUBLIC include)
@@ -201,6 +202,16 @@ target_link_libraries(cpu_exl3_expert_bench PRIVATE homeengine_cpu_exl3)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(homequant_w6a8_linear_test
+        tests/homequant_w6a8_linear_test.cu
+    )
+    target_link_libraries(homequant_w6a8_linear_test PRIVATE homeengine_runtime CUDA::cudart CUDA::cublasLt)
+    add_test(NAME homequant_w6a8_linear COMMAND homequant_w6a8_linear_test)
+    set_tests_properties(homequant_w6a8_linear PROPERTIES
+        PASS_REGULAR_EXPRESSION "HOMEQUANT_W6A8_LINEAR_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_executable(homequant_checkpoint_test
         tests/homequant_checkpoint_test.cpp
     )
