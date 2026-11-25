@@ -463,6 +463,7 @@ int main(int argc, char** argv) {
         bool compare_prefill_cuda_graph = false;
         bool w6a8_temp_i8 = false;
         bool gdn_wy_prefill = false;
+        bool gdn_rec_prefill = false;
         bool w6a8_auto_dispatch = false;
         std::filesystem::path direct_fidelity_ids;
         auto w6a8_backend = runtime::PrefillAttentionBackend::Auto;
@@ -480,6 +481,7 @@ int main(int argc, char** argv) {
             else if (arg == "--compare-prefill-cuda-graph") compare_prefill_cuda_graph = true;
             else if (arg == "--w6a8-temp-i8") w6a8_temp_i8 = true;
             else if (arg == "--gdn-wy-prefill") gdn_wy_prefill = true;
+            else if (arg == "--gdn-rec-prefill") gdn_rec_prefill = true;
             else if (arg == "--w6a8-auto-dispatch") w6a8_auto_dispatch = true;
             else if (arg == "--direct-fidelity-token-ids" && i + 1 < argc) direct_fidelity_ids = argv[++i];
             else if (arg == "--sage-int8") w6a8_backend = runtime::PrefillAttentionBackend::SageInt8;
@@ -494,6 +496,9 @@ int main(int argc, char** argv) {
             }
             else if (arg == "--sage-int8-no-smooth") sage_int8_k_smooth_mode = 1;
             else throw std::invalid_argument("unknown argument: " + arg);
+        }
+        if (gdn_wy_prefill && gdn_rec_prefill) {
+            throw std::invalid_argument("--gdn-wy-prefill and --gdn-rec-prefill cannot be used together");
         }
 
         const std::vector<std::int32_t> prompt_ids{
@@ -524,6 +529,7 @@ int main(int argc, char** argv) {
             runtime::Qwen35DenseTextModel model(std::move(cfg));
             model.load();
             std::cout << "AUTO_DISPATCH temp_i8=" << model.config().enable_w6a8_temp_i8_prefill
+                      << " gdn_wy=" << model.using_gdn_wy_prefill()
                       << " tp=2 max_context=32768 max_forward_tokens=2048"
                       << " sage=sage_int8_sm86 kv=contiguous_bf16 rope=native graph=off\n";
             benchmark_suite_for_model("auto_dispatch", model, d_logits, prompt_ids,
@@ -555,6 +561,9 @@ int main(int argc, char** argv) {
                 cfg.sage_int8_k_smooth_mode = 0;
                 cfg.enable_prefill_cuda_graph = false;
                 cfg.enable_w6a8_temp_i8_prefill = temp_i8;
+                cfg.gdn_prefill_backend = wy_prefill
+                    ? runtime::GdnPrefillBackend::WyV4
+                    : runtime::GdnPrefillBackend::RecurrenceFp32;
                 cfg.enable_gdn_wy_prefill = wy_prefill;
                 runtime::Qwen35DenseTextModel model(std::move(cfg));
                 model.load();
@@ -562,6 +571,7 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("requested SageAttention INT8 prefill is not active");
                 std::cout << "ROUTE_BEGIN label=" << label << " temp_i8_config=" << temp_i8
                           << " gdn_wy_config=" << wy_prefill
+                          << " gdn_wy_active=" << model.using_gdn_wy_prefill()
                           << " active_sage=sage_int8_sm86\n";
                 Captures result;
                 for (const int T : lengths) {
@@ -666,12 +676,17 @@ int main(int argc, char** argv) {
             cfg_w6a8.sage_int8_k_smooth_mode = sage_int8_k_smooth_mode;
             cfg_w6a8.enable_prefill_cuda_graph = prefill_cuda_graph && !compare_prefill_cuda_graph;
             cfg_w6a8.enable_w6a8_temp_i8_prefill = w6a8_temp_i8;
+            cfg_w6a8.gdn_prefill_backend = gdn_rec_prefill
+                ? runtime::GdnPrefillBackend::RecurrenceFp32
+                : (gdn_wy_prefill ? runtime::GdnPrefillBackend::WyV4 : runtime::GdnPrefillBackend::Auto);
             cfg_w6a8.enable_gdn_wy_prefill = gdn_wy_prefill;
             runtime::Qwen35DenseTextModel m_w6a8(std::move(cfg_w6a8));
             m_w6a8.load();
             const bool active_sage_int8 = m_w6a8.using_sage_int8_sm86_prefill();
             std::cout << "prefill_attention_backend="
-                      << (active_sage_int8 ? "sage_int8_sm86" : "fa2_bf16") << '\n';
+                      << (active_sage_int8 ? "sage_int8_sm86" : "fa2_bf16")
+                      << " gdn_prefill_backend="
+                      << (m_w6a8.using_gdn_wy_prefill() ? "gdn_wy_v4" : "gdn_rec_fp32") << '\n';
             const char* w6_label = active_sage_int8 ? "tp2_w6a8_otf_sage_int8" : "tp2_w6a8_otf_fa2_bf16";
             if (!w6a8_only && !compare_prefill_cuda_graph) {
                 const auto w6_trace = run_fidelity_trace(m_w6a8, prompt_ids, 32, d_logits);

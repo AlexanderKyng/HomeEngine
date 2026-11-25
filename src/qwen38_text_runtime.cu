@@ -86,6 +86,12 @@ void Qwen38AdaptiveTextRuntime::load() {
         model_config.enable_tp2 = config_.enable_tp2;
         model_config.rope_profile = config_.rope_profile;
         model_config.enable_concurrent_rope_profiles = config_.enable_concurrent_rope_profiles;
+        if (config_.gdn_prefill_backend == GdnPrefillBackend::RecurrenceFp32 &&
+            config_.enable_gdn_wy_prefill) {
+            throw std::invalid_argument(
+                "conflicting GDN prefill options: --gdn-wy-prefill and --gdn-rec-prefill cannot be combined");
+        }
+        model_config.gdn_prefill_backend = config_.gdn_prefill_backend;
         model_config.enable_gdn_wy_prefill = config_.enable_gdn_wy_prefill;
         auto model = std::make_unique<Qwen35DenseTextModel>(std::move(model_config));
         model->load();

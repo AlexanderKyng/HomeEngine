@@ -1,6 +1,7 @@
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/gdn_wy_prefill.hpp"
 #include "homeengine/qwen35_hybrid_ops.hpp"
+#include "homeengine/qwen35_text_model.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -91,10 +92,149 @@ void fill_inputs(std::mt19937& rng,
     for (auto& x : g) x = ug(rng);
 }
 
+void check_cond(bool cond, const char* msg) {
+    if (!cond) {
+        throw std::runtime_error(std::string("gdn_wy_dispatch check failed: ") + msg);
+    }
+}
+
+void test_gdn_wy_dispatch_policy() {
+    using namespace homeengine::runtime;
+    auto make_qualified = [](int max_seq_len,
+                             RopeProfile rope = RopeProfile::Native,
+                             KvCacheBackend kv = KvCacheBackend::ContiguousBf16) {
+        GdnWyDispatchQuery q;
+        q.requested_backend = GdnPrefillBackend::Auto;
+        q.legacy_enable_gdn_wy_prefill = false;
+        q.enable_tp2 = true;
+        q.enable_w6a8_otf = true;
+        q.all_ranks_sm86 = true;
+        q.enable_prefill_cuda_graph = false;
+        q.kv_cache_backend = kv;
+        q.prefill_attention_backend = PrefillAttentionBackend::Auto;
+        q.kvarn_pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
+        q.rope_profile = rope;
+        q.enable_concurrent_rope_profiles = false;
+        q.max_seq_len = max_seq_len;
+        q.max_forward_tokens = 2048;
+        q.gdn_k_heads_local = 8;
+        q.gdn_v_heads_local = 24;
+        q.gdn_head_dim = 128;
+        q.num_hidden_layers = 64;
+        return q;
+    };
+
+    // 2K, 8K, 32K, 32769, 128K, 256K, 512K
+    for (int len : {2048, 8192, 32768, 32769, 131072, 262144}) {
+        check_cond(resolve_gdn_wy_prefill(make_qualified(len, RopeProfile::Native, KvCacheBackend::ContiguousBf16)),
+                   "Native + ContiguousBf16 qualified up to 256K");
+        check_cond(resolve_gdn_wy_prefill(make_qualified(len, RopeProfile::Native, KvCacheBackend::K8V2Kvarn)),
+                   "Native + K8V2Kvarn qualified up to 256K");
+    }
+    check_cond(!resolve_gdn_wy_prefill(make_qualified(524288, RopeProfile::Native, KvCacheBackend::K8V2Kvarn)),
+               "Native > 256K rejected");
+    check_cond(resolve_gdn_wy_prefill(make_qualified(524288, RopeProfile::Yarn2, KvCacheBackend::K8V2Kvarn)),
+               "Yarn2 + K8V2Kvarn 512K qualified");
+    check_cond(!resolve_gdn_wy_prefill(make_qualified(524289, RopeProfile::Yarn2, KvCacheBackend::K8V2Kvarn)),
+               "Yarn2 > 512K rejected");
+
+    // Resume at 128K and 512K + 32769 chunking (16x2048 WY + 1x1 rec)
+    int chunks_32769_wy = 0;
+    int chunks_32769_rec = 0;
+    for (int pos = 0; pos < 32769;) {
+        const int ct = std::min(2048, 32769 - pos);
+        if (homeengine::cuda::gdn_wy_v4_shape_supported(1, ct, 8, 24, 128)) ++chunks_32769_wy;
+        else ++chunks_32769_rec;
+        pos += ct;
+    }
+    check_cond(chunks_32769_wy == 16 && chunks_32769_rec == 1, "32769 chunk split");
+    check_cond(homeengine::cuda::gdn_wy_v4_shape_supported(1, 2048, 8, 24, 128), "resume 128K/512K chunk=2048");
+    check_cond(!homeengine::cuda::gdn_wy_v4_shape_supported(1, 1, 8, 24, 128), "decode T=1 uses recurrence");
+
+    // CUDA Graph disabled requirement
+    {
+        auto q = make_qualified(32768);
+        q.enable_prefill_cuda_graph = true;
+        check_cond(!resolve_gdn_wy_prefill(q), "CUDA Graph disables Auto WY");
+        q.requested_backend = GdnPrefillBackend::WyV4;
+        check_cond(!resolve_gdn_wy_prefill(q), "CUDA Graph disables explicit WY");
+    }
+
+    // Unqualified GPU / architecture / TP / W6A8 / KV
+    {
+        auto q = make_qualified(32768);
+        q.all_ranks_sm86 = false;
+        check_cond(!resolve_gdn_wy_prefill(q), "non-SM86 rejected in Auto");
+        q.requested_backend = GdnPrefillBackend::WyV4;
+        check_cond(!resolve_gdn_wy_prefill(q), "non-SM86 rejected in explicit WY");
+    }
+    {
+        auto q = make_qualified(32768);
+        q.enable_tp2 = false;
+        check_cond(!resolve_gdn_wy_prefill(q), "TP=1 rejected in Auto");
+    }
+    {
+        auto q = make_qualified(32768);
+        q.enable_w6a8_otf = false;
+        check_cond(!resolve_gdn_wy_prefill(q), "FP16 (non-W6A8) rejected in Auto");
+    }
+    {
+        auto q = make_qualified(32768);
+        q.gdn_k_heads_local = 16;
+        check_cond(!resolve_gdn_wy_prefill(q), "wrong Hk rejected");
+    }
+    {
+        auto q = make_qualified(32768);
+        q.gdn_v_heads_local = 48;
+        check_cond(!resolve_gdn_wy_prefill(q), "wrong Hv rejected");
+    }
+    {
+        auto q = make_qualified(32768);
+        q.gdn_head_dim = 64;
+        check_cond(!resolve_gdn_wy_prefill(q), "wrong D rejected");
+    }
+    {
+        auto q = make_qualified(32768);
+        q.num_hidden_layers = 48;
+        check_cond(!resolve_gdn_wy_prefill(q), "non-27B layer count rejected in Auto");
+    }
+    {
+        auto q = make_qualified(32768, RopeProfile::Native, KvCacheBackend::K4V2Kvarn);
+        check_cond(!resolve_gdn_wy_prefill(q), "K4V2Kvarn rejected in Auto");
+    }
+    {
+        auto q = make_qualified(32768, RopeProfile::Native, KvCacheBackend::PagedInt8);
+        check_cond(!resolve_gdn_wy_prefill(q), "PagedInt8 rejected in Auto");
+    }
+
+    // Opt-out --gdn-rec-prefill
+    {
+        auto q = make_qualified(524288, RopeProfile::Yarn2, KvCacheBackend::K8V2Kvarn);
+        q.requested_backend = GdnPrefillBackend::RecurrenceFp32;
+        check_cond(!resolve_gdn_wy_prefill(q), "RecurrenceFp32 opt-out disables WY");
+    }
+
+    // Contradictory config throws
+    {
+        Qwen35DenseTextModelConfig cfg;
+        cfg.model.checkpoint_dir = "/tmp/nonexistent";
+        cfg.gdn_prefill_backend = GdnPrefillBackend::RecurrenceFp32;
+        cfg.enable_gdn_wy_prefill = true;
+        bool threw = false;
+        try {
+            Qwen35DenseTextModel m(cfg);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check_cond(threw, "contradictory GDN prefill options throw invalid_argument");
+    }
+}
+
 }  // namespace
 
 int main() {
     try {
+        test_gdn_wy_dispatch_policy();
         cuda_ok(cudaSetDevice(0), "cudaSetDevice(0)");
 
         // 1. Eligibility & workspace checks

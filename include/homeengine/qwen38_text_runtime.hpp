@@ -41,6 +41,7 @@ struct Qwen38AdaptiveRuntimeConfig {
     bool enable_tp2 = false;
     RopeProfile rope_profile = RopeProfile::Native;
     bool enable_concurrent_rope_profiles = false;
+    GdnPrefillBackend gdn_prefill_backend = GdnPrefillBackend::Auto;
     bool enable_gdn_wy_prefill = false;
 };
 

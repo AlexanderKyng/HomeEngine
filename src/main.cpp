@@ -62,7 +62,8 @@ void print_generate_usage(std::ostream& out) {
         << "  --tp2                 Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
         << "  --w6a8-otf            Use W6A8 OTF INT8 Tensor Core GEMMs for Qwen3.8-27B\n"
         << "  --w6a8-opt3a          Force the opt3a W6A8 prefill fallback\n"
-        << "  --gdn-wy-prefill      Experimental: use Chunkwise WY v4 GDN prefill on SM86\n"
+        << "  --gdn-wy-prefill      Force Chunkwise WY v4 GDN prefill on qualified SM86 GPUs (default: auto)\n"
+        << "  --gdn-rec-prefill     Force historical FP32 recurrent GDN prefill\n"
         << "  --splitkv-decode      Use split-KV attention for Qwen3.8-27B decode\n"
         << "  --sage-sm86-prefill   Use the SM86 SageAttention candidate for Qwen3.8-27B prefill\n"
         << "  --sage-int8-prefill   Force SM86 SageAttention INT8 for Qwen3.8-27B prefill\n"
@@ -89,7 +90,8 @@ void print_chat_usage(std::ostream& out) {
         << "  --tp2                  Use TP=2 dual-GPU execution for Qwen3.8-27B\n"
         << "  --w6a8-otf             Use W6A8 OTF INT8 Tensor Core GEMMs for Qwen3.8-27B\n"
         << "  --w6a8-opt3a           Force the opt3a W6A8 prefill fallback\n"
-        << "  --gdn-wy-prefill       Experimental: use Chunkwise WY v4 GDN prefill on SM86\n"
+        << "  --gdn-wy-prefill       Force Chunkwise WY v4 GDN prefill on qualified SM86 GPUs (default: auto)\n"
+        << "  --gdn-rec-prefill      Force historical FP32 recurrent GDN prefill\n"
         << "  --splitkv-decode       Use split-KV attention for Qwen3.8-27B decode\n"
         << "  --sage-sm86-prefill    Use the SM86 SageAttention candidate for Qwen3.8-27B prefill\n"
         << "  --sage-int8-prefill    Force SM86 SageAttention INT8 for Qwen3.8-27B prefill\n"
@@ -637,6 +639,7 @@ int run_generate(int argc, char** argv) {
     bool enable_w6a8_otf = false;
     bool force_w6a8_opt3a_prefill = false;
     bool enable_gdn_wy_prefill = false;
+    bool force_gdn_rec_prefill = false;
     bool enable_splitkv_decode = false;
     bool enable_sage_sm86_prefill = false;
     auto prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::Auto;
@@ -658,6 +661,7 @@ int run_generate(int argc, char** argv) {
         if (arg == "--w6a8-otf") { enable_w6a8_otf = true; continue; }
         if (arg == "--w6a8-opt3a") { force_w6a8_opt3a_prefill = true; continue; }
         if (arg == "--gdn-wy-prefill") { enable_gdn_wy_prefill = true; continue; }
+        if (arg == "--gdn-rec-prefill") { force_gdn_rec_prefill = true; continue; }
         if (arg == "--splitkv-decode") { enable_splitkv_decode = true; continue; }
         if (arg == "--sage-sm86-prefill") { enable_sage_sm86_prefill = true; continue; }
         if (arg == "--sage-int8-prefill") {
@@ -709,6 +713,8 @@ int run_generate(int argc, char** argv) {
         else throw std::invalid_argument("unknown generation option: " + std::string(arg));
     }
     if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
+    if (enable_gdn_wy_prefill && force_gdn_rec_prefill)
+        throw std::invalid_argument("--gdn-wy-prefill and --gdn-rec-prefill cannot be used together");
     if (!prompt_set) throw std::invalid_argument("--prompt is required");
     if (n_cpu_moe < 0 || n_cpu_moe > 48)
         throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
@@ -735,6 +741,9 @@ int run_generate(int argc, char** argv) {
     config.enable_tp2 = enable_tp2;
     config.enable_w6a8_otf = enable_w6a8_otf;
     config.force_w6a8_opt3a_prefill = force_w6a8_opt3a_prefill;
+    config.gdn_prefill_backend = force_gdn_rec_prefill
+        ? GdnPrefillBackend::RecurrenceFp32
+        : (enable_gdn_wy_prefill ? GdnPrefillBackend::WyV4 : GdnPrefillBackend::Auto);
     config.enable_gdn_wy_prefill = enable_gdn_wy_prefill;
     config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
     config.prefill_attention_backend = prefill_attention_backend;
@@ -929,6 +938,7 @@ int run_chat(int argc, char** argv) {
     bool enable_w6a8_otf = false;
     bool force_w6a8_opt3a_prefill = false;
     bool enable_gdn_wy_prefill = false;
+    bool force_gdn_rec_prefill = false;
     bool enable_splitkv_decode = false;
     bool enable_sage_sm86_prefill = false;
     auto prefill_attention_backend = homeengine::runtime::PrefillAttentionBackend::Auto;
@@ -947,6 +957,7 @@ int run_chat(int argc, char** argv) {
         if (arg == "--w6a8-otf") { enable_w6a8_otf = true; continue; }
         if (arg == "--w6a8-opt3a") { force_w6a8_opt3a_prefill = true; continue; }
         if (arg == "--gdn-wy-prefill") { enable_gdn_wy_prefill = true; continue; }
+        if (arg == "--gdn-rec-prefill") { force_gdn_rec_prefill = true; continue; }
         if (arg == "--splitkv-decode") { enable_splitkv_decode = true; continue; }
         if (arg == "--sage-sm86-prefill") { enable_sage_sm86_prefill = true; continue; }
         if (arg == "--sage-int8-prefill") {
@@ -995,6 +1006,8 @@ int run_chat(int argc, char** argv) {
         else throw std::invalid_argument("unknown chat option: " + std::string(arg));
     }
     if (checkpoint.empty()) throw std::invalid_argument("--checkpoint is required");
+    if (enable_gdn_wy_prefill && force_gdn_rec_prefill)
+        throw std::invalid_argument("--gdn-wy-prefill and --gdn-rec-prefill cannot be used together");
     if (n_cpu_moe < 0 || n_cpu_moe > 48)
         throw std::invalid_argument("--n-cpu-moe must be in [0, 48], got " + std::to_string(n_cpu_moe));
     if (max_new_tokens < 1 || max_new_tokens > 4096)
@@ -1030,6 +1043,9 @@ int run_chat(int argc, char** argv) {
     config.enable_tp2 = enable_tp2;
     config.enable_w6a8_otf = enable_w6a8_otf;
     config.force_w6a8_opt3a_prefill = force_w6a8_opt3a_prefill;
+    config.gdn_prefill_backend = force_gdn_rec_prefill
+        ? GdnPrefillBackend::RecurrenceFp32
+        : (enable_gdn_wy_prefill ? GdnPrefillBackend::WyV4 : GdnPrefillBackend::Auto);
     config.enable_gdn_wy_prefill = enable_gdn_wy_prefill;
     config.enable_sage_sm86_prefill = enable_sage_sm86_prefill;
     config.prefill_attention_backend = prefill_attention_backend;

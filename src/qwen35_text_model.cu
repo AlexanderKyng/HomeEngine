@@ -956,6 +956,8 @@ struct Qwen35DenseTextModel::Impl {
     int max_gather_tokens = kMinLogitsGatherChunk;
     bool loaded = false;
     bool resolved_sage_int8_prefill = false;
+    bool resolved_gdn_wy_prefill = false;
+    GdnPrefillBackend resolved_gdn_backend = GdnPrefillBackend::RecurrenceFp32;
     KvCacheBackend resolved_kv_backend = KvCacheBackend::ContiguousBf16;
     std::array<std::size_t, 2> weight_bytes_per_rank{0, 0};
     Qwen35StageTimingsMs last_timings{};
@@ -1342,6 +1344,11 @@ void Qwen35DenseTextState::reset(cudaStream_t stream) {
 Qwen35DenseTextModel::Qwen35DenseTextModel(Qwen35DenseTextModelConfig config)
     : config_(std::move(config)), impl_(std::make_unique<Impl>(config_)) {
     config_.model.validate();
+    if (config_.gdn_prefill_backend == GdnPrefillBackend::RecurrenceFp32 &&
+        config_.enable_gdn_wy_prefill) {
+        throw std::invalid_argument(
+            "Qwen35DenseTextModel conflicting GDN prefill options: both RecurrenceFp32 and enable_gdn_wy_prefill requested");
+    }
     impl_->resolved_kv_backend =
         (config_.kv_cache_backend != KvCacheBackend::ContiguousBf16)
             ? config_.kv_cache_backend
@@ -1804,22 +1811,35 @@ void Qwen35DenseTextModel::load() {
         cuda::cuda_check(cudaStreamSynchronize(rank.stream), "initialize Qwen3.8-27B RoPE tables");
     }
 
-    if (config_.enable_gdn_wy_prefill) {
+    {
         const int gdn_k_heads_local = config_.model.linear_num_key_heads / tp_div;
-        bool wy_eligible =
-            !config_.enable_prefill_cuda_graph &&
-            config_.max_forward_tokens >= cuda::kGdnWyMinPrefillTokens &&
-            gdn_k_heads_local == cuda::kGdnWyQualifiedKHeads &&
-            gdn_heads_local == cuda::kGdnWyQualifiedVHeads &&
-            kGdnHeadDim == cuda::kGdnWyHeadDim;
-        for (int r = 0; r < num_ranks && wy_eligible; ++r) {
+        bool all_wy_sm86 = true;
+        for (int r = 0; r < num_ranks; ++r) {
             if (!cuda::gdn_wy_v4_device_supported(impl_->ranks[static_cast<std::size_t>(r)].device_id)) {
-                wy_eligible = false;
+                all_wy_sm86 = false;
             }
         }
-        if (!wy_eligible) {
-            config_.enable_gdn_wy_prefill = false;
-        } else {
+        GdnWyDispatchQuery wy_query;
+        wy_query.requested_backend = config_.gdn_prefill_backend;
+        wy_query.legacy_enable_gdn_wy_prefill = config_.enable_gdn_wy_prefill;
+        wy_query.enable_tp2 = config_.enable_tp2;
+        wy_query.enable_w6a8_otf = config_.enable_w6a8_otf;
+        wy_query.all_ranks_sm86 = all_wy_sm86;
+        wy_query.enable_prefill_cuda_graph = config_.enable_prefill_cuda_graph;
+        wy_query.kv_cache_backend = impl_->resolved_kv_backend;
+        wy_query.prefill_attention_backend = config_.prefill_attention_backend;
+        wy_query.kvarn_pv_mma_mode = config_.kvarn_pv_mma_mode;
+        wy_query.rope_profile = config_.rope_profile;
+        wy_query.enable_concurrent_rope_profiles = config_.enable_concurrent_rope_profiles;
+        wy_query.max_seq_len = config_.max_seq_len;
+        wy_query.max_forward_tokens = config_.max_forward_tokens;
+        wy_query.gdn_k_heads_local = gdn_k_heads_local;
+        wy_query.gdn_v_heads_local = gdn_heads_local;
+        wy_query.gdn_head_dim = kGdnHeadDim;
+        wy_query.num_hidden_layers = config_.model.num_hidden_layers;
+
+        const bool wy_eligible = resolve_gdn_wy_prefill(wy_query);
+        if (wy_eligible) {
             const std::size_t wy_bytes = cuda::GdnWyWorkspaceV4::required_bytes(
                 1, config_.max_forward_tokens, gdn_k_heads_local, gdn_heads_local);
             try {
@@ -1828,14 +1848,20 @@ void Qwen35DenseTextModel::load() {
                     rank.gdn_wy_pool = std::make_unique<cuda::DeviceBufferPool>(
                         rank.device_id, std::vector<std::size_t>{wy_bytes});
                 }
+                impl_->resolved_gdn_wy_prefill = true;
+                impl_->resolved_gdn_backend = GdnPrefillBackend::WyV4;
             } catch (const std::exception&) {
                 for (int r = 0; r < num_ranks; ++r) {
                     auto& rank = impl_->ranks[static_cast<std::size_t>(r)];
                     cuda::DeviceGuard wy_guard(rank.device_id);
                     rank.gdn_wy_pool.reset();
                 }
-                config_.enable_gdn_wy_prefill = false;
+                impl_->resolved_gdn_wy_prefill = false;
+                impl_->resolved_gdn_backend = GdnPrefillBackend::RecurrenceFp32;
             }
+        } else {
+            impl_->resolved_gdn_wy_prefill = false;
+            impl_->resolved_gdn_backend = GdnPrefillBackend::RecurrenceFp32;
         }
     }
 
@@ -2115,7 +2141,11 @@ void Qwen35DenseTextModel::forward_batched(std::span<const std::int32_t> token_i
     const int request_context_tokens = state.sequence_length + seq_len;
 
     std::array<cuda::BufferLease, 2> wy_leases;
-    if (config_.enable_gdn_wy_prefill && !prefill_graph_model_eligible &&
+    if (impl_->resolved_gdn_wy_prefill &&
+        !config_.enable_prefill_cuda_graph &&
+        !prefill_graph_model_eligible &&
+        request_context_tokens <= 524288 &&
+        request_context_tokens <= rope_profile_max_seq_len(state.rope_profile) &&
         cuda::gdn_wy_v4_shape_supported(
             (batch_size == 1 && seq_len > config_.max_forward_tokens) ? 1 : batch_size,
             (batch_size == 1 && seq_len > config_.max_forward_tokens)
@@ -2922,6 +2952,14 @@ const Qwen35DenseTextModelConfig& Qwen35DenseTextModel::config() const noexcept 
 
 bool Qwen35DenseTextModel::using_sage_int8_sm86_prefill() const noexcept {
     return impl_->resolved_sage_int8_prefill;
+}
+
+bool Qwen35DenseTextModel::using_gdn_wy_prefill() const noexcept {
+    return impl_->resolved_gdn_wy_prefill;
+}
+
+GdnPrefillBackend Qwen35DenseTextModel::resolved_gdn_prefill_backend() const noexcept {
+    return impl_->resolved_gdn_backend;
 }
 
 KvCacheBackend Qwen35DenseTextModel::resolved_kv_cache_backend() const noexcept {

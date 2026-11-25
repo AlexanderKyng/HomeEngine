@@ -60,6 +60,67 @@ enum class PrefillAttentionBackend : std::uint8_t {
     SageInt8 = 2,        // Explicit SM86 SageAttention INT8 (head_dim=256)
 };
 
+enum class GdnPrefillBackend : std::uint8_t {
+    Auto = 0,            // Qualified Qwen3.8-27B TP=2 SM86 profiles -> Chunkwise WY v4; otherwise FP32 recurrence
+    RecurrenceFp32 = 1,  // Explicit historical FP32 recurrence fallback (--gdn-rec-prefill)
+    WyV4 = 2,            // Explicit Chunkwise WY v4 (--gdn-wy-prefill), still subject to hardware/shape/graph guards
+};
+
+struct GdnWyDispatchQuery {
+    GdnPrefillBackend requested_backend = GdnPrefillBackend::Auto;
+    bool legacy_enable_gdn_wy_prefill = false;
+    bool enable_tp2 = false;
+    bool enable_w6a8_otf = false;
+    bool all_ranks_sm86 = false;
+    bool enable_prefill_cuda_graph = false;
+    KvCacheBackend kv_cache_backend = KvCacheBackend::ContiguousBf16;
+    PrefillAttentionBackend prefill_attention_backend = PrefillAttentionBackend::Auto;
+    KvarnPvMmaMode kvarn_pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
+    RopeProfile rope_profile = RopeProfile::Native;
+    bool enable_concurrent_rope_profiles = false;
+    int max_seq_len = 0;
+    int max_forward_tokens = 0;
+    int gdn_k_heads_local = 0;
+    int gdn_v_heads_local = 0;
+    int gdn_head_dim = 0;
+    int num_hidden_layers = 0;
+};
+
+[[nodiscard]] inline bool resolve_gdn_wy_prefill(const GdnWyDispatchQuery& q) noexcept {
+    if (q.requested_backend == GdnPrefillBackend::RecurrenceFp32) {
+        return false;
+    }
+    const bool explicit_wy =
+        (q.requested_backend == GdnPrefillBackend::WyV4) || q.legacy_enable_gdn_wy_prefill;
+    const bool hw_and_shape_ok =
+        !q.enable_prefill_cuda_graph &&
+        q.all_ranks_sm86 &&
+        q.max_forward_tokens >= 64 &&
+        q.gdn_k_heads_local == 8 &&
+        q.gdn_v_heads_local == 24 &&
+        q.gdn_head_dim == 128 &&
+        q.max_seq_len > 0 &&
+        q.max_seq_len <= 524288;
+    if (!hw_and_shape_ok) {
+        return false;
+    }
+    if (explicit_wy) {
+        return true;
+    }
+    const bool kv_attn_qualified =
+        (q.kv_cache_backend == KvCacheBackend::ContiguousBf16) ||
+        (q.kv_cache_backend == KvCacheBackend::K8V2Kvarn &&
+         q.kvarn_pv_mma_mode == KvarnPvMmaMode::Bf16Fp32Mma);
+    const int rope_cap = q.enable_concurrent_rope_profiles
+        ? 524288
+        : rope_profile_max_seq_len(q.rope_profile);
+    return q.num_hidden_layers == 64 &&
+           q.enable_tp2 &&
+           q.enable_w6a8_otf &&
+           kv_attn_qualified &&
+           q.max_seq_len <= rope_cap;
+}
+
 struct Qwen35DenseTextModelConfig {
     Qwen35DenseTextConfig model;
     int max_seq_len = 2048;
@@ -92,6 +153,7 @@ struct Qwen35DenseTextModelConfig {
     RopeProfile rope_profile = RopeProfile::Native;
     bool enable_concurrent_rope_profiles = false;
     bool enable_prefill_cuda_graph = false;
+    GdnPrefillBackend gdn_prefill_backend = GdnPrefillBackend::Auto;
     bool enable_gdn_wy_prefill = false;
 };
 
@@ -126,6 +188,8 @@ public:
 
     [[nodiscard]] const Qwen35DenseTextModelConfig& config() const noexcept;
     [[nodiscard]] bool using_sage_int8_sm86_prefill() const noexcept;
+    [[nodiscard]] bool using_gdn_wy_prefill() const noexcept;
+    [[nodiscard]] GdnPrefillBackend resolved_gdn_prefill_backend() const noexcept;
     [[nodiscard]] KvCacheBackend resolved_kv_cache_backend() const noexcept;
     [[nodiscard]] KvarnKvMemoryBreakdown kvarn_kv_memory_breakdown(int rank = 0) const;
     void set_stage_profiling(bool enabled);
