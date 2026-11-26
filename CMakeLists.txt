@@ -154,6 +154,12 @@ add_library(homeengine_moe_placement STATIC
 )
 target_include_directories(homeengine_moe_placement PUBLIC include)
 
+add_library(homeengine_moe_ep_reference STATIC
+    src/moe_ep_aggregation_reference.cpp
+)
+target_include_directories(homeengine_moe_ep_reference PUBLIC include)
+target_link_libraries(homeengine_moe_ep_reference PUBLIC homeengine_moe_placement)
+
 add_library(homeengine_runtime STATIC
     src/tensor.cu
     src/model_loader.cpp
@@ -332,6 +338,15 @@ if(BUILD_TESTING)
     add_test(NAME moe_bf16_to_exl3_mapping COMMAND moe_bf16_to_exl3_mapping_test)
     set_tests_properties(moe_bf16_to_exl3_mapping PROPERTIES
         PASS_REGULAR_EXPRESSION "MOE_BF16_TO_EXL3_MAPPING_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(moe_ep_aggregation_reference_test tests/moe_ep_aggregation_reference_test.cpp)
+    target_include_directories(moe_ep_aggregation_reference_test PRIVATE include)
+    target_link_libraries(moe_ep_aggregation_reference_test PRIVATE homeengine_moe_ep_reference)
+    add_test(NAME moe_ep_aggregation_reference COMMAND moe_ep_aggregation_reference_test)
+    set_tests_properties(moe_ep_aggregation_reference PROPERTIES
+        PASS_REGULAR_EXPRESSION "MOE_EP_AGGREGATION_REFERENCE_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 
