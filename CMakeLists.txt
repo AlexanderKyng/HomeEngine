@@ -188,6 +188,17 @@ target_link_libraries(homeengine_runtime PUBLIC
 )
 target_link_libraries(homeengine PRIVATE homeengine_runtime)
 
+add_library(homeengine_huam_core STATIC
+    src/huam/block_manager.cpp
+)
+target_include_directories(homeengine_huam_core PUBLIC include)
+
+add_library(homeengine_huam_cuda STATIC
+    src/huam/cuda_fence.cpp
+)
+target_include_directories(homeengine_huam_cuda PUBLIC include)
+target_link_libraries(homeengine_huam_cuda PUBLIC homeengine_huam_core CUDA::cudart)
+
 add_executable(cpu_exl3_expert_bench
     benchmarks/cpu_exl3_expert_bench.cpp
 )
@@ -526,4 +537,18 @@ if(BUILD_TESTING)
     )
     target_include_directories(w6a8_quality_eval PRIVATE include)
     target_link_libraries(w6a8_quality_eval PRIVATE homeengine_runtime CUDA::cudart)
+
+    add_executable(huam_block_manager_test
+        tests/huam_block_manager_test.cu
+    )
+    target_include_directories(huam_block_manager_test PRIVATE include)
+    target_compile_options(huam_block_manager_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(huam_block_manager_test PRIVATE homeengine_huam_cuda CUDA::cudart)
+    add_test(NAME huam_block_manager COMMAND huam_block_manager_test)
+    set_tests_properties(huam_block_manager PROPERTIES
+        PASS_REGULAR_EXPRESSION "HUAM_BLOCK_MANAGER_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
 endif()
