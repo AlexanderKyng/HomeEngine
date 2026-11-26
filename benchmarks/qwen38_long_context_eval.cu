@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -119,6 +120,8 @@ int main(int argc, char** argv) {
     int max_seq_len = 0;
     int max_forward_tokens = 2048;
     int max_new_tokens = 32;
+    int sustained_decode_steps = 0;
+    bool force_gdn_rec_prefill = false;
     bool skip_existing = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -132,6 +135,8 @@ int main(int argc, char** argv) {
         else if (arg == "--max-seq-len" && i + 1 < argc) max_seq_len = std::stoi(argv[++i]);
         else if (arg == "--max-forward-tokens" && i + 1 < argc) max_forward_tokens = std::stoi(argv[++i]);
         else if (arg == "--max-new-tokens" && i + 1 < argc) max_new_tokens = std::stoi(argv[++i]);
+        else if (arg == "--sustained-decode-steps" && i + 1 < argc) sustained_decode_steps = std::stoi(argv[++i]);
+        else if (arg == "--gdn-rec-prefill") force_gdn_rec_prefill = true;
         else if (arg == "--skip-existing") skip_existing = true;
     }
 
@@ -140,6 +145,9 @@ int main(int argc, char** argv) {
     }
     if (max_seq_len <= 0) {
         max_seq_len = (backend == "k8v2") ? 524288 : 131072;
+    }
+    if (sustained_decode_steps < 0) {
+        throw std::invalid_argument("--sustained-decode-steps must be non-negative");
     }
 
     std::vector<std::string> length_filters;
@@ -188,6 +196,7 @@ int main(int argc, char** argv) {
     cfg.enable_tp2 = true;
     cfg.tp_devices = {0, 1};
     cfg.enable_w6a8_otf = true;
+    if (force_gdn_rec_prefill) cfg.gdn_prefill_backend = GdnPrefillBackend::RecurrenceFp32;
     cfg.enable_splitkv_decode = true;
     cfg.prefill_attention_backend = PrefillAttentionBackend::FlashAttn2Bf16;
 
@@ -207,6 +216,9 @@ int main(int argc, char** argv) {
 
     Qwen35DenseTextModel model(std::move(cfg));
     model.load();
+    std::cout << "RUNTIME,backend=" << backend
+              << ",gdn=" << (model.using_gdn_wy_prefill() ? "wy_v4" : "recurrence_fp32")
+              << ",kv=k8v2_kvarn,rope=" << profile_arg << '\n';
 
     const int V = model.config().model.vocab_size;
     void* d_logits = nullptr;
@@ -260,6 +272,7 @@ int main(int argc, char** argv) {
             std::vector<std::int32_t> gen;
             bool eos_reached = false;
             int eos_token = -1;
+            double first_decode_ms = 0.0;
             double dec_ms_sum = 0.0;
             int dec_steps = 0;
 
@@ -272,10 +285,28 @@ int main(int argc, char** argv) {
                 gen.push_back(tok);
                 const auto ts = std::chrono::steady_clock::now();
                 model.forward_batched(std::span<const std::int32_t>(&tok, 1), 1, 1, st, d_logits, true, nullptr);
-                dec_ms_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
                 ++dec_steps;
                 bool d_nf = false;
-                tok = argmax_f32(download_logits_f32(d_logits, V, d_nf));
+                const auto decode_logits = download_logits_f32(d_logits, V, d_nf);
+                const double step_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ts).count();
+                if (dec_steps == 1) first_decode_ms = step_ms;
+                dec_ms_sum += step_ms;
+                tok = argmax_f32(decode_logits);
+                nf = nf || d_nf;
+            }
+
+            std::vector<double> sustained_decode_ms;
+            sustained_decode_ms.reserve(static_cast<std::size_t>(sustained_decode_steps));
+            constexpr std::int32_t kSustainedDecodeToken = 2923;
+            for (int s = 0; s < sustained_decode_steps; ++s) {
+                const auto ts = std::chrono::steady_clock::now();
+                model.forward_batched(std::span<const std::int32_t>(&kSustainedDecodeToken, 1),
+                                      1, 1, st, d_logits, true, nullptr);
+                bool d_nf = false;
+                (void)download_logits_f32(d_logits, V, d_nf);
+                sustained_decode_ms.push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ts).count());
                 nf = nf || d_nf;
             }
             const auto g0_post = query_gpu(0);
@@ -286,6 +317,14 @@ int main(int argc, char** argv) {
             write_i32(out_path, gen);
             const double pre_tok_s = static_cast<double>(prompt_len) * 1000.0 / pre_ms;
             const double itl_ms = (dec_steps > 0) ? (dec_ms_sum / static_cast<double>(dec_steps)) : 0.0;
+            const double sustained_decode_ms_sum = std::accumulate(
+                sustained_decode_ms.begin(), sustained_decode_ms.end(), 0.0);
+            const double sustained_decode_itl_ms = sustained_decode_ms.empty()
+                ? 0.0
+                : sustained_decode_ms_sum / static_cast<double>(sustained_decode_ms.size());
+            const double sustained_decode_tok_s = sustained_decode_ms_sum > 0.0
+                ? static_cast<double>(sustained_decode_ms.size()) * 1000.0 / sustained_decode_ms_sum
+                : 0.0;
 
             {
                 std::ofstream mf(meta_path);
@@ -297,8 +336,12 @@ int main(int argc, char** argv) {
                    << "  \"prompt_len\": " << prompt_len << ",\n"
                    << "  \"prefill_ms\": " << pre_ms << ",\n"
                    << "  \"prefill_tok_s\": " << pre_tok_s << ",\n"
+                   << "  \"first_decode_ms\": " << first_decode_ms << ",\n"
                    << "  \"decode_steps\": " << dec_steps << ",\n"
                    << "  \"decode_itl_ms\": " << itl_ms << ",\n"
+                   << "  \"sustained_decode_steps\": " << sustained_decode_ms.size() << ",\n"
+                   << "  \"sustained_decode_itl_ms\": " << sustained_decode_itl_ms << ",\n"
+                   << "  \"sustained_decode_tok_s\": " << sustained_decode_tok_s << ",\n"
                    << "  \"gen_len\": " << gen.size() << ",\n"
                    << "  \"eos_reached\": " << (eos_reached ? "true" : "false") << ",\n"
                    << "  \"eos_token\": " << eos_token << ",\n"
@@ -314,7 +357,11 @@ int main(int argc, char** argv) {
                       << ",name=" << name
                       << ",len=" << prompt_len
                       << ",prefill_tok_s=" << pre_tok_s
+                      << ",first_decode_ms=" << first_decode_ms
                       << ",itl_ms=" << itl_ms
+                      << ",sustained_decode_steps=" << sustained_decode_ms.size()
+                      << ",sustained_decode_itl_ms=" << sustained_decode_itl_ms
+                      << ",sustained_decode_tok_s=" << sustained_decode_tok_s
                       << ",gen_len=" << gen.size()
                       << ",eos=" << eos_reached
                       << ",nf=" << nf
