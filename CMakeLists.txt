@@ -199,6 +199,15 @@ add_library(homeengine_huam_cuda STATIC
 target_include_directories(homeengine_huam_cuda PUBLIC include)
 target_link_libraries(homeengine_huam_cuda PUBLIC homeengine_huam_core CUDA::cudart)
 
+add_library(homeengine_huam_kvarn STATIC
+    src/huam/backends/kvarn_storage.cu
+)
+target_include_directories(homeengine_huam_kvarn PUBLIC include)
+target_compile_options(homeengine_huam_kvarn PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+)
+target_link_libraries(homeengine_huam_kvarn PUBLIC homeengine_huam_cuda CUDA::cudart)
+
 add_executable(cpu_exl3_expert_bench
     benchmarks/cpu_exl3_expert_bench.cpp
 )
@@ -550,5 +559,19 @@ if(BUILD_TESTING)
     set_tests_properties(huam_block_manager PROPERTIES
         PASS_REGULAR_EXPRESSION "HUAM_BLOCK_MANAGER_TEST_STATUS: PASS"
         TIMEOUT 120
+    )
+
+    add_executable(huam_kvarn_storage_test
+        tests/huam_kvarn_storage_test.cu
+    )
+    target_include_directories(huam_kvarn_storage_test PRIVATE include)
+    target_compile_options(huam_kvarn_storage_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(huam_kvarn_storage_test PRIVATE homeengine_huam_kvarn CUDA::cudart)
+    add_test(NAME huam_kvarn_storage COMMAND huam_kvarn_storage_test)
+    set_tests_properties(huam_kvarn_storage PROPERTIES
+        PASS_REGULAR_EXPRESSION "HUAM_KVARN_STORAGE_TEST_STATUS: PASS"
+        TIMEOUT 180
     )
 endif()
