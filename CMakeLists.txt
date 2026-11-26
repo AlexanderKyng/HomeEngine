@@ -149,6 +149,11 @@ find_path(HOMEENGINE_NVTX3_INCLUDE_DIR nvtx3/nvToolsExt.h
     NO_DEFAULT_PATH
 )
 
+add_library(homeengine_moe_placement STATIC
+    src/moe_ep_placement.cpp
+)
+target_include_directories(homeengine_moe_placement PUBLIC include)
+
 add_library(homeengine_runtime STATIC
     src/tensor.cu
     src/model_loader.cpp
@@ -181,6 +186,7 @@ endif()
 target_link_libraries(homeengine_runtime PUBLIC
     homeengine_safetensors
     homeengine_cpu_exl3
+    homeengine_moe_placement
     CUDA::cudart
     CUDA::cublas
     CUDA::cublasLt
@@ -297,6 +303,15 @@ if(BUILD_TESTING)
     add_test(NAME qwen36_35b_a3b_checkpoint_inspection COMMAND qwen36_35b_a3b_checkpoint_test)
     set_tests_properties(qwen36_35b_a3b_checkpoint_inspection PROPERTIES
         PASS_REGULAR_EXPRESSION "QWEN36_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(moe_ep_placement_test tests/moe_ep_placement_test.cpp)
+    target_include_directories(moe_ep_placement_test PRIVATE include)
+    target_link_libraries(moe_ep_placement_test PRIVATE homeengine_moe_placement)
+    add_test(NAME moe_ep_placement COMMAND moe_ep_placement_test)
+    set_tests_properties(moe_ep_placement PROPERTIES
+        PASS_REGULAR_EXPRESSION "MOE_EP_PLACEMENT_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 
