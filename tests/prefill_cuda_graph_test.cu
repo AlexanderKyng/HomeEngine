@@ -97,6 +97,73 @@ int argmax_bf16(const std::vector<__nv_bfloat16>& logits) {
     return best_id;
 }
 
+struct StateSnapshot {
+    std::vector<__nv_bfloat16> logits;
+    std::array<std::vector<std::vector<__nv_bfloat16>>, 2> gdn_conv;
+    std::array<std::vector<std::vector<float>>, 2> gdn_rec;
+    std::array<std::vector<std::vector<__nv_bfloat16>>, 2> k_caches;
+    std::array<std::vector<std::vector<__nv_bfloat16>>, 2> v_caches;
+};
+
+std::vector<int> top_k_bf16(const std::vector<__nv_bfloat16>& logits, std::size_t k) {
+    std::vector<int> ids(logits.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int>(i);
+    std::partial_sort(ids.begin(), ids.begin() + std::min(k, ids.size()), ids.end(),
+                      [&](int a, int b) {
+                          return __bfloat162float(logits[static_cast<std::size_t>(a)]) >
+                                 __bfloat162float(logits[static_cast<std::size_t>(b)]);
+                      });
+    ids.resize(std::min(k, ids.size()));
+    return ids;
+}
+
+void report_snapshot_metrics(const char* label,
+                             const StateSnapshot& ref,
+                             const StateSnapshot& cand) {
+    const auto logits = compare_vecs(cand.logits, ref.logits);
+    const auto top_ref = top_k_bf16(ref.logits, 5);
+    const auto top_cand = top_k_bf16(cand.logits, 5);
+    std::size_t top5_common = 0;
+    for (const int id : top_cand) {
+        if (std::find(top_ref.begin(), top_ref.end(), id) != top_ref.end()) ++top5_common;
+    }
+
+    double min_conv_cos = 1.0, min_rec_cos = 1.0;
+    double max_conv_rel_l2 = 0.0, max_rec_rel_l2 = 0.0;
+    float max_conv_abs = 0.0f, max_rec_abs = 0.0f;
+    bool state_nonfinite = false;
+    for (int r = 0; r < 2; ++r) {
+        const auto sr = static_cast<std::size_t>(r);
+        for (std::size_t i = 0; i < ref.gdn_conv[sr].size(); ++i) {
+            const auto conv = compare_vecs(cand.gdn_conv[sr][i], ref.gdn_conv[sr][i]);
+            const auto rec = compare_vecs(cand.gdn_rec[sr][i], ref.gdn_rec[sr][i]);
+            state_nonfinite = state_nonfinite || conv.has_nonfinite || rec.has_nonfinite;
+            min_conv_cos = std::min(min_conv_cos, conv.cosine);
+            min_rec_cos = std::min(min_rec_cos, rec.cosine);
+            max_conv_rel_l2 = std::max(max_conv_rel_l2, conv.rel_l2);
+            max_rec_rel_l2 = std::max(max_rec_rel_l2, rec.rel_l2);
+            max_conv_abs = std::max(max_conv_abs, conv.max_abs);
+            max_rec_abs = std::max(max_rec_abs, rec.max_abs);
+        }
+    }
+    if (logits.has_nonfinite || state_nonfinite) {
+        throw std::runtime_error(std::string(label) + " contains nonfinite logits or GDN state");
+    }
+    std::cout << std::fixed << std::setprecision(6)
+              << "METRICS," << label
+              << ",logit_cos=" << logits.cosine
+              << ",logit_rel_l2=" << logits.rel_l2
+              << ",logit_max_abs=" << logits.max_abs
+              << ",top1=" << argmax_bf16(cand.logits) << "/" << argmax_bf16(ref.logits)
+              << ",top5_overlap=" << top5_common << "/5"
+              << ",min_conv_cos=" << min_conv_cos
+              << ",max_conv_rel_l2=" << max_conv_rel_l2
+              << ",max_conv_abs=" << max_conv_abs
+              << ",min_rec_cos=" << min_rec_cos
+              << ",max_rec_rel_l2=" << max_rec_rel_l2
+              << ",max_rec_abs=" << max_rec_abs << '\n';
+}
+
 std::vector<__nv_bfloat16> copy_logits_d2h(const void* d_logits, int vocab_size) {
     std::vector<__nv_bfloat16> host(static_cast<std::size_t>(vocab_size));
     cuda_ok(cudaSetDevice(0), "set device 0 for logits D2H");
@@ -115,14 +182,6 @@ std::vector<T> copy_tensor_d2h(const cuda::DeviceTensor& t, std::size_t elem_cou
             "copy DeviceTensor D2H");
     return host;
 }
-
-struct StateSnapshot {
-    std::vector<__nv_bfloat16> logits;
-    std::array<std::vector<std::vector<__nv_bfloat16>>, 2> gdn_conv;
-    std::array<std::vector<std::vector<float>>, 2> gdn_rec;
-    std::array<std::vector<std::vector<__nv_bfloat16>>, 2> k_caches;
-    std::array<std::vector<std::vector<__nv_bfloat16>>, 2> v_caches;
-};
 
 StateSnapshot capture_snapshot(const runtime::Qwen35DenseTextState& state,
                                const void* d_logits,
@@ -151,6 +210,30 @@ StateSnapshot capture_snapshot(const runtime::Qwen35DenseTextState& state,
         }
     }
     return snap;
+}
+
+void verify_zero_initial_gdn_state(const runtime::Qwen35DenseTextState& state, const char* label) {
+    if (state.sequence_length != 0) {
+        throw std::runtime_error(std::string(label) + " expected an initial sequence length of zero");
+    }
+    for (int r = 0; r < 2; ++r) {
+        const auto& conv_vec = (r == 0) ? state.gdn_conv_states : state.tp1_gdn_conv_states;
+        const auto& rec_vec = (r == 0) ? state.gdn_recurrent_states : state.tp1_gdn_recurrent_states;
+        for (const auto& tensor : conv_vec) {
+            for (const auto v : copy_tensor_d2h<__nv_bfloat16>(tensor)) {
+                if (__bfloat162float(v) != 0.0f) {
+                    throw std::runtime_error(std::string(label) + " expected zero initial GDN convolution state");
+                }
+            }
+        }
+        for (const auto& tensor : rec_vec) {
+            for (const float v : copy_tensor_d2h<float>(tensor)) {
+                if (v != 0.0f) {
+                    throw std::runtime_error(std::string(label) + " expected zero initial GDN recurrent state");
+                }
+            }
+        }
+    }
 }
 
 void verify_snapshots_equal(const char* label,
@@ -261,21 +344,12 @@ int main(int argc, char** argv) {
         cfg.enable_tp2 = true;
         cfg.tp_devices = {0, 1};
         cfg.enable_w6a8_otf = true;
-        cfg.enable_w6a8_temp_i8_prefill = true;
+        cfg.enable_w6a8_temp_i8_prefill = false;
+        cfg.force_w6a8_opt3a_prefill = true;
         cfg.enable_sage_sm86_prefill = true;
         cfg.enable_splitkv_decode = true;
         cfg.enable_concurrent_rope_profiles = true;
         cfg.enable_prefill_cuda_graph = false;
-
-        runtime::Qwen35DenseTextModel model(std::move(cfg));
-        model.load();
-
-        if (model.prefill_cuda_graph_enabled()) {
-            throw std::runtime_error("enable_prefill_cuda_graph must default to false");
-        }
-        if (!model.using_sage_int8_sm86_prefill()) {
-            throw std::runtime_error("expected SageAttention INT8 SM86 active");
-        }
 
         void* d_logits = nullptr;
         cuda_ok(cudaSetDevice(0), "set device 0");
@@ -290,6 +364,53 @@ int main(int argc, char** argv) {
             128000, 791, 1893, 315, 279, 5780, 315, 11819, 374, 311,
             3488, 264, 4221, 311, 279, 3485, 13, 198, 128001, 40,
             649, 1505, 420, 1495, 11, 477, 539, 30, 198};
+
+        const auto p2k_a = make_prompt(seed_a, 2048);
+        StateSnapshot snap_wy_2k;
+        {
+            auto wy_cfg = cfg;
+            wy_cfg.gdn_prefill_backend = runtime::GdnPrefillBackend::Auto;
+            runtime::Qwen35DenseTextModel wy_model(std::move(wy_cfg));
+            wy_model.load();
+            if (!wy_model.using_gdn_wy_prefill() || !wy_model.using_sage_int8_sm86_prefill()) {
+                throw std::runtime_error("expected eager auto dispatch to resolve GDN WY v4 and Sage INT8");
+            }
+            if (wy_model.resolved_kv_cache_backend() != runtime::KvCacheBackend::ContiguousBf16) {
+                throw std::runtime_error("expected contiguous BF16 KV cache");
+            }
+            auto wy_state = wy_model.create_state(1, wy_model.config().max_seq_len);
+            verify_zero_initial_gdn_state(wy_state, "eager WY");
+            wy_model.forward_batched(p2k_a, 1, 2048, wy_state, d_logits, true, nullptr);
+            const auto& calls = wy_model.last_stage_timings();
+            if (calls.exl3_w6a8_opt3a_calls == 0 || calls.exl3_temp_i8_calls != 0 ||
+                calls.exl3_fp16_fallback_calls != 0) {
+                throw std::runtime_error("eager WY control did not execute EXL3 opt3a exclusively");
+            }
+            std::cout << "BACKENDS,eager_wy,gdn=wy_v4,exl3=opt3a,opt3a_calls="
+                      << calls.exl3_w6a8_opt3a_calls << ",temp_i8_calls=" << calls.exl3_temp_i8_calls << '\n';
+            snap_wy_2k = capture_snapshot(wy_state, d_logits, info.vocab_size, 2048);
+        }
+
+        cfg.gdn_prefill_backend = runtime::GdnPrefillBackend::RecurrenceFp32;
+        runtime::Qwen35DenseTextModel model(std::move(cfg));
+        model.load();
+        if (model.prefill_cuda_graph_enabled()) {
+            throw std::runtime_error("enable_prefill_cuda_graph must default to false");
+        }
+        if (!model.using_sage_int8_sm86_prefill()) {
+            throw std::runtime_error("expected SageAttention INT8 SM86 active");
+        }
+        if (model.using_gdn_wy_prefill() ||
+            model.resolved_gdn_prefill_backend() != runtime::GdnPrefillBackend::RecurrenceFp32) {
+            throw std::runtime_error("eager/graph control must resolve GDN FP32 recurrence");
+        }
+        if (model.resolved_kv_cache_backend() != runtime::KvCacheBackend::ContiguousBf16) {
+            throw std::runtime_error("expected contiguous BF16 KV cache");
+        }
+        std::cout << "CONFIG,tp=2,devices=0/1,kv=contiguous_bf16,attention=sage_int8_sm86"
+                  << ",max_seq_len=" << model.config().max_seq_len
+                  << ",max_forward_tokens=" << model.config().max_forward_tokens
+                  << ",chunk_tokens=2048,rope=eager_native,graph_capture=per-test\n";
 
         if (sanitizer_fast) {
             auto st = model.create_state(1, 4096);
@@ -320,15 +441,23 @@ int main(int argc, char** argv) {
         }
 
         // 1. Classical reference snapshots.
-        const auto p2k_a = make_prompt(seed_a, 2048);
         const auto p8k_a = make_prompt(seed_a, 8192);
         const auto p2k_b = make_prompt(seed_b, 2048, 3);
         const auto p29 = make_prompt(seed_a, 29);
         const auto p2500 = make_prompt(seed_b, 2500);
 
         auto st_ref_2k = model.create_state(1, 8192);
+        verify_zero_initial_gdn_state(st_ref_2k, "eager recurrence");
         model.forward_batched(p2k_a, 1, 2048, st_ref_2k, d_logits, true, nullptr);
         const auto snap_ref_2k = capture_snapshot(st_ref_2k, d_logits, info.vocab_size, 2048);
+        const auto& eager_calls = model.last_stage_timings();
+        if (eager_calls.exl3_w6a8_opt3a_calls == 0 || eager_calls.exl3_temp_i8_calls != 0 ||
+            eager_calls.exl3_fp16_fallback_calls != 0) {
+            throw std::runtime_error("eager recurrence control did not execute EXL3 opt3a exclusively");
+        }
+        std::cout << "BACKENDS,eager_recurrence,gdn=recurrence_fp32,exl3=opt3a,opt3a_calls="
+                  << eager_calls.exl3_w6a8_opt3a_calls << ",temp_i8_calls=" << eager_calls.exl3_temp_i8_calls << '\n';
+        report_snapshot_metrics("eager_wy_v4_vs_recurrence_fp32", snap_ref_2k, snap_wy_2k);
 
         auto st_ref_8k = model.create_state(1, 8192);
         model.forward_batched(p8k_a, 1, 8192, st_ref_8k, d_logits, true, nullptr);
@@ -354,6 +483,7 @@ int main(int argc, char** argv) {
         // 2. Capture & validate reusable Prefill CUDA Graph.
         auto st_graph = model.create_state(1, 8192);
         model.warmup_prefill_cuda_graph(st_graph);
+        verify_zero_initial_gdn_state(st_graph, "CUDA Graph recurrence");
         model.set_prefill_cuda_graph_enabled(true);
 
         const auto cap_stats = model.prefill_cuda_graph_stats();
@@ -372,7 +502,26 @@ int main(int argc, char** argv) {
         // 2K replay on st_graph.
         model.forward_batched(p2k_a, 1, 2048, st_graph, d_logits, true, nullptr);
         const auto snap_g_2k = capture_snapshot(st_graph, d_logits, info.vocab_size, 2048);
+        const auto& graph_calls = model.last_stage_timings();
+        if (graph_calls.exl3_w6a8_opt3a_calls == 0 || graph_calls.exl3_temp_i8_calls != 0 ||
+            graph_calls.exl3_fp16_fallback_calls != 0) {
+            throw std::runtime_error("CUDA Graph control did not execute EXL3 opt3a exclusively");
+        }
+        std::cout << "BACKENDS,graph_recurrence,gdn=recurrence_fp32,exl3=opt3a,opt3a_calls="
+                  << graph_calls.exl3_w6a8_opt3a_calls << ",temp_i8_calls="
+                  << graph_calls.exl3_temp_i8_calls << '\n';
+        report_snapshot_metrics("graph_recurrence_fp32_vs_eager_recurrence_fp32", snap_ref_2k, snap_g_2k);
         verify_snapshots_equal("graph_2k", snap_ref_2k, snap_g_2k, 0.99999, 0.99999);
+
+        // One eager decode step after graph replay must preserve recurrent and KV state.
+        const std::vector<std::int32_t> decode_token{seed_b.front()};
+        model.forward_batched(decode_token, 1, 1, st_ref_2k, d_logits, true, nullptr);
+        const auto snap_decode_ref = capture_snapshot(st_ref_2k, d_logits, info.vocab_size, 2049);
+        model.forward_batched(decode_token, 1, 1, st_graph, d_logits, true, nullptr);
+        const auto snap_decode_graph = capture_snapshot(st_graph, d_logits, info.vocab_size, 2049);
+        report_snapshot_metrics("decode_after_graph_replay", snap_decode_ref, snap_decode_graph);
+        verify_snapshots_equal("decode_after_graph_replay", snap_decode_ref, snap_decode_graph,
+                               0.99999, 0.99999);
 
         // 8K multi-chunk replay (4 chunks: past_len 0->2048->4096->6144) after reset.
         st_graph.reset();
@@ -414,7 +563,7 @@ int main(int argc, char** argv) {
         if (end_stats.graph_captures != 1) {
             throw std::runtime_error("expected exactly 1 reusable graph capture across all replays");
         }
-        if (end_stats.graph_replays != 9 || end_stats.fallback_chunks != 2) {
+        if (end_stats.graph_replays != 9 || end_stats.fallback_chunks != 4) {
             throw std::runtime_error("unexpected replay/fallback count");
         }
 

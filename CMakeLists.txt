@@ -507,6 +507,8 @@ if(BUILD_TESTING)
     )
     target_include_directories(prefill_cuda_graph_test PRIVATE include)
     target_link_libraries(prefill_cuda_graph_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME prefill_cuda_graph COMMAND prefill_cuda_graph_test)
+    set_tests_properties(prefill_cuda_graph PROPERTIES TIMEOUT 600)
 
     add_executable(gdn_wy_prefill_test
         tests/gdn_wy_prefill_test.cu
