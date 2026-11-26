@@ -969,6 +969,7 @@ void kvarn_sm86_decode_splitkv_stage1_kernel(
                 for (int off = 16; off > 0; off >>= 1) {
                     tsum += __shfl_xor_sync(0xffffffffu, tsum, off);
                 }
+                __syncwarp(0xffffffffu);
                 if (lane == 0) {
                     sh_running_sum[q] = sh_running_sum[q] * rsc + tsum;
                     sh_running_max[q] = nmax;
@@ -1182,14 +1183,40 @@ void launch_kvarn_sm86_prefill_gqa(const KvarnPagedKvCache& cache,
                                     int num_q_heads,
                                     KvarnPvMmaMode pv_mma_mode,
                                     cudaStream_t stream) {
-    const auto& cfg = cache.config();
+    launch_kvarn_sm86_prefill_gqa(cache.storage_view(), sequence_id, q_rot_bf16,
+                                  gate_bf16, scratch, attn_out_bf16, seq_len,
+                                  past_len, num_q_heads, pv_mma_mode, stream);
+}
+
+void launch_kvarn_sm86_prefill_gqa(const KvarnStorageView& storage,
+                                    int sequence_id,
+                                    const void* q_rot_bf16,
+                                    const void* gate_bf16,
+                                    const KvarnAttentionScratch& scratch,
+                                    void* attn_out_bf16,
+                                    int seq_len,
+                                    int past_len,
+                                    int num_q_heads,
+                                    KvarnPvMmaMode pv_mma_mode,
+                                    cudaStream_t stream) {
     if (!q_rot_bf16 || !gate_bf16 || !attn_out_bf16 || !scratch.q_i8 || !scratch.q_scales ||
-        seq_len <= 0 || past_len < 0 || past_len + seq_len > cfg.max_seq_len ||
-        num_q_heads <= 0 || (num_q_heads % cfg.num_kv_heads) != 0) {
+        !storage.k_data || !storage.k_meta || !storage.v_data || !storage.v_meta ||
+        !storage.page_table || !storage.page_to_pool_slot || seq_len <= 0 || past_len < 0 ||
+        storage.page_size != kGroupSize || storage.head_dim != kHeadDim ||
+        (storage.k_bits != 8 && storage.k_bits != 4) || storage.v_bits != 2 ||
+        (storage.protect_k_sink_tail && !storage.tail_k_pool_bf16) ||
+        storage.num_kv_heads <= 0 || storage.pages_per_sequence <= 0 ||
+        storage.max_sequences <= 0 || storage.max_physical_pages <= 0 ||
+        storage.max_seq_len <= 0 || seq_len > storage.max_seq_len ||
+        static_cast<std::int64_t>(storage.pages_per_sequence) * storage.page_size <
+            storage.max_seq_len ||
+        past_len > storage.max_seq_len - seq_len || sequence_id < 0 ||
+        sequence_id >= storage.max_sequences ||
+        num_q_heads <= 0 || (num_q_heads % storage.num_kv_heads) != 0) {
         throw std::invalid_argument("launch_kvarn_sm86_prefill_gqa invalid arguments");
     }
-    cuda::DeviceGuard guard(cfg.device_id);
-    verify_sm86_device(cfg.device_id);
+    cuda::DeviceGuard guard(storage.device_id);
+    verify_sm86_device(storage.device_id);
 
     const dim3 q_grid(static_cast<unsigned int>((seq_len + 3) / 4),
                       static_cast<unsigned int>(num_q_heads));
@@ -1202,30 +1229,30 @@ void launch_kvarn_sm86_prefill_gqa(const KvarnPagedKvCache& cache,
     cuda::cuda_check(cudaGetLastError(), "kvarn_quantize_q_rot_kernel");
 
     const std::size_t pt_row_off =
-        static_cast<std::size_t>(sequence_id) * cache.pages_per_sequence();
+        static_cast<std::size_t>(sequence_id) * storage.pages_per_sequence;
     const dim3 attn_grid(static_cast<unsigned int>((seq_len + kPrefillQueryTile - 1) / kPrefillQueryTile),
                          static_cast<unsigned int>(num_q_heads));
-    const bool is_k4 = (cfg.k_bits == 4);
+    const bool is_k4 = (storage.k_bits == 4);
 
     auto launch = [&]<int kPv, bool kK4>() {
         kvarn_sm86_prefill_gqa_kernel<kPv, kK4><<<attn_grid, kPrefillThreads, 0, stream>>>(
             scratch.q_i8,
             scratch.q_scales,
             static_cast<const __nv_bfloat16*>(gate_bf16),
-            cache.k_data(),
-            cache.k_meta(),
-            cache.v_data(),
-            cache.v_meta(),
-            static_cast<const __nv_bfloat16*>(cache.tail_k_pool_bf16()),
-            static_cast<const __nv_bfloat16*>(cache.tail_v_pool_bf16()),
-            cache.page_table() + pt_row_off,
-            cache.page_to_pool_slot(),
+            storage.k_data,
+            storage.k_meta,
+            storage.v_data,
+            storage.v_meta,
+            static_cast<const __nv_bfloat16*>(storage.tail_k_pool_bf16),
+            static_cast<const __nv_bfloat16*>(storage.tail_v_pool_bf16),
+            storage.page_table + pt_row_off,
+            storage.page_to_pool_slot,
             static_cast<__nv_bfloat16*>(attn_out_bf16),
             seq_len,
             past_len,
             num_q_heads,
-            cfg.num_kv_heads,
-            cfg.protect_k_sink_tail);
+            storage.num_kv_heads,
+            storage.protect_k_sink_tail);
     };
 
     if (pv_mma_mode == KvarnPvMmaMode::Int8Mma) {
@@ -1251,17 +1278,48 @@ void launch_kvarn_sm86_decode_splitkv(const KvarnPagedKvCache& cache,
                                       int num_splits,
                                       KvarnPvMmaMode pv_mma_mode,
                                       cudaStream_t stream) {
+    launch_kvarn_sm86_decode_splitkv(cache.storage_view(), host_or_dev_seq_ids,
+        host_or_dev_past_lens, seq_arrays_are_device, q_rot_bf16, gate_bf16,
+        scratch, attn_out_bf16, batch_size, num_q_heads, num_splits,
+        pv_mma_mode, stream);
+}
+
+void launch_kvarn_sm86_decode_splitkv(const KvarnStorageView& storage,
+                                      const int* host_or_dev_seq_ids,
+                                      const int* host_or_dev_past_lens,
+                                      bool seq_arrays_are_device,
+                                      const void* q_rot_bf16,
+                                      const void* gate_bf16,
+                                      const KvarnAttentionScratch& scratch,
+                                      void* attn_out_bf16,
+                                      int batch_size,
+                                      int num_q_heads,
+                                      int num_splits,
+                                      KvarnPvMmaMode pv_mma_mode,
+                                      cudaStream_t stream) {
     (void)pv_mma_mode;
-    const auto& cfg = cache.config();
-    const int gqa_ratio = num_q_heads / cfg.num_kv_heads;
     if (!q_rot_bf16 || !gate_bf16 || !attn_out_bf16 || batch_size <= 0 ||
-        num_q_heads <= 0 || (num_q_heads % cfg.num_kv_heads) != 0 ||
-        gqa_ratio > kMaxDecodeGqa || num_splits <= 0 ||
+        !storage.k_data || !storage.k_meta || !storage.v_data || !storage.v_meta ||
+        !storage.page_table || !storage.page_to_pool_slot ||
+        storage.page_size != kGroupSize || storage.head_dim != kHeadDim ||
+        (storage.k_bits != 8 && storage.k_bits != 4) || storage.v_bits != 2 ||
+        (storage.protect_k_sink_tail && !storage.tail_k_pool_bf16) ||
+        storage.num_kv_heads <= 0 || storage.pages_per_sequence <= 0 ||
+        storage.max_sequences <= 0 || storage.max_physical_pages <= 0 ||
+        storage.max_seq_len <= 0 ||
+        static_cast<std::int64_t>(storage.pages_per_sequence) * storage.page_size <
+            storage.max_seq_len ||
+        num_q_heads <= 0 || (num_q_heads % storage.num_kv_heads) != 0 ||
+        num_splits <= 0 ||
         (num_splits > 1 && (!scratch.partial_output_f32 || !scratch.partial_lse_f32))) {
         throw std::invalid_argument("launch_kvarn_sm86_decode_splitkv invalid arguments");
     }
-    cuda::DeviceGuard guard(cfg.device_id);
-    verify_sm86_device(cfg.device_id);
+    const int gqa_ratio = num_q_heads / storage.num_kv_heads;
+    if (gqa_ratio > kMaxDecodeGqa) {
+        throw std::invalid_argument("launch_kvarn_sm86_decode_splitkv invalid GQA ratio");
+    }
+    cuda::DeviceGuard guard(storage.device_id);
+    verify_sm86_device(storage.device_id);
 
     const std::int32_t* d_seq_ids = nullptr;
     const std::int32_t* d_past_lens = nullptr;
@@ -1294,37 +1352,47 @@ void launch_kvarn_sm86_decode_splitkv(const KvarnPagedKvCache& cache,
     } else {
         throw std::invalid_argument("launch_kvarn_sm86_decode_splitkv requires seq_ids and past_lens");
     }
+    if (!seq_arrays_are_device) {
+        for (int i = 0; i < batch_size; ++i) {
+            if (host_or_dev_seq_ids[i] < 0 ||
+                host_or_dev_seq_ids[i] >= storage.max_sequences ||
+                host_or_dev_past_lens[i] < 0 ||
+                host_or_dev_past_lens[i] > storage.max_seq_len) {
+                throw std::invalid_argument("launch_kvarn_sm86_decode_splitkv sequence is out of bounds");
+            }
+        }
+    }
 
-    const dim3 grid(static_cast<unsigned int>(batch_size * cfg.num_kv_heads),
+    const dim3 grid(static_cast<unsigned int>(batch_size * storage.num_kv_heads),
                     static_cast<unsigned int>(num_splits));
-    const bool is_k4 = (cfg.k_bits == 4);
+    const bool is_k4 = (storage.k_bits == 4);
 
     if (is_k4) {
         kvarn_sm86_decode_splitkv_stage1_kernel<true><<<grid, kDecodeThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q_rot_bf16),
             static_cast<const __nv_bfloat16*>(gate_bf16),
-            cache.k_data(), cache.k_meta(), cache.v_data(), cache.v_meta(),
-            static_cast<const __nv_bfloat16*>(cache.tail_k_pool_bf16()),
-            static_cast<const __nv_bfloat16*>(cache.tail_v_pool_bf16()),
-            cache.page_table(), cache.page_to_pool_slot(),
+            storage.k_data, storage.k_meta, storage.v_data, storage.v_meta,
+            static_cast<const __nv_bfloat16*>(storage.tail_k_pool_bf16),
+            static_cast<const __nv_bfloat16*>(storage.tail_v_pool_bf16),
+            storage.page_table, storage.page_to_pool_slot,
             d_seq_ids, d_past_lens,
             scratch.partial_output_f32, scratch.partial_lse_f32,
             static_cast<__nv_bfloat16*>(attn_out_bf16),
-            uniform_seq_id, uniform_past_len, cache.pages_per_sequence(),
-            num_q_heads, cfg.num_kv_heads, num_splits, cfg.protect_k_sink_tail);
+            uniform_seq_id, uniform_past_len, storage.pages_per_sequence,
+            num_q_heads, storage.num_kv_heads, num_splits, storage.protect_k_sink_tail);
     } else {
         kvarn_sm86_decode_splitkv_stage1_kernel<false><<<grid, kDecodeThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q_rot_bf16),
             static_cast<const __nv_bfloat16*>(gate_bf16),
-            cache.k_data(), cache.k_meta(), cache.v_data(), cache.v_meta(),
-            static_cast<const __nv_bfloat16*>(cache.tail_k_pool_bf16()),
-            static_cast<const __nv_bfloat16*>(cache.tail_v_pool_bf16()),
-            cache.page_table(), cache.page_to_pool_slot(),
+            storage.k_data, storage.k_meta, storage.v_data, storage.v_meta,
+            static_cast<const __nv_bfloat16*>(storage.tail_k_pool_bf16),
+            static_cast<const __nv_bfloat16*>(storage.tail_v_pool_bf16),
+            storage.page_table, storage.page_to_pool_slot,
             d_seq_ids, d_past_lens,
             scratch.partial_output_f32, scratch.partial_lse_f32,
             static_cast<__nv_bfloat16*>(attn_out_bf16),
-            uniform_seq_id, uniform_past_len, cache.pages_per_sequence(),
-            num_q_heads, cfg.num_kv_heads, num_splits, cfg.protect_k_sink_tail);
+            uniform_seq_id, uniform_past_len, storage.pages_per_sequence,
+            num_q_heads, storage.num_kv_heads, num_splits, storage.protect_k_sink_tail);
     }
     cuda::cuda_check(cudaGetLastError(), "kvarn_sm86_decode_splitkv_stage1_kernel");
 

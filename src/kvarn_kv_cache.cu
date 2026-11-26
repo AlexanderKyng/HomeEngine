@@ -422,6 +422,7 @@ void kvarn_flush_v2_tiles_kernel(const __nv_bfloat16* __restrict__ tail_v_pool,
                 var_sum += d * d;
             }
             const float var_tot = warp_reduce_sum(var_sum);
+            __syncwarp(0xffffffffu);
             if (lane == 0) {
                 const float sig_r = fminf(1e3f, fmaxf(1e-3f, sqrtf(var_tot * (1.0f / 255.0f))));
                 const float lsr = fminf(10.0f, fmaxf(-0.3f, s.log_sr[r] + logf(sig_r)));
@@ -813,6 +814,12 @@ void kvarn_debug_dequant_page_kernel(const std::int8_t* __restrict__ k_data,
 
 }  // namespace
 
+namespace {
+void launch_kvarn_storage_flush(const KvarnStorageView &storage,
+                                const KvarnAppendFlushPlan &plan,
+                                cudaStream_t stream);
+}
+
 struct KvarnPagedKvCache::Impl {
     explicit Impl(KvarnPagedKvCacheConfig cfg) : config(std::move(cfg)) {
         if (config.device_id < 0 || config.max_sequences <= 0 || config.max_seq_len <= 0 ||
@@ -1127,7 +1134,8 @@ struct KvarnPagedKvCache::Impl {
         }
     }
 
-    void launch_flushes(std::size_t flush_base, int flush_count, cudaStream_t stream) {
+    void upload_flush_schedule(std::size_t flush_base, int flush_count,
+                               cudaStream_t stream) {
         if (flush_count <= 0) return;
         cuda::cuda_check(cudaMemcpyAsync(
             d_flush_pages, h_flush_pages + flush_base,
@@ -1139,30 +1147,24 @@ struct KvarnPagedKvCache::Impl {
             static_cast<std::size_t>(flush_count) * sizeof(std::int32_t),
             cudaMemcpyHostToDevice, stream),
             "copy KVarN flush pool slots");
+    }
 
-        const dim3 grid(static_cast<unsigned int>(config.num_kv_heads),
-                        static_cast<unsigned int>(flush_count));
-        if (config.k_bits == 4) {
-            kvarn_flush_k4_tiles_kernel<<<grid, 256, sizeof(KvarnFlushV2Smem), stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(d_tail_k_pool),
-                d_k_data,
-                d_k_meta,
-                d_flush_pages,
-                d_flush_slots,
-                config.num_kv_heads,
-                config.sinkhorn_iters);
-            cuda::cuda_check(cudaGetLastError(), "kvarn_flush_k4_tiles_kernel");
-        }
-        kvarn_flush_v2_tiles_kernel<<<grid, 256, sizeof(KvarnFlushV2Smem), stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(d_tail_v_pool),
-            d_v_data,
-            d_v_meta,
-            d_flush_pages,
-            d_flush_slots,
-            d_page_to_pool_slot,
-            config.num_kv_heads,
-            config.sinkhorn_iters);
-        cuda::cuda_check(cudaGetLastError(), "kvarn_flush_v2_tiles_kernel");
+    void launch_flushes(std::size_t flush_base, int flush_count, cudaStream_t stream) {
+        if (flush_count <= 0) return;
+        upload_flush_schedule(flush_base, flush_count, stream);
+        KvarnStorageView storage{};
+        storage.k_bits = config.k_bits;
+        storage.num_kv_heads = config.num_kv_heads;
+        storage.k_data = d_k_data;
+        storage.k_meta = d_k_meta;
+        storage.v_data = d_v_data;
+        storage.v_meta = d_v_meta;
+        storage.tail_k_pool_bf16 = d_tail_k_pool;
+        storage.tail_v_pool_bf16 = d_tail_v_pool;
+        storage.page_to_pool_slot = d_page_to_pool_slot;
+        const KvarnAppendFlushPlan plan{0, 0, 0, flush_count,
+            config.sinkhorn_iters, d_flush_pages, d_flush_slots};
+        launch_kvarn_storage_flush(storage, plan, stream);
         flushed_v_tiles += static_cast<std::size_t>(flush_count) * config.num_kv_heads;
     }
 
@@ -1315,37 +1317,16 @@ void KvarnPagedKvCache::append_fused_prep(int sequence_id,
     int flush_count = 0;
     impl_->prepare_append_locked(sequence_id, token_count, old_len, flush_base, flush_count, stream);
 
-    const std::size_t row_off = static_cast<std::size_t>(sequence_id) * impl_->pages_per_sequence;
-    const dim3 grid(static_cast<unsigned int>(num_q_heads + impl_->config.num_kv_heads),
-                    static_cast<unsigned int>(token_count));
-    kvarn_prep_qkv_rope_had256_append_kernel<<<grid, 32, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q_proj_bf16),
-        static_cast<const __nv_bfloat16*>(k_proj_bf16),
-        static_cast<const __nv_bfloat16*>(v_proj_bf16),
-        static_cast<const __nv_bfloat16*>(q_norm_w_bf16),
-        static_cast<const __nv_bfloat16*>(k_norm_w_bf16),
-        static_cast<const __nv_bfloat16*>(pos_cos_bf16),
-        static_cast<const __nv_bfloat16*>(pos_sin_bf16),
-        static_cast<__nv_bfloat16*>(q_rot_out_bf16),
-        static_cast<__nv_bfloat16*>(gate_out_bf16),
-        impl_->d_k_data,
-        impl_->d_k_meta,
-        reinterpret_cast<__nv_bfloat16*>(impl_->d_tail_k_pool),
-        reinterpret_cast<__nv_bfloat16*>(impl_->d_tail_v_pool),
-        impl_->d_page_table + row_off,
-        impl_->d_page_to_pool_slot,
-        nullptr,
-        nullptr,
-        impl_->pages_per_sequence,
-        old_len,
-        num_q_heads,
-        impl_->config.num_kv_heads,
-        rotary_dim,
-        rms_norm_eps,
-        impl_->config.k_bits);
-    cuda::cuda_check(cudaGetLastError(), "kvarn_prep_qkv_rope_had256_append_kernel");
-
-    impl_->launch_flushes(flush_base, flush_count, stream);
+    impl_->upload_flush_schedule(flush_base, flush_count, stream);
+    const KvarnAppendFlushPlan plan{sequence_id, old_len, token_count,
+        flush_count, impl_->config.sinkhorn_iters, impl_->d_flush_pages,
+        impl_->d_flush_slots};
+    launch_kvarn_append_fused_prep(storage_view(), q_proj_bf16, k_proj_bf16,
+        v_proj_bf16, q_norm_w_bf16, k_norm_w_bf16, pos_cos_bf16, pos_sin_bf16,
+        q_rot_out_bf16, gate_out_bf16, plan, num_q_heads, rotary_dim,
+        rms_norm_eps, stream);
+    impl_->flushed_v_tiles += static_cast<std::size_t>(flush_count) *
+        impl_->config.num_kv_heads;
     impl_->sequence_lengths[static_cast<std::size_t>(sequence_id)] = old_len + token_count;
 }
 
@@ -1365,26 +1346,144 @@ void KvarnPagedKvCache::append_kv(int sequence_id,
     int flush_count = 0;
     impl_->prepare_append_locked(sequence_id, token_count, old_len, flush_base, flush_count, stream);
 
-    const std::size_t row_off = static_cast<std::size_t>(sequence_id) * impl_->pages_per_sequence;
-    const dim3 grid(static_cast<unsigned int>(impl_->config.num_kv_heads),
-                    static_cast<unsigned int>(token_count));
+    impl_->upload_flush_schedule(flush_base, flush_count, stream);
+    const KvarnAppendFlushPlan plan{sequence_id, old_len, token_count,
+        flush_count, impl_->config.sinkhorn_iters, impl_->d_flush_pages,
+        impl_->d_flush_slots};
+    launch_kvarn_append_kv(storage_view(), k_bf16, v_bf16, plan,
+                           apply_hadamard, stream);
+    impl_->flushed_v_tiles += static_cast<std::size_t>(flush_count) *
+        impl_->config.num_kv_heads;
+    impl_->sequence_lengths[static_cast<std::size_t>(sequence_id)] = old_len + token_count;
+}
+
+namespace {
+
+void launch_kvarn_storage_flush(const KvarnStorageView &storage,
+                                const KvarnAppendFlushPlan &plan,
+                                cudaStream_t stream) {
+    if (plan.flush_count == 0) return;
+    const dim3 grid(static_cast<unsigned int>(storage.num_kv_heads),
+                    static_cast<unsigned int>(plan.flush_count));
+    if (storage.k_bits == 4) {
+        kvarn_flush_k4_tiles_kernel<<<grid, 256, sizeof(KvarnFlushV2Smem), stream>>>(
+            static_cast<const __nv_bfloat16*>(storage.tail_k_pool_bf16),
+            storage.k_data, storage.k_meta,
+            plan.flush_physical_pages, plan.flush_pool_slots,
+            storage.num_kv_heads, plan.sinkhorn_iters);
+        cuda::cuda_check(cudaGetLastError(), "kvarn_flush_k4_tiles_kernel");
+    }
+    kvarn_flush_v2_tiles_kernel<<<grid, 256, sizeof(KvarnFlushV2Smem), stream>>>(
+        static_cast<const __nv_bfloat16*>(storage.tail_v_pool_bf16),
+        storage.v_data, storage.v_meta,
+        plan.flush_physical_pages, plan.flush_pool_slots,
+        storage.page_to_pool_slot, storage.num_kv_heads, plan.sinkhorn_iters);
+    cuda::cuda_check(cudaGetLastError(), "kvarn_flush_v2_tiles_kernel");
+}
+
+void validate_external_append(const KvarnStorageView &storage,
+                              const KvarnAppendFlushPlan &plan) {
+    if (storage.device_id < 0 || storage.page_size != kGroupSize ||
+        storage.head_dim != kHeadDim || storage.num_kv_heads <= 0 ||
+        storage.max_sequences <= 0 || storage.max_seq_len <= 0 ||
+        storage.pages_per_sequence <= 0 || storage.max_physical_pages <= 0 ||
+        static_cast<std::int64_t>(storage.pages_per_sequence) * storage.page_size <
+            storage.max_seq_len ||
+        (storage.k_bits != 8 && storage.k_bits != 4) || storage.v_bits != 2 ||
+        !storage.k_data || !storage.k_meta || !storage.v_data || !storage.v_meta ||
+        !storage.tail_k_pool_bf16 || !storage.tail_v_pool_bf16 ||
+        !storage.page_to_pool_slot || !storage.page_table ||
+        plan.sequence_id < 0 || plan.sequence_id >= storage.max_sequences ||
+        plan.old_len < 0 || plan.token_count <= 0 ||
+        plan.token_count > storage.max_seq_len ||
+        plan.old_len > storage.max_seq_len - plan.token_count ||
+        plan.flush_count < 0 || plan.sinkhorn_iters <= 0 ||
+        (plan.flush_count > 0 &&
+         (!plan.flush_physical_pages || !plan.flush_pool_slots))) {
+        throw std::invalid_argument("KVarN external append view or plan is invalid");
+    }
+}
+
+}  // namespace
+
+void launch_kvarn_flush(const KvarnStorageView &storage,
+                         const KvarnAppendFlushPlan &plan,
+                         cudaStream_t stream) {
+    validate_external_append(storage, plan);
+    cuda::DeviceGuard guard(storage.device_id);
+    launch_kvarn_storage_flush(storage, plan, stream);
+}
+
+void launch_kvarn_append_kv(const KvarnStorageView &storage,
+                            const void *k_bf16,
+                            const void *v_bf16,
+                            const KvarnAppendFlushPlan &plan,
+                            bool apply_hadamard,
+                            cudaStream_t stream) {
+    if (!k_bf16 || !v_bf16) {
+        throw std::invalid_argument("launch_kvarn_append_kv inputs are null");
+    }
+    validate_external_append(storage, plan);
+    cuda::DeviceGuard guard(storage.device_id);
+    const std::size_t row_off = static_cast<std::size_t>(plan.sequence_id) * storage.pages_per_sequence;
+    const dim3 grid(static_cast<unsigned int>(storage.num_kv_heads),
+                    static_cast<unsigned int>(plan.token_count));
     kvarn_append_kv_kernel<<<grid, 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(k_bf16),
         static_cast<const __nv_bfloat16*>(v_bf16),
-        impl_->d_k_data,
-        impl_->d_k_meta,
-        reinterpret_cast<__nv_bfloat16*>(impl_->d_tail_k_pool),
-        reinterpret_cast<__nv_bfloat16*>(impl_->d_tail_v_pool),
-        impl_->d_page_table + row_off,
-        impl_->d_page_to_pool_slot,
-        old_len,
-        impl_->config.num_kv_heads,
-        apply_hadamard,
-        impl_->config.k_bits);
+        storage.k_data, storage.k_meta,
+        static_cast<__nv_bfloat16*>(storage.tail_k_pool_bf16),
+        static_cast<__nv_bfloat16*>(storage.tail_v_pool_bf16),
+        storage.page_table + row_off, storage.page_to_pool_slot,
+        plan.old_len, storage.num_kv_heads, apply_hadamard, storage.k_bits);
     cuda::cuda_check(cudaGetLastError(), "kvarn_append_kv_kernel");
+    launch_kvarn_storage_flush(storage, plan, stream);
+}
 
-    impl_->launch_flushes(flush_base, flush_count, stream);
-    impl_->sequence_lengths[static_cast<std::size_t>(sequence_id)] = old_len + token_count;
+void launch_kvarn_append_fused_prep(const KvarnStorageView &storage,
+                                    const void *q_proj_bf16,
+                                    const void *k_proj_bf16,
+                                    const void *v_proj_bf16,
+                                    const void *q_norm_w_bf16,
+                                    const void *k_norm_w_bf16,
+                                    const void *pos_cos_bf16,
+                                    const void *pos_sin_bf16,
+                                    void *q_rot_out_bf16,
+                                    void *gate_out_bf16,
+                                    const KvarnAppendFlushPlan &plan,
+                                    int num_q_heads,
+                                    int rotary_dim,
+                                    float rms_norm_eps,
+                                    cudaStream_t stream) {
+    if (!q_proj_bf16 || !k_proj_bf16 || !v_proj_bf16 || !q_norm_w_bf16 ||
+        !k_norm_w_bf16 || !pos_cos_bf16 || !pos_sin_bf16 || !q_rot_out_bf16 ||
+        !gate_out_bf16 || num_q_heads <= 0 || rotary_dim != 64) {
+        throw std::invalid_argument("launch_kvarn_append_fused_prep inputs are invalid");
+    }
+    validate_external_append(storage, plan);
+    cuda::DeviceGuard guard(storage.device_id);
+    const std::size_t row_off = static_cast<std::size_t>(plan.sequence_id) * storage.pages_per_sequence;
+    const dim3 grid(static_cast<unsigned int>(num_q_heads + storage.num_kv_heads),
+                    static_cast<unsigned int>(plan.token_count));
+    kvarn_prep_qkv_rope_had256_append_kernel<<<grid, 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q_proj_bf16),
+        static_cast<const __nv_bfloat16*>(k_proj_bf16),
+        static_cast<const __nv_bfloat16*>(v_proj_bf16),
+        static_cast<const __nv_bfloat16*>(q_norm_w_bf16),
+        static_cast<const __nv_bfloat16*>(k_norm_w_bf16),
+        static_cast<const __nv_bfloat16*>(pos_cos_bf16),
+        static_cast<const __nv_bfloat16*>(pos_sin_bf16),
+        static_cast<__nv_bfloat16*>(q_rot_out_bf16),
+        static_cast<__nv_bfloat16*>(gate_out_bf16),
+        storage.k_data, storage.k_meta,
+        static_cast<__nv_bfloat16*>(storage.tail_k_pool_bf16),
+        static_cast<__nv_bfloat16*>(storage.tail_v_pool_bf16),
+        storage.page_table + row_off, storage.page_to_pool_slot,
+        nullptr, nullptr, storage.pages_per_sequence, plan.old_len,
+        num_q_heads, storage.num_kv_heads, rotary_dim, rms_norm_eps,
+        storage.k_bits);
+    cuda::cuda_check(cudaGetLastError(), "kvarn_prep_qkv_rope_had256_append_kernel");
+    launch_kvarn_storage_flush(storage, plan, stream);
 }
 
 void KvarnPagedKvCache::append_fused_prep_batched(const int* sequence_ids,
@@ -1489,6 +1588,41 @@ void KvarnPagedKvCache::append_fused_prep_batched(const int* sequence_ids,
 
 const KvarnPagedKvCacheConfig& KvarnPagedKvCache::config() const noexcept { return impl_->config; }
 
+KvarnStorageView KvarnPagedKvCache::storage_view() const noexcept {
+    const auto &cfg = impl_->config;
+    KvarnStorageView view{};
+    view.device_id = cfg.device_id;
+    view.page_size = cfg.page_size;
+    view.head_dim = cfg.head_dim;
+    view.num_kv_heads = cfg.num_kv_heads;
+    view.max_sequences = cfg.max_sequences;
+    view.k_bits = cfg.k_bits;
+    view.v_bits = cfg.v_bits;
+    view.max_seq_len = cfg.max_seq_len;
+    view.max_physical_pages = cfg.max_physical_pages;
+    view.pages_per_sequence = impl_->pages_per_sequence;
+    view.bf16_slot_capacity = impl_->max_pool_slots;
+    view.sink_tokens = cfg.sink_tokens;
+    view.sink_pages = impl_->sink_pages;
+    view.protect_k_sink_tail = cfg.protect_k_sink_tail;
+    view.k_data = impl_->d_k_data;
+    view.k_meta = impl_->d_k_meta;
+    view.v_data = impl_->d_v_data;
+    view.v_meta = impl_->d_v_meta;
+    view.tail_k_pool_bf16 = impl_->d_tail_k_pool;
+    view.tail_v_pool_bf16 = impl_->d_tail_v_pool;
+    view.page_to_pool_slot = impl_->d_page_to_pool_slot;
+    view.page_table = impl_->d_page_table;
+    view.k_data_page_stride_bytes = static_cast<std::size_t>(cfg.num_kv_heads) * cfg.page_size * cfg.head_dim;
+    view.k_meta_page_stride_bytes = static_cast<std::size_t>(cfg.num_kv_heads) * sizeof(KvarnKTileMeta);
+    view.v_data_page_stride_bytes = static_cast<std::size_t>(cfg.num_kv_heads) * cfg.page_size * (cfg.head_dim / 4);
+    view.v_meta_page_stride_bytes = static_cast<std::size_t>(cfg.num_kv_heads) * sizeof(KvarnV2TileMeta);
+    view.tail_k_slot_stride_bytes = static_cast<std::size_t>(cfg.num_kv_heads) *
+        cfg.page_size * cfg.head_dim * sizeof(std::uint16_t);
+    view.tail_v_slot_stride_bytes = static_cast<std::size_t>(cfg.num_kv_heads) * cfg.page_size * cfg.head_dim * sizeof(std::uint16_t);
+    return view;
+}
+
 int KvarnPagedKvCache::sequence_length(int sequence_id) const {
     std::lock_guard lock(impl_->mutex);
     impl_->validate_sequence(sequence_id);
@@ -1558,25 +1692,39 @@ void launch_kvarn_debug_dequant_page(const KvarnPagedKvCache& cache,
                                      void* out_k_rot_bf16,
                                      void* out_v_rot_bf16,
                                      cudaStream_t stream) {
-    const auto& cfg = cache.config();
-    if (physical_page < 0 || physical_page >= cfg.max_physical_pages ||
-        kv_head < 0 || kv_head >= cfg.num_kv_heads) {
+    launch_kvarn_debug_dequant_page(cache.storage_view(), physical_page,
+                                    kv_head, out_k_rot_bf16, out_v_rot_bf16,
+                                    stream);
+}
+
+void launch_kvarn_debug_dequant_page(const KvarnStorageView& storage,
+                                     int physical_page,
+                                     int kv_head,
+                                     void* out_k_rot_bf16,
+                                     void* out_v_rot_bf16,
+                                     cudaStream_t stream) {
+    if (!storage.k_data || !storage.k_meta || !storage.v_data || !storage.v_meta ||
+        !storage.page_to_pool_slot || !out_k_rot_bf16 || !out_v_rot_bf16 ||
+        (storage.protect_k_sink_tail && !storage.tail_k_pool_bf16) ||
+        (storage.bf16_slot_capacity > 0 && !storage.tail_v_pool_bf16) ||
+        physical_page < 0 || physical_page >= storage.max_physical_pages ||
+        kv_head < 0 || kv_head >= storage.num_kv_heads) {
         throw std::invalid_argument("launch_kvarn_debug_dequant_page out of bounds");
     }
-    cuda::DeviceGuard guard(cfg.device_id);
+    cuda::DeviceGuard guard(storage.device_id);
     kvarn_debug_dequant_page_kernel<<<128, 256, 0, stream>>>(
-        cache.k_data(),
-        cache.k_meta(),
-        cache.v_data(),
-        cache.v_meta(),
-        static_cast<const __nv_bfloat16*>(cache.tail_k_pool_bf16()),
-        static_cast<const __nv_bfloat16*>(cache.tail_v_pool_bf16()),
-        cache.page_to_pool_slot(),
+        storage.k_data,
+        storage.k_meta,
+        storage.v_data,
+        storage.v_meta,
+        static_cast<const __nv_bfloat16*>(storage.tail_k_pool_bf16),
+        static_cast<const __nv_bfloat16*>(storage.tail_v_pool_bf16),
+        storage.page_to_pool_slot,
         physical_page,
         kv_head,
-        cfg.num_kv_heads,
-        cfg.k_bits,
-        cfg.protect_k_sink_tail,
+        storage.num_kv_heads,
+        storage.k_bits,
+        storage.protect_k_sink_tail,
         static_cast<__nv_bfloat16*>(out_k_rot_bf16),
         static_cast<__nv_bfloat16*>(out_v_rot_bf16));
     cuda::cuda_check(cudaGetLastError(), "kvarn_debug_dequant_page_kernel");

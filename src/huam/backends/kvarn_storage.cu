@@ -758,6 +758,7 @@ struct KvarnStorageAdapter::Impl {
       slot.arena = std::move(arena);
       shards.push_back(std::move(slot));
     }
+    view_resource_scratch.resize(shards.size() * 2);
 
     // Compute deterministic format & topology tags across shards while keeping
     // HUAM core opaque.
@@ -789,6 +790,8 @@ struct KvarnStorageAdapter::Impl {
   }
 
   std::vector<ShardSlot> shards;
+  mutable std::mutex view_resource_mutex;
+  mutable std::vector<PhysicalResource> view_resource_scratch;
   HuamBlockManager *registered_manager = nullptr;
   bool registered = false;
   std::uint64_t format_signature = 0;
@@ -1479,6 +1482,118 @@ Status KvarnStorageAdapter::resolve_page(const KvarnScopedBlockUse &use,
   out_view.v_meta = arena.d_v_meta + tile_offset;
   out_view.v_meta_bytes = geom.v_meta_page_bytes;
   out_view.d_page_to_pool_slot_entry = arena.d_page_to_pool_slot + page_id;
+  return Status::Ok;
+}
+
+Status KvarnStorageAdapter::resolve_storage_view(
+    const KvarnScopedBlockUse &use, std::uint32_t shard_index,
+    std::span<const std::uint32_t> addressed_page_ids,
+    const std::int32_t *device_page_table, int pages_per_sequence,
+    int max_sequences, int max_seq_len, int sink_tokens,
+    runtime::KvarnStorageView &out_view) const {
+  if (!impl_->registered || impl_->registered_manager == nullptr ||
+      shard_index >= impl_->shards.size() || device_page_table == nullptr ||
+      addressed_page_ids.empty() ||
+      pages_per_sequence <= 0 || max_sequences <= 0 || max_seq_len <= 0 || sink_tokens < 0 ||
+      static_cast<std::int64_t>(pages_per_sequence) * kKvarnPageTokens < max_seq_len ||
+      sink_tokens % static_cast<int>(kKvarnPageTokens) != 0 ||
+      !use.holds(*impl_->registered_manager, use.handle())) {
+    return Status::InvalidArgument;
+  }
+  return resolve_storage_view_for_block(*impl_->registered_manager, use.handle(),
+      shard_index, addressed_page_ids, device_page_table, pages_per_sequence,
+      max_sequences, max_seq_len, sink_tokens, out_view);
+}
+
+Status KvarnStorageAdapter::resolve_mutable_storage_view(
+    const KvarnBlockAllocation &allocation, HuamBlockManager &manager,
+    std::uint32_t shard_index,
+    std::span<const std::uint32_t> addressed_page_ids,
+    const std::int32_t *device_page_table, int pages_per_sequence,
+    int max_sequences, int max_seq_len, int sink_tokens,
+    runtime::KvarnStorageView &out_view) const {
+  if (!impl_->registered || impl_->registered_manager != &manager ||
+      allocation.status != Status::Ok || shard_index >= impl_->shards.size() ||
+      device_page_table == nullptr || addressed_page_ids.empty() ||
+      pages_per_sequence <= 0 || max_sequences <= 0 || max_seq_len <= 0 ||
+      static_cast<std::int64_t>(pages_per_sequence) * kKvarnPageTokens < max_seq_len ||
+      sink_tokens < 0 ||
+      sink_tokens % static_cast<int>(kKvarnPageTokens) != 0 ||
+      manager.validate_mutable(allocation.kv_block) != Status::Ok) {
+    return Status::InvalidArgument;
+  }
+  return resolve_storage_view_for_block(manager, allocation.kv_block,
+      shard_index, addressed_page_ids, device_page_table, pages_per_sequence,
+      max_sequences, max_seq_len, sink_tokens, out_view);
+}
+
+Status KvarnStorageAdapter::resolve_storage_view_for_block(
+    const HuamBlockManager &manager, BlockHandle block,
+    std::uint32_t shard_index,
+    std::span<const std::uint32_t> addressed_page_ids,
+    const std::int32_t *device_page_table, int pages_per_sequence,
+    int max_sequences, int max_seq_len, int sink_tokens,
+    runtime::KvarnStorageView &out_view) const {
+
+  const auto &shard = impl_->shards[shard_index];
+  const auto &arena = *shard.arena;
+  const auto &geom = arena.geometry;
+  std::lock_guard resource_lock(impl_->view_resource_mutex);
+  std::size_t resource_count = 0;
+  const Status st = manager.copy_resources(block, impl_->view_resource_scratch,
+                                           resource_count);
+  if (st != Status::Ok ||
+      !find_matching_resource(
+          std::span<const PhysicalResource>(impl_->view_resource_scratch.data(),
+                                            resource_count),
+          shard.page_pool_id,
+                              KvarnResourceRole::KvPage, shard_index)) {
+    return st == Status::Ok ? Status::InvalidArgument : st;
+  }
+  const std::span<const PhysicalResource> resources(
+      impl_->view_resource_scratch.data(), resource_count);
+  for (const std::uint32_t page_id : addressed_page_ids) {
+    const bool retained = std::any_of(resources.begin(), resources.end(),
+        [&](const PhysicalResource &resource) {
+          return resource.pool_id == shard.page_pool_id &&
+              resource.role_tag == static_cast<std::uint32_t>(KvarnResourceRole::KvPage) &&
+              resource.subresource_index == shard_index &&
+              resource.physical_id == page_id;
+        });
+    if (page_id >= arena.config.page_capacity || !retained) {
+      return Status::InvalidArgument;
+    }
+  }
+
+  out_view = {};
+  out_view.device_id = arena.config.device_id;
+  out_view.page_size = static_cast<int>(arena.config.page_size);
+  out_view.head_dim = static_cast<int>(arena.config.head_dim);
+  out_view.num_kv_heads = static_cast<int>(arena.config.num_kv_heads);
+  out_view.max_sequences = max_sequences;
+  out_view.k_bits = static_cast<int>(arena.config.k_bits);
+  out_view.v_bits = static_cast<int>(arena.config.v_bits);
+  out_view.max_seq_len = max_seq_len;
+  out_view.max_physical_pages = static_cast<int>(arena.config.page_capacity);
+  out_view.pages_per_sequence = pages_per_sequence;
+  out_view.bf16_slot_capacity = static_cast<int>(arena.config.bf16_slot_capacity);
+  out_view.sink_tokens = sink_tokens;
+  out_view.sink_pages = sink_tokens / static_cast<int>(kKvarnPageTokens);
+  out_view.protect_k_sink_tail = arena.config.protect_k_sink_tail;
+  out_view.k_data = arena.d_k_data;
+  out_view.k_meta = arena.d_k_meta;
+  out_view.v_data = arena.d_v_data;
+  out_view.v_meta = arena.d_v_meta;
+  out_view.tail_k_pool_bf16 = arena.d_tail_k_pool;
+  out_view.tail_v_pool_bf16 = arena.d_tail_v_pool;
+  out_view.page_to_pool_slot = arena.d_page_to_pool_slot;
+  out_view.page_table = device_page_table;
+  out_view.k_data_page_stride_bytes = geom.k_data_page_bytes;
+  out_view.k_meta_page_stride_bytes = geom.k_meta_page_bytes;
+  out_view.v_data_page_stride_bytes = geom.v_data_page_bytes;
+  out_view.v_meta_page_stride_bytes = geom.v_meta_page_bytes;
+  out_view.tail_k_slot_stride_bytes = geom.tail_k_slot_bytes;
+  out_view.tail_v_slot_stride_bytes = geom.tail_v_slot_bytes;
   return Status::Ok;
 }
 

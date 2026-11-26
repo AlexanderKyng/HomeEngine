@@ -345,6 +345,24 @@ public:
                                     std::uint32_t shard_index,
                                     KvarnPageView &out_view) const;
 
+  // Resolves arena-wide KVarN pointers while `use` retains every page the
+  // caller will address through page_table. The caller owns that logical page
+  // table and must keep it valid alongside the retained use.
+  [[nodiscard]] Status resolve_storage_view(
+      const KvarnScopedBlockUse &use, std::uint32_t shard_index,
+      std::span<const std::uint32_t> addressed_page_ids,
+      const std::int32_t *device_page_table, int pages_per_sequence,
+      int max_sequences, int max_seq_len, int sink_tokens,
+      runtime::KvarnStorageView &out_view) const;
+
+  [[nodiscard]] Status resolve_mutable_storage_view(
+      const KvarnBlockAllocation &allocation, HuamBlockManager &manager,
+      std::uint32_t shard_index,
+      std::span<const std::uint32_t> addressed_page_ids,
+      const std::int32_t *device_page_table, int pages_per_sequence,
+      int max_sequences, int max_seq_len, int sink_tokens,
+      runtime::KvarnStorageView &out_view) const;
+
   [[nodiscard]] Status
   resolve_all_pages(const KvarnScopedBlockUse &use,
                     std::vector<KvarnPageView> &out_views) const;
@@ -363,6 +381,14 @@ public:
   [[nodiscard]] KvarnStorageFootprint memory_footprint() const;
 
 private:
+  [[nodiscard]] Status resolve_storage_view_for_block(
+      const HuamBlockManager &manager, BlockHandle block,
+      std::uint32_t shard_index,
+      std::span<const std::uint32_t> addressed_page_ids,
+      const std::int32_t *device_page_table, int pages_per_sequence,
+      int max_sequences, int max_seq_len, int sink_tokens,
+      runtime::KvarnStorageView &out_view) const;
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -574,4 +574,20 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "HUAM_KVARN_STORAGE_TEST_STATUS: PASS"
         TIMEOUT 180
     )
+
+    add_executable(huam_kvarn_kernel_parity_test
+        tests/huam_kvarn_kernel_parity_test.cu
+    )
+    target_include_directories(huam_kvarn_kernel_parity_test PRIVATE include)
+    target_compile_options(huam_kvarn_kernel_parity_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(huam_kvarn_kernel_parity_test PRIVATE
+        homeengine_huam_kvarn homeengine_runtime CUDA::cudart
+    )
+    add_test(NAME huam_kvarn_kernel_parity COMMAND huam_kvarn_kernel_parity_test)
+    set_tests_properties(huam_kvarn_kernel_parity PROPERTIES
+        PASS_REGULAR_EXPRESSION "HUAM_KVARN_KERNEL_PARITY_STATUS: PASS"
+        TIMEOUT 180
+    )
 endif()

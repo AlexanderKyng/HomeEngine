@@ -63,6 +63,44 @@ struct KvarnPagedKvCacheConfig {
     KvarnPvMmaMode pv_mma_mode = KvarnPvMmaMode::Bf16Fp32Mma;
 };
 
+struct KvarnKTileMeta;
+struct KvarnV2TileMeta;
+
+// Non-owning KVarN physical resources and logical page mappings. The owner
+// keeps every referenced allocation alive for the full duration of submitted
+// CUDA work. `page_table` uses `pages_per_sequence` entries per row; physical
+// IDs index the payload/meta arenas and page-to-slot map.
+struct KvarnStorageView {
+    int device_id = 0;
+    int page_size = 0;
+    int head_dim = 0;
+    int num_kv_heads = 0;
+    int max_sequences = 0;
+    int k_bits = 8;
+    int v_bits = 2;
+    int max_seq_len = 0;
+    int max_physical_pages = 0;
+    int pages_per_sequence = 0;
+    int bf16_slot_capacity = 0;
+    int sink_tokens = 0;
+    int sink_pages = 0;
+    bool protect_k_sink_tail = false;
+    std::int8_t* k_data = nullptr;
+    KvarnKTileMeta* k_meta = nullptr;
+    std::uint8_t* v_data = nullptr;
+    KvarnV2TileMeta* v_meta = nullptr;
+    void* tail_k_pool_bf16 = nullptr;
+    void* tail_v_pool_bf16 = nullptr;
+    std::int32_t* page_to_pool_slot = nullptr;
+    const std::int32_t* page_table = nullptr;
+    std::size_t k_data_page_stride_bytes = 0;
+    std::size_t k_meta_page_stride_bytes = 0;
+    std::size_t v_data_page_stride_bytes = 0;
+    std::size_t v_meta_page_stride_bytes = 0;
+    std::size_t tail_k_slot_stride_bytes = 0;
+    std::size_t tail_v_slot_stride_bytes = 0;
+};
+
 // Compact 8-bit metadata layout per (page=128, kv_head) tile:
 // 1,024 bytes total = 0.25 bit/element across 32,768 elements.
 // V2 active payload = 512 scaled FP8 E4M3 values (s_col[256], s_row'[128], zp'[128])
@@ -169,6 +207,7 @@ public:
                                    cudaStream_t stream = nullptr);
 
     [[nodiscard]] const KvarnPagedKvCacheConfig& config() const noexcept;
+    [[nodiscard]] KvarnStorageView storage_view() const noexcept;
     [[nodiscard]] int sequence_length(int sequence_id) const;
     [[nodiscard]] int pages_per_sequence() const noexcept;
     [[nodiscard]] int active_page_count() const noexcept;
@@ -199,6 +238,43 @@ struct KvarnAttentionScratch {
     std::int32_t* past_lens_dev = nullptr; // [max_batch_size] for multi-sequence decode
 };
 
+struct KvarnAppendFlushPlan {
+    int sequence_id = 0;
+    int old_len = 0;
+    int token_count = 0;
+    int flush_count = 0;
+    int sinkhorn_iters = 8;
+    const std::int32_t* flush_physical_pages = nullptr;
+    const std::int32_t* flush_pool_slots = nullptr;
+};
+
+void launch_kvarn_append_kv(const KvarnStorageView& storage,
+                            const void* k_bf16,
+                            const void* v_bf16,
+                            const KvarnAppendFlushPlan& plan,
+                            bool apply_hadamard,
+                            cudaStream_t stream = nullptr);
+
+void launch_kvarn_flush(const KvarnStorageView& storage,
+                        const KvarnAppendFlushPlan& plan,
+                        cudaStream_t stream = nullptr);
+
+void launch_kvarn_append_fused_prep(const KvarnStorageView& storage,
+                                    const void* q_proj_bf16,
+                                    const void* k_proj_bf16,
+                                    const void* v_proj_bf16,
+                                    const void* q_norm_w_bf16,
+                                    const void* k_norm_w_bf16,
+                                    const void* pos_cos_bf16,
+                                    const void* pos_sin_bf16,
+                                    void* q_rot_out_bf16,
+                                    void* gate_out_bf16,
+                                    const KvarnAppendFlushPlan& plan,
+                                    int num_q_heads,
+                                    int rotary_dim,
+                                    float rms_norm_eps,
+                                    cudaStream_t stream = nullptr);
+
 // Applies exact orthonormal 256-point Sylvester-Hadamard transform head-wise in-place or out-of-place.
 void launch_had256_bf16(const void* in_bf16,
                         void* out_bf16,
@@ -208,6 +284,18 @@ void launch_had256_bf16(const void* in_bf16,
 // SM86 fused prefill / chunked-prefill attention directly reading K8/K4 and V2 paged buffers + sink/tail pool.
 // Consumes rotated q_rot_bf16 and unrotated gate_bf16, applies inverse H256 + sigmoid(gate) into attn_out_bf16.
 void launch_kvarn_sm86_prefill_gqa(const KvarnPagedKvCache& cache,
+                                    int sequence_id,
+                                    const void* q_rot_bf16,
+                                    const void* gate_bf16,
+                                    const KvarnAttentionScratch& scratch,
+                                    void* attn_out_bf16,
+                                    int seq_len,
+                                    int past_len,
+                                    int num_q_heads,
+                                    KvarnPvMmaMode pv_mma_mode,
+                                    cudaStream_t stream = nullptr);
+
+void launch_kvarn_sm86_prefill_gqa(const KvarnStorageView& storage,
                                     int sequence_id,
                                     const void* q_rot_bf16,
                                     const void* gate_bf16,
@@ -236,9 +324,30 @@ void launch_kvarn_sm86_decode_splitkv(const KvarnPagedKvCache& cache,
                                       KvarnPvMmaMode pv_mma_mode,
                                       cudaStream_t stream = nullptr);
 
+void launch_kvarn_sm86_decode_splitkv(const KvarnStorageView& storage,
+                                      const int* host_or_dev_seq_ids,
+                                      const int* host_or_dev_past_lens,
+                                      bool seq_arrays_are_device,
+                                      const void* q_rot_bf16,
+                                      const void* gate_bf16,
+                                      const KvarnAttentionScratch& scratch,
+                                      void* attn_out_bf16,
+                                      int batch_size,
+                                      int num_q_heads,
+                                      int num_splits,
+                                      KvarnPvMmaMode pv_mma_mode,
+                                      cudaStream_t stream = nullptr);
+
 // Convenience helper: reconstructs V2 (or K8/K4) tile on GPU into BF16 [G=128, D=256] for offline verification tests.
 // NOT used in the attention execution path (which fuses reconstruction in registers/SMEM).
 void launch_kvarn_debug_dequant_page(const KvarnPagedKvCache& cache,
+                                     int physical_page,
+                                     int kv_head,
+                                     void* out_k_rot_bf16,
+                                     void* out_v_rot_bf16,
+                                     cudaStream_t stream = nullptr);
+
+void launch_kvarn_debug_dequant_page(const KvarnStorageView& storage,
                                      int physical_page,
                                      int kv_head,
                                      void* out_k_rot_bf16,
