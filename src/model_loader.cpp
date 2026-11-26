@@ -326,6 +326,14 @@ const safetensors::TensorInfo& CheckpointStore::info(std::string_view name) cons
     return file->tensor(tname);
 }
 
+const std::filesystem::path& CheckpointStore::shard_path(std::string_view name) const {
+    auto it = impl_->tensor_to_shard.find(std::string(name));
+    if (it == impl_->tensor_to_shard.end()) {
+        throw std::out_of_range("tensor not found in checkpoint store: " + std::string(name));
+    }
+    return it->second;
+}
+
 void CheckpointStore::validate_tensor(std::string_view name,
                                       safetensors::DType expected_dtype,
                                       std::initializer_list<std::uint64_t> expected_shape) const {

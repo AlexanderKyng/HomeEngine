@@ -172,6 +172,7 @@ add_library(homeengine_runtime STATIC
     src/qwen35_text_model.cu
     src/gdn_wy_prefill.cu
     src/qwen38_checkpoint.cpp
+    src/moe_ep_exl3_binding.cpp
     src/qwen38_text_runtime.cu
     src/nvlink_all_reduce.cu
     src/prefill_cuda_graph.cu
@@ -312,6 +313,15 @@ if(BUILD_TESTING)
     add_test(NAME moe_ep_placement COMMAND moe_ep_placement_test)
     set_tests_properties(moe_ep_placement PROPERTIES
         PASS_REGULAR_EXPRESSION "MOE_EP_PLACEMENT_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(moe_ep_exl3_binding_test tests/moe_ep_exl3_binding_test.cpp)
+    target_include_directories(moe_ep_exl3_binding_test PRIVATE include)
+    target_link_libraries(moe_ep_exl3_binding_test PRIVATE homeengine_runtime)
+    add_test(NAME moe_ep_exl3_binding COMMAND moe_ep_exl3_binding_test)
+    set_tests_properties(moe_ep_exl3_binding PROPERTIES
+        PASS_REGULAR_EXPRESSION "MOE_EP_EXL3_BINDING_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 

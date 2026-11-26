@@ -34,6 +34,7 @@ public:
     [[nodiscard]] const std::filesystem::path& root_dir() const noexcept;
     [[nodiscard]] bool contains(std::string_view name) const;
     [[nodiscard]] const safetensors::TensorInfo& info(std::string_view name) const;
+    [[nodiscard]] const std::filesystem::path& shard_path(std::string_view name) const;
 
     void validate_tensor(std::string_view name,
                          safetensors::DType expected_dtype,
