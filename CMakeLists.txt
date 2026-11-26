@@ -291,6 +291,15 @@ if(BUILD_TESTING)
         TIMEOUT 60
     )
 
+    add_executable(qwen36_35b_a3b_checkpoint_test tests/qwen36_35b_a3b_checkpoint_test.cpp)
+    target_include_directories(qwen36_35b_a3b_checkpoint_test PRIVATE include)
+    target_link_libraries(qwen36_35b_a3b_checkpoint_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen36_35b_a3b_checkpoint_inspection COMMAND qwen36_35b_a3b_checkpoint_test)
+    set_tests_properties(qwen36_35b_a3b_checkpoint_inspection PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN36_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
     add_executable(cuda_buffer_pool_test
         tests/cuda_buffer_pool_test.cu
         src/cuda_buffer_pool.cu
