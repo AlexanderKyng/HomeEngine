@@ -6,9 +6,13 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -298,6 +302,9 @@ void test_valid_bf16_schema() {
             "BF16 Qwen3.6-35B-A3B flags must be detected/valid/loadable");
     require(!probe.ready_for_inference,
             "Qwen3.6-35B-A3B must not be marked ready_for_inference without runtime integration");
+    require(probe.expected_shard_count == 1 && probe.present_shard_count == 1 &&
+                probe.missing_files.empty() && probe.validation_errors.empty(),
+            "BF16 Qwen3.6-35B-A3B fixture must report 1/1 shards and zero errors");
     require(probe.info.family == homeengine::runtime::Qwen38ModelFamily::Qwen36_35B_A3B,
             "unexpected model family for BF16 fixture");
     require(probe.info.model_type == "qwen3_5_moe", "unexpected model_type");
@@ -335,6 +342,9 @@ void test_valid_exl3_and_format_separation() {
         const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
         require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Ready,
                 "EXL3 Qwen3.6-35B-A3B fixture should be Ready");
+        require(probe.schema_valid && probe.loadable && !probe.ready_for_inference &&
+                    probe.missing_files.empty() && probe.validation_errors.empty(),
+                "EXL3 Qwen3.6-35B-A3B fixture flags/errors mismatch");
         require(probe.info.weight_format == homeengine::runtime::Qwen38WeightFormat::Exl3,
                 "EXL3 fixture must report Exl3 weight_format");
         require(probe.info.exl3_h128_aligned && probe.info.tp2_compatible,
@@ -350,7 +360,8 @@ void test_valid_exl3_and_format_separation() {
         fixture.write(&cfg);
         const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
         require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::InvalidSchema &&
-                    !probe.loadable,
+                    !probe.schema_valid && !probe.loadable && !probe.ready_for_inference &&
+                    !probe.validation_errors.empty(),
                 "mixed BF16/EXL3 checkpoint must be rejected as InvalidSchema");
     }
 }
@@ -471,8 +482,10 @@ void test_synthetic_incomplete_checkpoint() {
         const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
         require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
                 "synthetic incomplete checkpoint must have status Incomplete");
-        require(!probe.loadable && !probe.ready_for_inference,
-                "synthetic incomplete checkpoint must not be loadable or ready_for_inference");
+        require(!probe.schema_valid && !probe.loadable && !probe.ready_for_inference,
+                "synthetic incomplete checkpoint must not be schema_valid, loadable, or ready_for_inference");
+        require(probe.expected_shard_count == 2 && probe.present_shard_count == 1,
+                "synthetic incomplete checkpoint must report 1/2 shards");
         require(probe.missing_files ==
                     std::vector<std::string>{"config.json", "model-00001-of-00002.safetensors"},
                 "synthetic incomplete checkpoint returned wrong missing_files list");
@@ -498,14 +511,28 @@ void test_synthetic_incomplete_checkpoint() {
         require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
                 "incomplete checkpoint with config.json must have status Incomplete");
         require(probe.family_detected &&
+                    probe.info.family == homeengine::runtime::Qwen38ModelFamily::Qwen36_35B_A3B &&
                     probe.info.weight_format == homeengine::runtime::Qwen38WeightFormat::Bf16,
                 "incomplete checkpoint with config.json must still report family and Bf16 format");
         require(probe.info.num_experts_per_tok == 8 && probe.info.rms_norm_eps == 1e-6f,
                 "incomplete checkpoint with config.json must populate config fields");
-        require(!probe.loadable && !probe.ready_for_inference,
-                "incomplete checkpoint with config.json must not be loadable or ready_for_inference");
+        require(!probe.schema_valid && !probe.loadable && !probe.ready_for_inference,
+                "incomplete checkpoint with config.json must not be schema_valid, loadable, or ready_for_inference");
+        require(probe.expected_shard_count == 2 && probe.present_shard_count == 1 &&
+                    probe.missing_files == std::vector<std::string>{"model-00001-of-00002.safetensors"},
+                "incomplete checkpoint with config.json returned wrong shard counts or missing_files");
         require(probe.validation_errors.size() == 1,
                 "incomplete checkpoint with valid present shards must have only missing-files error");
+
+        bool threw = false;
+        try {
+            (void)homeengine::runtime::inspect_qwen38_checkpoint(fixture.root());
+        } catch (const std::exception& err) {
+            const std::string msg = err.what();
+            threw = msg.find("config.json") == std::string::npos &&
+                    msg.find("model-00001-of-00002.safetensors") != std::string::npos;
+        }
+        require(threw, "inspect_qwen38_checkpoint must reject incomplete fixture with missing shard");
     }
 
     {
@@ -518,8 +545,17 @@ void test_synthetic_incomplete_checkpoint() {
 
         const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
         require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::InvalidSchema &&
-                    !probe.loadable,
+                    !probe.schema_valid && !probe.loadable && !probe.ready_for_inference &&
+                    !probe.validation_errors.empty(),
                 "incomplete checkpoint with corrupted present shard must be rejected as InvalidSchema");
+
+        bool threw = false;
+        try {
+            (void)homeengine::runtime::inspect_qwen38_checkpoint(fixture.root());
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "inspect_qwen38_checkpoint must throw on corrupted incomplete checkpoint");
     }
 }
 
@@ -625,67 +661,345 @@ void test_official_qwen36_config_shape() {
             "official Qwen3.6 config shape parsed parameters mismatch");
 }
 
-void test_local_incomplete_qwen36_checkpoint() {
+const char* status_name(homeengine::runtime::Qwen38CheckpointStatus status) {
+    switch (status) {
+        case homeengine::runtime::Qwen38CheckpointStatus::Ready: return "Ready";
+        case homeengine::runtime::Qwen38CheckpointStatus::Incomplete: return "Incomplete";
+        case homeengine::runtime::Qwen38CheckpointStatus::InvalidSchema: return "InvalidSchema";
+        case homeengine::runtime::Qwen38CheckpointStatus::UnsupportedModel: return "UnsupportedModel";
+    }
+    return "Unknown";
+}
+
+class ManifestIndexParser {
+public:
+    explicit ManifestIndexParser(std::string_view input) : input_(input) {}
+
+    std::map<std::string, std::string> parse_weight_map() {
+        skip_space();
+        expect('{');
+        skip_space();
+        bool found_weight_map = false;
+        std::map<std::string, std::string> weight_map;
+        std::set<std::string> top_keys;
+        if (!consume('}')) {
+            do {
+                skip_space();
+                auto key = parse_string();
+                if (!top_keys.insert(key).second) {
+                    throw std::runtime_error("duplicate top-level key in manifest: " + key);
+                }
+                skip_space();
+                expect(':');
+                if (key == "weight_map") {
+                    found_weight_map = true;
+                    weight_map = parse_weight_map_object();
+                } else {
+                    skip_value();
+                }
+                skip_space();
+            } while (consume(','));
+            expect('}');
+        }
+        skip_space();
+        if (pos_ != input_.size()) throw std::runtime_error("trailing data in manifest");
+        if (!found_weight_map || weight_map.empty()) {
+            throw std::runtime_error("manifest missing non-empty weight_map");
+        }
+        return weight_map;
+    }
+
+private:
+    void skip_space() {
+        while (pos_ < input_.size() &&
+               (input_[pos_] == ' ' || input_[pos_] == '\n' ||
+                input_[pos_] == '\r' || input_[pos_] == '\t')) {
+            ++pos_;
+        }
+    }
+
+    bool consume(char c) {
+        if (pos_ < input_.size() && input_[pos_] == c) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    void expect(char c) {
+        if (!consume(c)) throw std::runtime_error("unexpected character in manifest JSON");
+    }
+
+    std::string parse_string() {
+        expect('"');
+        std::string out;
+        while (pos_ < input_.size()) {
+            const unsigned char c = static_cast<unsigned char>(input_[pos_++]);
+            if (c == '"') return out;
+            if (c < 0x20) throw std::runtime_error("control character in manifest string");
+            if (c != '\\') {
+                out.push_back(static_cast<char>(c));
+                continue;
+            }
+            if (pos_ == input_.size()) throw std::runtime_error("truncated escape in manifest string");
+            switch (input_[pos_++]) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u':
+                    if (input_.size() - pos_ < 4) {
+                        throw std::runtime_error("truncated unicode escape in manifest string");
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = input_[pos_++];
+                        const bool is_hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                                            (h >= 'A' && h <= 'F');
+                        if (!is_hex) throw std::runtime_error("invalid unicode escape in manifest string");
+                    }
+                    out.push_back('?');
+                    break;
+                default:
+                    throw std::runtime_error("invalid escape in manifest string");
+            }
+        }
+        throw std::runtime_error("unterminated string in manifest JSON");
+    }
+
+    std::map<std::string, std::string> parse_weight_map_object() {
+        skip_space();
+        expect('{');
+        skip_space();
+        std::map<std::string, std::string> weight_map;
+        if (consume('}')) return weight_map;
+        do {
+            skip_space();
+            auto tensor = parse_string();
+            skip_space();
+            expect(':');
+            skip_space();
+            auto shard = parse_string();
+            if (shard.empty()) {
+                throw std::runtime_error("empty shard path in manifest for tensor: " + tensor);
+            }
+            if (!weight_map.emplace(std::move(tensor), std::move(shard)).second) {
+                throw std::runtime_error("duplicate tensor entry in manifest weight_map");
+            }
+            skip_space();
+        } while (consume(','));
+        expect('}');
+        return weight_map;
+    }
+
+    void skip_value() {
+        skip_space();
+        if (pos_ == input_.size()) throw std::runtime_error("unexpected EOF in manifest JSON");
+        const char c = input_[pos_];
+        if (c == '"') {
+            (void)parse_string();
+            return;
+        }
+        if (consume('{')) {
+            skip_space();
+            if (consume('}')) return;
+            do {
+                skip_space();
+                (void)parse_string();
+                skip_space();
+                expect(':');
+                skip_value();
+                skip_space();
+            } while (consume(','));
+            expect('}');
+            return;
+        }
+        if (consume('[')) {
+            skip_space();
+            if (consume(']')) return;
+            do {
+                skip_value();
+                skip_space();
+            } while (consume(','));
+            expect(']');
+            return;
+        }
+        if (input_.substr(pos_, 4) == "true" || input_.substr(pos_, 4) == "null") {
+            pos_ += 4;
+            return;
+        }
+        if (input_.substr(pos_, 5) == "false") {
+            pos_ += 5;
+            return;
+        }
+        const std::size_t start = pos_;
+        if (consume('-')) {}
+        const std::size_t digits_start = pos_;
+        while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+        if (pos_ == digits_start) throw std::runtime_error("invalid token in manifest JSON");
+        if (consume('.')) {
+            const std::size_t frac = pos_;
+            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+            if (pos_ == frac) throw std::runtime_error("invalid fraction in manifest JSON");
+        }
+        if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) ++pos_;
+            const std::size_t exp = pos_;
+            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+            if (pos_ == exp) throw std::runtime_error("invalid exponent in manifest JSON");
+        }
+        if (pos_ == start) throw std::runtime_error("invalid number in manifest JSON");
+    }
+
+    std::string_view input_;
+    std::size_t pos_ = 0;
+};
+
+struct LocalManifestExpectation {
+    bool has_config = false;
+    bool has_index = false;
+    std::size_t indexed_tensor_count = 0;
+    std::size_t expected_shard_count = 0;
+    std::size_t present_shard_count = 0;
+    std::vector<std::string> missing_files;
+};
+
+LocalManifestExpectation inspect_local_manifest(const std::filesystem::path& dir) {
+    LocalManifestExpectation out;
+    out.has_config = std::filesystem::exists(dir / "config.json");
+    out.has_index = std::filesystem::exists(dir / "model.safetensors.index.json");
+    if (!out.has_config) out.missing_files.push_back("config.json");
+    if (!out.has_index) out.missing_files.push_back("model.safetensors.index.json");
+
+    if (out.has_index) {
+        std::ifstream index_file(dir / "model.safetensors.index.json", std::ios::binary);
+        require(static_cast<bool>(index_file), "failed to open local model.safetensors.index.json");
+        const std::string json_text((std::istreambuf_iterator<char>(index_file)),
+                                    std::istreambuf_iterator<char>());
+        const auto weight_map = ManifestIndexParser(json_text).parse_weight_map();
+        out.indexed_tensor_count = weight_map.size();
+        std::set<std::string> unique_shards;
+        for (const auto& [_, shard_rel] : weight_map) {
+            unique_shards.insert(shard_rel);
+        }
+        out.expected_shard_count = unique_shards.size();
+        for (const auto& shard_rel : unique_shards) {
+            if (std::filesystem::exists(dir / shard_rel)) {
+                ++out.present_shard_count;
+            } else {
+                out.missing_files.push_back(shard_rel);
+            }
+        }
+    }
+
+    std::sort(out.missing_files.begin(), out.missing_files.end());
+    out.missing_files.erase(std::unique(out.missing_files.begin(), out.missing_files.end()),
+                            out.missing_files.end());
+    return out;
+}
+
+void test_local_qwen36_checkpoint() {
     const std::filesystem::path local_dir = "local/path";
-    if (!std::filesystem::exists(local_dir)) return;
+    if (!std::filesystem::exists(local_dir)) {
+        std::cout << "LOCAL_QWEN36_PROBE: SKIPPED (local checkpoint directory not found: "
+                  << local_dir.string() << ")\n";
+        return;
+    }
+    require(std::filesystem::is_directory(local_dir),
+            "local Qwen3.6-35B-A3B path exists but is not a directory");
+
+    const auto expected = inspect_local_manifest(local_dir);
+    require(expected.has_index && expected.expected_shard_count > 0,
+            "local Qwen3.6-35B-A3B must have a valid model.safetensors.index.json");
+    const bool expected_complete =
+        expected.has_config && expected.has_index && expected.missing_files.empty();
 
     const auto probe = homeengine::runtime::probe_qwen38_checkpoint(local_dir);
-    require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
-            "local incomplete Qwen3.6-35B-A3B must be reported as Incomplete");
-    require(probe.family_detected &&
-                probe.info.family == homeengine::runtime::Qwen38ModelFamily::Qwen36_35B_A3B,
-            "local Qwen3.6-35B-A3B family must be detected");
-    require(probe.info.model_type == "qwen3_5_moe" &&
-                probe.info.architecture == "Qwen3_5MoeForConditionalGeneration",
-            "local Qwen3.6-35B-A3B metadata mismatch");
-    require(probe.info.weight_format == homeengine::runtime::Qwen38WeightFormat::Bf16,
-            "local Qwen3.6-35B-A3B must be identified as BF16");
-    require(!probe.loadable && !probe.ready_for_inference && !probe.schema_valid,
-            "local incomplete checkpoint must not be loadable, schema_valid, or ready_for_inference");
-    require(probe.indexed_tensor_count == 1045 &&
-                probe.expected_shard_count == 26 &&
-                probe.present_shard_count == 23,
-            "unexpected shard/tensor count for local Qwen3.6-35B-A3B");
-    const std::vector<std::string> expected_missing = {
-        "model-00001-of-00026.safetensors",
-        "model-00002-of-00026.safetensors",
-        "model-00003-of-00026.safetensors",
-    };
-    require(probe.missing_files == expected_missing,
-            "local Qwen3.6-35B-A3B missing_files mismatch");
-    require(probe.validation_errors.size() == 1,
-            "local Qwen3.6-35B-A3B present shards must have zero schema errors");
-    require(probe.info.hidden_size == 2048 && probe.info.vocab_size == 248320 &&
-                probe.info.num_hidden_layers == 40 &&
-                probe.info.num_attention_heads == 16 && probe.info.num_key_value_heads == 2 &&
-                probe.info.head_dim == 256 &&
-                probe.info.linear_num_key_heads == 16 && probe.info.linear_key_head_dim == 128 &&
-                probe.info.linear_num_value_heads == 32 && probe.info.linear_value_head_dim == 128 &&
-                probe.info.linear_conv_kernel_dim == 4 && probe.info.full_attention_interval == 4 &&
-                probe.info.rms_norm_eps == 1e-6f &&
-                probe.info.num_experts == 256 && probe.info.num_experts_per_tok == 8 &&
-                probe.info.moe_intermediate_size == 512 &&
-                probe.info.shared_expert_intermediate_size == 512 &&
-                probe.info.has_shared_expert &&
-                probe.info.exl3_h128_aligned && probe.info.tp2_compatible &&
-                std::count(probe.info.layer_kinds.begin(), probe.info.layer_kinds.end(),
-                           homeengine::runtime::Qwen38CheckpointLayerKind::Gdn) == 30 &&
-                std::count(probe.info.layer_kinds.begin(), probe.info.layer_kinds.end(),
-                           homeengine::runtime::Qwen38CheckpointLayerKind::FullAttention) == 10,
-            "local Qwen3.6-35B-A3B config-populated dimensions mismatch");
+    require(probe.resolved_dir == local_dir,
+            "local Qwen3.6-35B-A3B resolved_dir mismatch");
+    require(!probe.ready_for_inference,
+            "Qwen3.6-35B-A3B must remain ready_for_inference=false without MoE runtime");
+    require(probe.indexed_tensor_count == expected.indexed_tensor_count,
+            "local Qwen3.6-35B-A3B indexed_tensor_count mismatch against manifest");
+    require(probe.expected_shard_count == expected.expected_shard_count,
+            "local Qwen3.6-35B-A3B expected_shard_count mismatch against manifest");
+    require(probe.present_shard_count == expected.present_shard_count,
+            "local Qwen3.6-35B-A3B present_shard_count mismatch against filesystem");
+    require(probe.missing_files == expected.missing_files,
+            "local Qwen3.6-35B-A3B missing_files mismatch against manifest");
 
-    bool threw = false;
-    try {
-        (void)homeengine::runtime::inspect_qwen38_checkpoint(local_dir);
-    } catch (const std::exception& err) {
-        const std::string msg = err.what();
-        threw = msg.find("config.json") == std::string::npos &&
-                msg.find("model-00001-of-00026.safetensors") != std::string::npos;
+    if (expected.has_config) {
+        require(probe.family_detected &&
+                    probe.info.family == homeengine::runtime::Qwen38ModelFamily::Qwen36_35B_A3B,
+                "local Qwen3.6-35B-A3B family must be detected");
+        require(probe.info.model_type == "qwen3_5_moe" &&
+                    probe.info.architecture == "Qwen3_5MoeForConditionalGeneration",
+                "local Qwen3.6-35B-A3B metadata mismatch");
+        require(probe.info.weight_format == homeengine::runtime::Qwen38WeightFormat::Bf16,
+                "local Qwen3.6-35B-A3B must be identified as BF16");
+        require(probe.info.hidden_size == 2048 && probe.info.vocab_size == 248320 &&
+                    probe.info.num_hidden_layers == 40 &&
+                    probe.info.num_attention_heads == 16 && probe.info.num_key_value_heads == 2 &&
+                    probe.info.head_dim == 256 &&
+                    probe.info.linear_num_key_heads == 16 && probe.info.linear_key_head_dim == 128 &&
+                    probe.info.linear_num_value_heads == 32 && probe.info.linear_value_head_dim == 128 &&
+                    probe.info.linear_conv_kernel_dim == 4 && probe.info.full_attention_interval == 4 &&
+                    probe.info.rms_norm_eps == 1e-6f &&
+                    probe.info.num_experts == 256 && probe.info.num_experts_per_tok == 8 &&
+                    probe.info.moe_intermediate_size == 512 &&
+                    probe.info.shared_expert_intermediate_size == 512 &&
+                    probe.info.has_shared_expert &&
+                    probe.info.exl3_h128_aligned && probe.info.tp2_compatible &&
+                    std::count(probe.info.layer_kinds.begin(), probe.info.layer_kinds.end(),
+                               homeengine::runtime::Qwen38CheckpointLayerKind::Gdn) == 30 &&
+                    std::count(probe.info.layer_kinds.begin(), probe.info.layer_kinds.end(),
+                               homeengine::runtime::Qwen38CheckpointLayerKind::FullAttention) == 10,
+                "local Qwen3.6-35B-A3B config-populated dimensions mismatch");
     }
-    require(threw, "inspect_qwen38_checkpoint must reject local incomplete checkpoint");
 
-    std::cout << "LOCAL_QWEN36_PROBE: status=Incomplete family=Qwen36_35B_A3B format=Bf16"
+    if (expected_complete) {
+        require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Ready,
+                "complete local Qwen3.6-35B-A3B must be reported as Ready");
+        require(probe.schema_valid && probe.loadable && probe.validation_errors.empty(),
+                "complete local Qwen3.6-35B-A3B must be schema_valid, loadable, and error-free");
+
+        const auto info = homeengine::runtime::inspect_qwen38_checkpoint(local_dir);
+        require(info.family == homeengine::runtime::Qwen38ModelFamily::Qwen36_35B_A3B &&
+                    info.weight_format == homeengine::runtime::Qwen38WeightFormat::Bf16 &&
+                    info.hidden_size == 2048 && info.vocab_size == 248320 &&
+                    info.num_hidden_layers == 40 && info.num_experts == 256 &&
+                    info.num_experts_per_tok == 8 && info.exl3_h128_aligned &&
+                    info.tp2_compatible,
+                "inspect_qwen38_checkpoint returned inconsistent info for complete local checkpoint");
+    } else {
+        require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
+                "incomplete local Qwen3.6-35B-A3B must be reported as Incomplete");
+        require(!probe.loadable && !probe.schema_valid,
+                "local incomplete checkpoint must not be loadable or schema_valid");
+        require(probe.validation_errors.size() == 1,
+                "local incomplete checkpoint present shards must have zero schema errors");
+
+        bool threw = false;
+        try {
+            (void)homeengine::runtime::inspect_qwen38_checkpoint(local_dir);
+        } catch (const std::exception& err) {
+            const std::string msg = err.what();
+            threw = (!expected.has_config || msg.find("config.json") == std::string::npos) &&
+                    msg.find(expected.missing_files.front()) != std::string::npos;
+        }
+        require(threw, "inspect_qwen38_checkpoint must reject local incomplete checkpoint");
+    }
+
+    std::cout << std::boolalpha
+              << "LOCAL_QWEN36_PROBE: status=" << status_name(probe.status)
+              << " family=Qwen36_35B_A3B format=Bf16"
               << " shards=" << probe.present_shard_count << '/' << probe.expected_shard_count
+              << " missing=" << probe.missing_files.size()
+              << " schema_valid=" << probe.schema_valid
               << " loadable=" << probe.loadable
               << " ready_for_inference=" << probe.ready_for_inference
               << " num_experts=" << probe.info.num_experts
@@ -704,7 +1018,7 @@ int main() {
         test_invalid_moe_and_lm_head();
         test_synthetic_incomplete_checkpoint();
         test_official_qwen36_config_shape();
-        test_local_incomplete_qwen36_checkpoint();
+        test_local_qwen36_checkpoint();
         std::cout << "QWEN36_35B_A3B_CHECKPOINT_TEST_STATUS: PASS\n";
         return 0;
     } catch (const std::exception& err) {
