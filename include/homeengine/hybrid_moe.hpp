@@ -3,6 +3,7 @@
 #include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/exl3_kernel.hpp"
+#include "homeengine/moe_ep_placement.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/tensor.hpp"
 #include "homeengine/w4a16_expert.hpp"
@@ -11,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace homeengine::runtime {
@@ -166,6 +168,10 @@ struct SharedExpertExecParams {
 
 struct MoeExecutionStats {
     std::uint64_t forward_calls = 0;
+    std::uint64_t routed_only_calls = 0;
+    // On GPU-only paths (forward() without CPU experts and forward_routed_only()),
+    // gpu_routed_slots counts dispatched Top-K slot capacity (num_tokens * topk),
+    // including inactive kInvalidLocalExpertId slots skipped on device without host sync.
     std::uint64_t gpu_routed_slots = 0;
     std::uint64_t cpu_routed_slots = 0;
     std::size_t cpu_compressed_bytes = 0;
@@ -187,6 +193,62 @@ struct HybridMoeWorkspace {
 
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 };
+
+struct HybridMoeRoutedOnlyState {
+    bool finalized = false;
+    bool has_gpu_exl3_experts = false;
+    bool has_cpu_experts = false;
+    int num_experts = 0;
+    int topk = 0;
+    int hidden_dim = 0;
+    int inter_dim = 0;
+    int max_tokens = 0;
+};
+
+// Validates HybridMoeExecutor::forward_routed_only() preconditions.
+// Throws std::logic_error for invalid executor state and std::invalid_argument for
+// invalid dimensions, out-of-range num_tokens, or null device pointers (when num_tokens > 0).
+// Returns false when num_tokens == 0 (valid no-op), true when ready to launch.
+[[nodiscard]] inline bool validate_routed_only_dispatch(
+    const HybridMoeRoutedOnlyState& state,
+    const void* input_bf16,
+    const std::int32_t* d_local_topk_ids,
+    const float* d_topk_weights_f32,
+    const void* routed_output_bf16,
+    int num_tokens) {
+    if (!state.finalized) {
+        throw std::logic_error("HybridMoeExecutor::forward_routed_only called before finalize()");
+    }
+    if (state.has_cpu_experts) {
+        throw std::logic_error(
+            "HybridMoeExecutor::forward_routed_only requires GPU-only EXL3 experts (CPU experts unsupported)");
+    }
+    if (!state.has_gpu_exl3_experts) {
+        throw std::logic_error(
+            "HybridMoeExecutor::forward_routed_only requires GPU EXL3 routed experts");
+    }
+    if (state.num_experts <= 0 || state.topk <= 0 || state.max_tokens <= 0) {
+        throw std::invalid_argument(
+            "HybridMoeExecutor::forward_routed_only requires positive num_experts, topk, and max_tokens");
+    }
+    if (state.hidden_dim <= 0 || (state.hidden_dim % 128) != 0 ||
+        state.inter_dim <= 0 || (state.inter_dim % 128) != 0) {
+        throw std::invalid_argument(
+            "HybridMoeExecutor::forward_routed_only requires hidden_dim and inter_dim to be positive multiples of 128");
+    }
+    if (num_tokens < 0 || num_tokens > state.max_tokens) {
+        throw std::invalid_argument(
+            "HybridMoeExecutor::forward_routed_only num_tokens exceeds configured max_tokens");
+    }
+    if (num_tokens == 0) {
+        return false;
+    }
+    if (!input_bf16 || !d_local_topk_ids || !d_topk_weights_f32 || !routed_output_bf16) {
+        throw std::invalid_argument(
+            "HybridMoeExecutor::forward_routed_only requires non-null device buffers");
+    }
+    return true;
+}
 
 // Coordinates GPU routed experts (W4A16 or BF16), CPU EXL3->U8A8 AVX-512 VNNI
 // experts, and the GPU BF16 shared expert with bounded pinned/device scratch.
@@ -239,8 +301,62 @@ public:
                  int num_tokens,
                  cudaStream_t compute_stream);
 
+    // Execute only the GPU-resident EXL3 routed experts without running or adding any shared expert.
+    //
+    // Interface invariants:
+    // 1. Buffer ownership & lifetime: input_bf16, d_local_topk_ids, d_topk_weights_f32, and
+    //    routed_output_bf16 are caller-owned device buffers on device_ (routed_output_bf16 capacity
+    //    >= num_tokens * hidden_dim_ * sizeof(std::uint16_t) bytes) and must remain live until work
+    //    enqueued on compute_stream completes. HybridMoeExecutor owns d_gpu_exl3_table_ and the EXL3
+    //    transient scratch (d_exl3_*, d_mid_bf16_); do not call begin_layer_reload() or destroy
+    //    the executor while compute_stream is active. routed_output_bf16 must not alias
+    //    d_local_topk_ids, d_topk_weights_f32, or executor scratch, and should be distinct from
+    //    input_bf16 if input_bf16 is also consumed by a shared expert.
+    // 2. Inter-call validity: executor-owned EXL3 scratch is reused across calls, so consecutive
+    //    forward_routed_only() or forward() calls on the same executor must be serialized on
+    //    compute_stream or ordered with CUDA events. routed_output_bf16 is overwritten in full
+    //    ([num_tokens, hidden_dim_]) on every call with num_tokens > 0 (never accumulated across
+    //    calls) and remains valid until overwritten or freed by the caller. finalize() must be
+    //    called after set_gpu_exl3_expert() or begin_layer_reload().
+    // 3. Inactive slots & zero-local tokens: d_local_topk_ids ([num_tokens, topk_] int32_t) must
+    //    contain local expert IDs in [0, num_experts_ - 1] or kInvalidLocalExpertId (-1) for slots
+    //    owned by another EP rank (never unmapped global IDs >= num_experts_). Active slots preserve
+    //    their FP32 weights in d_topk_weights_f32; -1 slots are skipped across all exl3_moe_forward
+    //    stages without reading their weights. Any token with zero local experts (including batches
+    //    where *num_tiles == 0) receives exact BF16 +0.0 (0x0000) across all hidden_dim_ columns.
+    // 4. No shared expert: does not require CublasBf16Gemm, SharedExpertExecParams, or
+    //    enable_exl3_shared_expert(), does not invoke run_shared_expert or combine_moe_outputs_bf16,
+    //    and leaves d_shared_* untouched. Output holds strictly the FP32-accumulated,
+    //    BF16-RNE-rounded weighted sum of local GPU EXL3 routed experts.
+    // 5. NVLink BF16 AllReduce compatibility: routed_output_bf16 is contiguous row-major
+    //    [num_tokens, hidden_dim_] BF16 on device_ with hidden_dim_ % 128 == 0. When 16-byte
+    //    aligned (as provided by DeviceTensor / DeviceBufferPool / cudaMalloc), it can be passed
+    //    directly as inputs[rank] to cuda::NvlinkAllReduceBf16::all_reduce / all_reduce_rank on
+    //    compute_stream without copy, transpose, or host sync; 0-local tokens contribute +0.0 so the
+    //    shared expert can be added once after reduction.
+    // 6. Multi-token behavior: supports any 0 <= num_tokens <= max_tokens_. num_tokens == 0
+    //    validates preconditions and returns without launching kernels. For num_tokens >= 1,
+    //    num_tokens * topk_ pairs are tiled across tokens in up to 16-row per-expert tiles and
+    //    reduced independently per token, supporting mixed batches of active and 0-local tokens.
+    void forward_routed_only(const void* input_bf16,
+                             const std::int32_t* d_local_topk_ids,
+                             const float* d_topk_weights_f32,
+                             void* routed_output_bf16,
+                             int num_tokens,
+                             cudaStream_t compute_stream);
+
     [[nodiscard]] const MoeExecutionStats& stats() const noexcept { return stats_; }
     [[nodiscard]] ExpertResidency residency(int expert_id) const;
+    [[nodiscard]] bool is_finalized() const noexcept { return finalized_; }
+    [[nodiscard]] bool supports_routed_only() const noexcept {
+        return finalized_ && has_gpu_exl3_experts_ && !has_cpu_experts_;
+    }
+    [[nodiscard]] int device() const noexcept { return device_; }
+    [[nodiscard]] int num_experts() const noexcept { return num_experts_; }
+    [[nodiscard]] int topk() const noexcept { return topk_; }
+    [[nodiscard]] int hidden_dim() const noexcept { return hidden_dim_; }
+    [[nodiscard]] int inter_dim() const noexcept { return inter_dim_; }
+    [[nodiscard]] int max_tokens() const noexcept { return max_tokens_; }
     [[nodiscard]] bool has_cpu_experts() const noexcept { return has_cpu_experts_; }
     [[nodiscard]] bool has_gpu_w4a16_experts() const noexcept { return has_w4a16_experts_; }
     [[nodiscard]] bool has_gpu_bf16_experts() const noexcept { return has_bf16_experts_; }
@@ -248,6 +364,12 @@ public:
     [[nodiscard]] bool has_gpu_w8a8_experts() const noexcept { return has_gpu_w8a8_experts_; }
 
 private:
+    void run_gpu_exl3_routed(const void* input_bf16,
+                             const std::int32_t* active_topk_ids,
+                             const float* d_topk_weights_f32,
+                             void* routed_output_bf16,
+                             int num_tokens,
+                             cudaStream_t compute_stream);
     int device_ = 0;
     int num_experts_ = 512;
     int topk_ = 10;

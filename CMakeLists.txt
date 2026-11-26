@@ -350,6 +350,15 @@ if(BUILD_TESTING)
         TIMEOUT 60
     )
 
+    add_executable(hybrid_moe_routed_only_host_test tests/hybrid_moe_routed_only_host_test.cpp)
+    target_include_directories(hybrid_moe_routed_only_host_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(hybrid_moe_routed_only_host_test PRIVATE homeengine_moe_ep_reference)
+    add_test(NAME hybrid_moe_routed_only_host COMMAND hybrid_moe_routed_only_host_test)
+    set_tests_properties(hybrid_moe_routed_only_host PROPERTIES
+        PASS_REGULAR_EXPRESSION "HYBRID_MOE_ROUTED_ONLY_HOST_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
     add_executable(cuda_buffer_pool_test
         tests/cuda_buffer_pool_test.cu
         src/cuda_buffer_pool.cu

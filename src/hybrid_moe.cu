@@ -333,6 +333,7 @@ void HybridMoeExecutor::finalize() {
     has_w4a16_experts_ = false;
     has_bf16_experts_ = false;
     has_gpu_exl3_experts_ = false;
+    has_gpu_w8a8_experts_ = false;
     uniform_gpu_exl3_gate_k2_ = 0;
     uniform_gpu_exl3_up_k2_ = 0;
     uniform_gpu_exl3_down_k2_ = 0;
@@ -546,6 +547,79 @@ void HybridMoeExecutor::finalize() {
     finalized_ = true;
 }
 
+void HybridMoeExecutor::run_gpu_exl3_routed(const void* input_bf16,
+                                            const std::int32_t* active_topk_ids,
+                                            const float* d_topk_weights_f32,
+                                            void* routed_output_bf16,
+                                            int num_tokens,
+                                            cudaStream_t compute_stream) {
+    const cuda::Exl3MoeScratch exl3_scratch{
+        d_exl3_exp_counts_.data_as<int>(),
+        d_exl3_exp_offsets_.data_as<int>(),
+        d_exl3_sorted_pairs_.data_as<int>(),
+        static_cast<cuda::Exl3MoeTile*>(d_exl3_tiles_.data()),
+        d_exl3_num_tiles_.data_as<int>(),
+        d_exl3_a_had_f16_.data(),
+        d_exl3_gate_bf16_.data(),
+        d_exl3_up_bf16_.data(),
+        d_mid_bf16_.data(),
+        d_exl3_pair_out_bf16_.data(),
+    };
+    cuda::exl3_moe_forward(
+        input_bf16,
+        d_gpu_exl3_table_.data_as<cuda::Exl3GpuExpertPtrs>(),
+        active_topk_ids,
+        d_topk_weights_f32,
+        exl3_scratch,
+        routed_output_bf16,
+        num_tokens,
+        topk_,
+        num_experts_,
+        hidden_dim_,
+        inter_dim_,
+        uniform_gpu_exl3_gate_k2_,
+        uniform_gpu_exl3_up_k2_,
+        uniform_gpu_exl3_down_k2_,
+        compute_stream);
+}
+
+void HybridMoeExecutor::forward_routed_only(const void* input_bf16,
+                                            const std::int32_t* d_local_topk_ids,
+                                            const float* d_topk_weights_f32,
+                                            void* routed_output_bf16,
+                                            int num_tokens,
+                                            cudaStream_t compute_stream) {
+    const HybridMoeRoutedOnlyState state{
+        finalized_,
+        has_gpu_exl3_experts_,
+        has_cpu_experts_,
+        num_experts_,
+        topk_,
+        hidden_dim_,
+        inter_dim_,
+        max_tokens_,
+    };
+    if (!validate_routed_only_dispatch(
+            state, input_bf16, d_local_topk_ids, d_topk_weights_f32, routed_output_bf16, num_tokens)) {
+        return;
+    }
+
+    cuda::DeviceGuard guard(device_);
+    run_gpu_exl3_routed(
+        input_bf16,
+        d_local_topk_ids,
+        d_topk_weights_f32,
+        routed_output_bf16,
+        num_tokens,
+        compute_stream);
+
+    stats_.forward_calls += 1;
+    stats_.routed_only_calls += 1;
+    stats_.gpu_routed_slots += static_cast<std::uint64_t>(num_tokens) * static_cast<std::uint64_t>(topk_);
+    stats_.cpu_workspace_bytes = workspace_->cpu.transient_bytes();
+    stats_.cpu_pinned_workspace_bytes = workspace_->pinned_bytes();
+}
+
 void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                                 const void* input_bf16,
                                 const std::int32_t* d_topk_ids,
@@ -635,33 +709,12 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                 inter_dim_,
                 compute_stream);
         } else if (has_gpu_exl3_experts_) {
-            cuda::Exl3MoeScratch exl3_scratch{
-                d_exl3_exp_counts_.data_as<int>(),
-                d_exl3_exp_offsets_.data_as<int>(),
-                d_exl3_sorted_pairs_.data_as<int>(),
-                static_cast<cuda::Exl3MoeTile*>(d_exl3_tiles_.data()),
-                d_exl3_num_tiles_.data_as<int>(),
-                d_exl3_a_had_f16_.data(),
-                d_exl3_gate_bf16_.data(),
-                d_exl3_up_bf16_.data(),
-                d_mid_bf16_.data(),
-                d_exl3_pair_out_bf16_.data(),
-            };
-            cuda::exl3_moe_forward(
+            run_gpu_exl3_routed(
                 input_bf16,
-                d_gpu_exl3_table_.data_as<cuda::Exl3GpuExpertPtrs>(),
                 active_topk_ids,
                 d_topk_weights_f32,
-                exl3_scratch,
                 d_routed_gpu_out_.data(),
                 num_tokens,
-                topk_,
-                num_experts_,
-                hidden_dim_,
-                inter_dim_,
-                uniform_gpu_exl3_gate_k2_,
-                uniform_gpu_exl3_up_k2_,
-                uniform_gpu_exl3_down_k2_,
                 compute_stream);
         } else if (has_gpu_w8a8_experts_) {
             cuda::exl3_w8a8_moe_forward(
