@@ -463,26 +463,166 @@ void test_invalid_moe_and_lm_head() {
 }
 
 void test_synthetic_incomplete_checkpoint() {
+    {
+        Fixture fixture;
+        add_qwen36_tensors(fixture, false);
+        fixture.write(nullptr, true, {"model-00001-of-00002.safetensors"});
+
+        const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
+        require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
+                "synthetic incomplete checkpoint must have status Incomplete");
+        require(!probe.loadable && !probe.ready_for_inference,
+                "synthetic incomplete checkpoint must not be loadable or ready_for_inference");
+        require(probe.missing_files ==
+                    std::vector<std::string>{"config.json", "model-00001-of-00002.safetensors"},
+                "synthetic incomplete checkpoint returned wrong missing_files list");
+        require(probe.info.num_experts_per_tok == 0 && probe.info.rms_norm_eps == 0.0f,
+                "must not fabricate config-only fields when config.json is absent");
+
+        bool threw = false;
+        try {
+            (void)homeengine::runtime::inspect_qwen38_checkpoint(fixture.root());
+        } catch (const std::exception& err) {
+            threw = std::string(err.what()).find("model-00001-of-00002.safetensors") != std::string::npos;
+        }
+        require(threw, "inspect_qwen38_checkpoint must throw with missing shard name");
+    }
+
+    {
+        Fixture fixture;
+        add_qwen36_tensors(fixture, false);
+        const auto cfg = make_qwen36_config();
+        fixture.write(&cfg, true, {"model-00001-of-00002.safetensors"});
+
+        const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
+        require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
+                "incomplete checkpoint with config.json must have status Incomplete");
+        require(probe.family_detected &&
+                    probe.info.weight_format == homeengine::runtime::Qwen38WeightFormat::Bf16,
+                "incomplete checkpoint with config.json must still report family and Bf16 format");
+        require(probe.info.num_experts_per_tok == 8 && probe.info.rms_norm_eps == 1e-6f,
+                "incomplete checkpoint with config.json must populate config fields");
+        require(!probe.loadable && !probe.ready_for_inference,
+                "incomplete checkpoint with config.json must not be loadable or ready_for_inference");
+        require(probe.validation_errors.size() == 1,
+                "incomplete checkpoint with valid present shards must have only missing-files error");
+    }
+
+    {
+        Fixture fixture;
+        add_qwen36_tensors(fixture, false);
+        require(fixture.replace_shape("lm_head.weight", {151936, 2048}),
+                "failed to mutate lm_head shape");
+        const auto cfg = make_qwen36_config();
+        fixture.write(&cfg, true, {"model-00001-of-00002.safetensors"});
+
+        const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
+        require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::InvalidSchema &&
+                    !probe.loadable,
+                "incomplete checkpoint with corrupted present shard must be rejected as InvalidSchema");
+    }
+}
+
+void test_official_qwen36_config_shape() {
     Fixture fixture;
     add_qwen36_tensors(fixture, false);
-    fixture.write(nullptr, true, {"model-00001-of-00002.safetensors"});
+    const std::string official_cfg = R"({
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "image_token_id": 248056,
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "attn_output_gate": true,
+            "bos_token_id": 248044,
+            "dtype": "bfloat16",
+            "eos_token_id": 248044,
+            "full_attention_interval": 4,
+            "head_dim": 256,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "initializer_range": 0.02,
+            "layer_types": [
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention",
+                "linear_attention","linear_attention","linear_attention","full_attention"
+            ],
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "mamba_ssm_dtype": "float32",
+            "max_position_embeddings": 262144,
+            "model_type": "qwen3_5_moe_text",
+            "moe_intermediate_size": 512,
+            "mtp_num_hidden_layers": 1,
+            "mtp_use_dedicated_embeddings": false,
+            "num_attention_heads": 16,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 40,
+            "num_key_value_heads": 2,
+            "output_router_logits": false,
+            "pad_token_id": null,
+            "partial_rotary_factor": 0.25,
+            "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            },
+            "router_aux_loss_coef": 0.001,
+            "shared_expert_intermediate_size": 512,
+            "tie_word_embeddings": false,
+            "use_cache": true,
+            "vocab_size": 248320
+        },
+        "tie_word_embeddings": false,
+        "transformers_version": "4.57.1",
+        "video_token_id": 248057,
+        "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 27,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152,
+            "in_channels": 3,
+            "initializer_range": 0.02,
+            "intermediate_size": 4304,
+            "model_type": "qwen3_5_moe",
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2048,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+        },
+        "vision_end_token_id": 248054,
+        "vision_start_token_id": 248053
+    })";
+    fixture.write(&official_cfg);
 
     const auto probe = homeengine::runtime::probe_qwen38_checkpoint(fixture.root());
-    require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Incomplete,
-            "synthetic incomplete checkpoint must have status Incomplete");
-    require(!probe.loadable && !probe.ready_for_inference,
-            "synthetic incomplete checkpoint must not be loadable or ready_for_inference");
-    require(probe.missing_files ==
-                std::vector<std::string>{"config.json", "model-00001-of-00002.safetensors"},
-            "synthetic incomplete checkpoint returned wrong missing_files list");
-
-    bool threw = false;
-    try {
-        (void)homeengine::runtime::inspect_qwen38_checkpoint(fixture.root());
-    } catch (const std::exception& err) {
-        threw = std::string(err.what()).find("model-00001-of-00002.safetensors") != std::string::npos;
-    }
-    require(threw, "inspect_qwen38_checkpoint must throw with missing shard name");
+    require(probe.status == homeengine::runtime::Qwen38CheckpointStatus::Ready,
+            "official Qwen3.6 config shape should be Ready on complete fixture");
+    require(probe.family_detected && probe.schema_valid && probe.loadable &&
+                !probe.ready_for_inference,
+            "official Qwen3.6 config shape flags mismatch");
+    require(probe.info.weight_format == homeengine::runtime::Qwen38WeightFormat::Bf16,
+            "official Qwen3.6 config shape must detect Bf16");
+    require(probe.info.num_experts == 256 && probe.info.num_experts_per_tok == 8 &&
+                probe.info.rms_norm_eps == 1e-6f &&
+                probe.info.exl3_h128_aligned && probe.info.tp2_compatible,
+            "official Qwen3.6 config shape parsed parameters mismatch");
 }
 
 void test_local_incomplete_qwen36_checkpoint() {
@@ -494,7 +634,7 @@ void test_local_incomplete_qwen36_checkpoint() {
             "local incomplete Qwen3.6-35B-A3B must be reported as Incomplete");
     require(probe.family_detected &&
                 probe.info.family == homeengine::runtime::Qwen38ModelFamily::Qwen36_35B_A3B,
-            "local Qwen3.6-35B-A3B family must still be detected from index/headers");
+            "local Qwen3.6-35B-A3B family must be detected");
     require(probe.info.model_type == "qwen3_5_moe" &&
                 probe.info.architecture == "Qwen3_5MoeForConditionalGeneration",
             "local Qwen3.6-35B-A3B metadata mismatch");
@@ -507,7 +647,6 @@ void test_local_incomplete_qwen36_checkpoint() {
                 probe.present_shard_count == 23,
             "unexpected shard/tensor count for local Qwen3.6-35B-A3B");
     const std::vector<std::string> expected_missing = {
-        "config.json",
         "model-00001-of-00026.safetensors",
         "model-00002-of-00026.safetensors",
         "model-00003-of-00026.safetensors",
@@ -522,24 +661,36 @@ void test_local_incomplete_qwen36_checkpoint() {
                 probe.info.head_dim == 256 &&
                 probe.info.linear_num_key_heads == 16 && probe.info.linear_key_head_dim == 128 &&
                 probe.info.linear_num_value_heads == 32 && probe.info.linear_value_head_dim == 128 &&
-                probe.info.linear_conv_kernel_dim == 4 &&
-                probe.info.num_experts == 256 && probe.info.moe_intermediate_size == 512 &&
+                probe.info.linear_conv_kernel_dim == 4 && probe.info.full_attention_interval == 4 &&
+                probe.info.rms_norm_eps == 1e-6f &&
+                probe.info.num_experts == 256 && probe.info.num_experts_per_tok == 8 &&
+                probe.info.moe_intermediate_size == 512 &&
                 probe.info.shared_expert_intermediate_size == 512 &&
                 probe.info.has_shared_expert &&
-                probe.info.exl3_h128_aligned && probe.info.tp2_compatible,
-            "local Qwen3.6-35B-A3B observed dimensions mismatch");
-    require(probe.info.num_experts_per_tok == 0 && probe.info.rms_norm_eps == 0.0f,
-            "must not invent config-only fields when config.json is absent");
+                probe.info.exl3_h128_aligned && probe.info.tp2_compatible &&
+                std::count(probe.info.layer_kinds.begin(), probe.info.layer_kinds.end(),
+                           homeengine::runtime::Qwen38CheckpointLayerKind::Gdn) == 30 &&
+                std::count(probe.info.layer_kinds.begin(), probe.info.layer_kinds.end(),
+                           homeengine::runtime::Qwen38CheckpointLayerKind::FullAttention) == 10,
+            "local Qwen3.6-35B-A3B config-populated dimensions mismatch");
 
     bool threw = false;
     try {
         (void)homeengine::runtime::inspect_qwen38_checkpoint(local_dir);
     } catch (const std::exception& err) {
         const std::string msg = err.what();
-        threw = msg.find("config.json") != std::string::npos &&
+        threw = msg.find("config.json") == std::string::npos &&
                 msg.find("model-00001-of-00026.safetensors") != std::string::npos;
     }
     require(threw, "inspect_qwen38_checkpoint must reject local incomplete checkpoint");
+
+    std::cout << "LOCAL_QWEN36_PROBE: status=Incomplete family=Qwen36_35B_A3B format=Bf16"
+              << " shards=" << probe.present_shard_count << '/' << probe.expected_shard_count
+              << " loadable=" << probe.loadable
+              << " ready_for_inference=" << probe.ready_for_inference
+              << " num_experts=" << probe.info.num_experts
+              << " top_k=" << probe.info.num_experts_per_tok
+              << " eps=" << probe.info.rms_norm_eps << '\n';
 }
 
 }  // namespace
@@ -552,6 +703,7 @@ int main() {
         test_invalid_gdn_and_attention_dims();
         test_invalid_moe_and_lm_head();
         test_synthetic_incomplete_checkpoint();
+        test_official_qwen36_config_shape();
         test_local_incomplete_qwen36_checkpoint();
         std::cout << "QWEN36_35B_A3B_CHECKPOINT_TEST_STATUS: PASS\n";
         return 0;

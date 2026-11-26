@@ -980,6 +980,93 @@ void detect_qwen36_from_index_and_headers(const std::filesystem::path& root,
     }
 }
 
+void inspect_partial_qwen36_shards(const std::filesystem::path& root,
+                                   const std::map<std::string, std::string>& weight_map,
+                                   const std::vector<std::string>& present_shards,
+                                   Qwen38CheckpointInspection& report) {
+    const bool has_bf16_lm_head = weight_map.count("lm_head.weight") > 0;
+    const bool has_exl3_lm_head = weight_map.count("lm_head.trellis") > 0;
+    bool has_bf16_experts = false;
+    bool has_exl3_experts = false;
+    for (int i = 0; i < report.info.num_hidden_layers; ++i) {
+        const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
+        if (weight_map.count(p + "mlp.experts.gate_up_proj") > 0 ||
+            weight_map.count(p + "mlp.experts.down_proj") > 0) {
+            has_bf16_experts = true;
+        }
+        if (weight_map.count(p + "mlp.experts.0.gate_proj.trellis") > 0 ||
+            weight_map.count(p + "mlp.shared_expert.gate_proj.trellis") > 0) {
+            has_exl3_experts = true;
+        }
+    }
+
+    if ((has_bf16_lm_head || has_bf16_experts) && (has_exl3_lm_head || has_exl3_experts)) {
+        report.status = Qwen38CheckpointStatus::InvalidSchema;
+        report.validation_errors.push_back(
+            "Qwen3.6-35B-A3B checkpoint mixes BF16 and EXL3 tensor schemas");
+        return;
+    }
+    if (has_bf16_lm_head && has_bf16_experts) {
+        report.info.weight_format = Qwen38WeightFormat::Bf16;
+    } else if (has_exl3_lm_head && has_exl3_experts) {
+        report.info.weight_format = Qwen38WeightFormat::Exl3;
+    } else {
+        return;
+    }
+
+    if (present_shards.empty()) return;
+
+    try {
+        const CheckpointStore present_store(root, present_shards);
+        const auto H = static_cast<std::uint64_t>(report.info.hidden_size);
+        const auto V = static_cast<std::uint64_t>(report.info.vocab_size);
+        if (report.info.weight_format == Qwen38WeightFormat::Bf16) {
+            if (present_store.contains("model.language_model.embed_tokens.weight")) {
+                expect_tensor(present_store, "model.language_model.embed_tokens.weight",
+                              safetensors::DType::BF16, {V, H});
+            }
+            if (present_store.contains("model.language_model.norm.weight")) {
+                expect_tensor(present_store, "model.language_model.norm.weight",
+                              safetensors::DType::BF16, {H});
+            }
+            if (present_store.contains("lm_head.weight") ||
+                present_store.contains("lm_head.trellis")) {
+                expect_bf16_linear(present_store, "lm_head",
+                                   report.info.hidden_size, report.info.vocab_size);
+            }
+        } else {
+            if (present_store.contains("model.language_model.embed_tokens.weight")) {
+                expect_float_tensor(present_store, "model.language_model.embed_tokens.weight",
+                                    {V, H});
+            }
+            if (present_store.contains("model.language_model.norm.weight")) {
+                expect_float_tensor(present_store, "model.language_model.norm.weight", {H});
+            }
+            if (present_store.contains("lm_head.trellis") ||
+                present_store.contains("lm_head.weight")) {
+                expect_exl3_linear(present_store, "lm_head",
+                                   report.info.hidden_size, report.info.vocab_size);
+            }
+        }
+
+        for (int i = 0; i < report.info.num_hidden_layers; ++i) {
+            validate_qwen36_layer_tensors(
+                present_store, i, report.info.layer_kinds[static_cast<std::size_t>(i)],
+                report.info.weight_format, report.info, true);
+        }
+
+        if (present_store.contains("model.language_model.layers.40.input_layernorm.weight") ||
+            present_store.contains("model.language_model.layers.1.ple.key_proj.weight") ||
+            present_store.contains("model.language_model.hyper_connection_mixer.hc_norm.weight")) {
+            throw std::runtime_error(
+                "Qwen3.6-35B-A3B checkpoint contains unexpected extra-layer or Flash-Next tensors");
+        }
+    } catch (const std::exception& err) {
+        report.status = Qwen38CheckpointStatus::InvalidSchema;
+        report.validation_errors.push_back(err.what());
+    }
+}
+
 std::string join_errors(const std::vector<std::string>& items) {
     std::ostringstream oss;
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1054,6 +1141,10 @@ Qwen38CheckpointInspection probe_qwen38_checkpoint(const std::filesystem::path& 
             }
             report.validation_errors.push_back(err.what());
         }
+        if (config_valid && index_valid && !report.missing_files.empty() &&
+            report.info.family == Qwen38ModelFamily::Qwen36_35B_A3B) {
+            inspect_partial_qwen36_shards(report.resolved_dir, weight_map, present_shards, report);
+        }
     } else if (index_valid) {
         try {
             detect_qwen36_from_index_and_headers(report.resolved_dir, weight_map, present_shards, report);
@@ -1063,7 +1154,7 @@ Qwen38CheckpointInspection probe_qwen38_checkpoint(const std::filesystem::path& 
     }
 
     if (!report.missing_files.empty()) {
-        if (has_config && !config_valid && report.status == Qwen38CheckpointStatus::InvalidSchema) {
+        if (has_config && report.status == Qwen38CheckpointStatus::InvalidSchema) {
             return report;
         }
         if (has_config && !config_valid && report.status == Qwen38CheckpointStatus::UnsupportedModel) {
