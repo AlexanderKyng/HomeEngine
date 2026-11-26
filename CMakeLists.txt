@@ -173,6 +173,7 @@ add_library(homeengine_runtime STATIC
     src/gdn_wy_prefill.cu
     src/qwen38_checkpoint.cpp
     src/moe_ep_exl3_binding.cpp
+    src/moe_bf16_to_exl3_mapping.cpp
     src/qwen38_text_runtime.cu
     src/nvlink_all_reduce.cu
     src/prefill_cuda_graph.cu
@@ -322,6 +323,15 @@ if(BUILD_TESTING)
     add_test(NAME moe_ep_exl3_binding COMMAND moe_ep_exl3_binding_test)
     set_tests_properties(moe_ep_exl3_binding PROPERTIES
         PASS_REGULAR_EXPRESSION "MOE_EP_EXL3_BINDING_TEST_STATUS: PASS"
+        TIMEOUT 60
+    )
+
+    add_executable(moe_bf16_to_exl3_mapping_test tests/moe_bf16_to_exl3_mapping_test.cpp)
+    target_include_directories(moe_bf16_to_exl3_mapping_test PRIVATE include)
+    target_link_libraries(moe_bf16_to_exl3_mapping_test PRIVATE homeengine_runtime)
+    add_test(NAME moe_bf16_to_exl3_mapping COMMAND moe_bf16_to_exl3_mapping_test)
+    set_tests_properties(moe_bf16_to_exl3_mapping PROPERTIES
+        PASS_REGULAR_EXPRESSION "MOE_BF16_TO_EXL3_MAPPING_TEST_STATUS: PASS"
         TIMEOUT 60
     )
 
