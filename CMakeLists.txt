@@ -200,6 +200,7 @@ add_library(homeengine_runtime STATIC
     src/looped_qwen4.cpp
     src/looped_qwen4_kernels.cu
     src/looped_qwen4_executor.cu
+    src/looped_qwen4_tp2.cu
     src/looped_qwen4_runtime.cu
 )
 target_include_directories(homeengine_runtime PUBLIC include)
@@ -730,6 +731,26 @@ if(BUILD_TESTING)
     add_test(NAME looped_qwen4_kernel COMMAND looped_qwen4_kernel_test)
     set_tests_properties(looped_qwen4_kernel PROPERTIES
         PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_KERNEL_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(looped_qwen4_tp2_test
+        tests/looped_qwen4_tp2_test.cu
+        src/looped_qwen4.cpp
+        src/looped_qwen4_kernels.cu
+        src/looped_qwen4_executor.cu
+        src/looped_qwen4_tp2.cu
+        src/safetensors.cpp
+        src/huam/block_manager.cpp
+    )
+    target_include_directories(looped_qwen4_tp2_test PRIVATE include)
+    target_compile_options(looped_qwen4_tp2_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(looped_qwen4_tp2_test PRIVATE CUDA::cudart CUDA::cublas pthread)
+    add_test(NAME looped_qwen4_tp2 COMMAND looped_qwen4_tp2_test)
+    set_tests_properties(looped_qwen4_tp2 PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_TP2_TEST_STATUS: PASS"
         TIMEOUT 300
     )
 endif()
