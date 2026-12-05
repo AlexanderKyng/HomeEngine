@@ -334,7 +334,9 @@ LoopedQwen4Adapter LoopedQwen4Adapter::load(const std::filesystem::path& safeten
     LoopedQwen4LoopConfig cfg;
     cfg.num_hidden_layers = 40;  // Qwen4-35B-A3B text trunk
     if (!json_path.empty()) {
-        JsonParser parser(read_text_file(json_path), json_path.filename().string());
+        // Keep the text alive for the parser's string_view (a temporary would dangle).
+        const std::string json_text = read_text_file(json_path);
+        JsonParser parser(json_text, json_path.filename().string());
         cfg = parse_loop_config(parser.parse(), cfg);
     }
     validate_config(cfg);

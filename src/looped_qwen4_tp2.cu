@@ -9,6 +9,7 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#include <cstdlib>
 #include <thread>
 #include <utility>
 #include <vector>

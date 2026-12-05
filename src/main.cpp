@@ -63,9 +63,10 @@ void print_usage(std::ostream& out) {
         << "  homeengine looped-qwen4-info --adapter PATH.safetensors [--json PATH.json] [--passes N]\n"
         << "      Inspect a native Looped Qwen4 recurrent-depth adapter: loop geometry,\n"
         << "      tensor inventory, pass-gate folding and a deterministic FP32 self-check.\n\n"
-        << "  homeengine serve --backend mock|qwen4 --port N [options]\n"
+        << "  homeengine serve --backend mock|qwen4 [--port N] [options]\n"
         << "      OpenAI-compatible HTTP server (GET /v1/models, GET /healthz,\n"
-        << "      POST /v1/chat/completions with streaming SSE).\n"
+        << "      POST /v1/chat/completions with streaming SSE). Default port: 8645.\n"
+        << "      (8=H, 6=O, 4=M, 5=E -> HOME). Override with --port N.\n"
         << "      --backend qwen4: --checkpoint EXL3_DIR --adapter A.safetensors --tokenizer DIR\n"
         << "      --loop-passes T (T=1 vanilla, T=3 looped; clamped to adapter max_trained_passes)\n"
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
@@ -1542,6 +1543,7 @@ int run_looped_qwen4_info(int argc, char** argv) {
 
 int run_serve(int argc, char** argv) {
     homeengine::server::OpenaiServerConfig cfg;
+    cfg.port = 8645;  // default HomeEngine endpoint port (8645 = HOME); --port overrides
     std::string backend = "mock";
     std::string model_id;
     std::filesystem::path checkpoint, adapter, adapter_json, tokenizer;

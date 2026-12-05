@@ -380,6 +380,17 @@ void expect_bf16_linear(const CheckpointStore& store, const std::string& base, i
     }
 }
 
+// Accepts either an EXL3 projection (mul1/trellis/suh/svh) or a BF16 weight [n, k].
+void validate_exl3_projection_or_bf16(const CheckpointStore& store, const std::string& base, int k, int n,
+                                      bool exl3) {
+    if (exl3) {
+        validate_exl3_projection(store, base, k, n);
+    } else {
+        expect_tensor(store, base + ".weight", safetensors::DType::BF16,
+                      {static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)});
+    }
+}
+
 void expect_exl3_linear(const CheckpointStore& store, const std::string& base, int k, int n) {
     validate_exl3_projection(store, base, k, n);
     if (store.contains(base + ".weight")) {
@@ -655,27 +666,8 @@ void validate_qwen4_35b_a3b(const CheckpointStore& store, Qwen38CheckpointInfo& 
     const auto H = static_cast<std::uint64_t>(info.hidden_size);
     const auto V = static_cast<std::uint64_t>(info.vocab_size);
     const auto HC = static_cast<std::uint64_t>(info.hc_count);
-    // Text trunk (vision tower tensors, if present, are ignored by the text runtime).
-    expect_tensor(store, "model.language_model.embed_tokens.weight", safetensors::DType::BF16, {V, H});
-    // PLE/Engram lives at 1-based layer 2 -> 0-based index 1.
-    expect_float_tensor(store, "model.language_model.layers.1.ple.key_proj.weight", {H * HC, H});
-    expect_float_tensor(store, "model.language_model.layers.1.ple.value_proj.weight", {H, H});
-    expect_float_tensor(store, "model.language_model.hyper_connection_mixer.hc_norm.weight", {H * HC});
-    for (int layer = 0; layer < info.num_hidden_layers; ++layer) {
-        const std::string L = "model.language_model.layers." + std::to_string(layer) + ".";
-        // HyperConnections on every text layer.
-        expect_float_tensor(store, L + "attn_hyper_connection.hc_norm.weight", {H * HC});
-        expect_float_tensor(store, L + "mlp_hyper_connection.hc_norm.weight", {H * HC});
-        expect_float_tensor(store, L + "attn_hyper_connection.block_inject_weight.weight", {HC, H * HC});
-        expect_float_tensor(store, L + "mlp_hyper_connection.block_inject_weight.weight", {HC, H * HC});
-        // MoE router + shared expert on every layer.
-        expect_float_tensor(store, L + "mlp.gate.weight", {static_cast<std::uint64_t>(info.num_experts), H});
-        expect_tensor(store, L + "mlp.shared_expert.gate_proj.weight", safetensors::DType::BF16,
-                      {static_cast<std::uint64_t>(info.moe_intermediate_size), H});
-    }
-    if (store.contains("model.language_model.layers.40.input_layernorm.weight")) {
-        throw std::runtime_error("Qwen4-35B-A3B checkpoint unexpectedly contains a layer 40 tensor");
-    }
+    const int H_i = info.hidden_size;
+    // lm_head decides the weight format (EXL3 mul1/trellis/suh/svh vs BF16 weight).
     if (store.contains("lm_head.trellis")) {
         info.weight_format = Qwen38WeightFormat::Exl3;
         info.exl3_h128_aligned = true;
@@ -683,6 +675,104 @@ void validate_qwen4_35b_a3b(const CheckpointStore& store, Qwen38CheckpointInfo& 
         info.weight_format = Qwen38WeightFormat::Bf16;
     } else {
         throw std::runtime_error("Qwen4-35B-A3B checkpoint has neither BF16 nor EXL3 lm_head");
+    }
+    const bool exl3 = info.weight_format == Qwen38WeightFormat::Exl3;
+    validate_exl3_projection_or_bf16(store, "lm_head", H_i, info.vocab_size, exl3);
+
+    // Token embedding: BF16 weight, or EXL3 ngram-ring codec (trellis + signs).
+    if (store.contains("model.language_model.embed_tokens.weight")) {
+        expect_tensor(store, "model.language_model.embed_tokens.weight", safetensors::DType::BF16, {V, H});
+    } else if (store.contains("model.language_model.embed_tokens.trellis")) {
+        const auto& trellis = store.info("model.language_model.embed_tokens.trellis");
+        const auto& signs = store.info("model.language_model.embed_tokens.signs");
+        const std::uint64_t groups = (H + 255) / 256;  // 256-wide rings, zero-padded
+        if (trellis.dtype != safetensors::DType::I16 || trellis.shape.size() != 2 ||
+            trellis.shape[0] != V || trellis.shape[1] % groups != 0 ||
+            ((trellis.shape[1] / groups - 1) % 16) != 0) {
+            throw std::runtime_error("unexpected EXL3 embedding trellis geometry: model.language_model.embed_tokens.trellis");
+        }
+        if (signs.dtype != safetensors::DType::F16 || signs.shape.size() != 2 ||
+            signs.shape[0] != groups || signs.shape[1] != 256) {
+            throw std::runtime_error("unexpected EXL3 embedding signs geometry: model.language_model.embed_tokens.signs");
+        }
+    } else {
+        throw std::runtime_error("Qwen4-35B-A3B checkpoint has neither BF16 nor EXL3 token embedding");
+    }
+
+    // PLE/Engram lives at 1-based layer 2 -> 0-based index 1 (stays unquantized).
+    expect_float_tensor(store, "model.language_model.layers.1.ple.key_proj.weight", {H * HC, H});
+    expect_float_tensor(store, "model.language_model.layers.1.ple.value_proj.weight", {H, H});
+    expect_float_tensor(store, "model.language_model.hyper_connection_mixer.hc_norm.weight", {H * HC});
+
+    const int kv = info.num_key_value_heads * info.head_dim;       // 512
+    const int q = 2 * info.num_attention_heads * info.head_dim;     // q + output gate
+    const int z = info.linear_num_value_heads * info.linear_value_head_dim;  // 2H
+    const int moe = info.moe_intermediate_size;
+
+    for (int layer = 0; layer < info.num_hidden_layers; ++layer) {
+        const std::string L = "model.language_model.layers." + std::to_string(layer) + ".";
+        // HyperConnections on every text layer (small, stay unquantized).
+        expect_float_tensor(store, L + "attn_hyper_connection.hc_norm.weight", {H * HC});
+        expect_float_tensor(store, L + "mlp_hyper_connection.hc_norm.weight", {H * HC});
+        expect_float_tensor(store, L + "attn_hyper_connection.block_inject_weight.weight", {HC, H * HC});
+        expect_float_tensor(store, L + "mlp_hyper_connection.block_inject_weight.weight", {HC, H * HC});
+        // MoE router stays BF16.
+        expect_float_tensor(store, L + "mlp.gate.weight",
+                            {static_cast<std::uint64_t>(info.num_experts), H});
+        // Shared expert: BF16 or EXL3 per checkpoint format.
+        validate_exl3_projection_or_bf16(store, L + "mlp.shared_expert.gate_proj", H_i, moe, exl3);
+        validate_exl3_projection_or_bf16(store, L + "mlp.shared_expert.up_proj", H_i, moe, exl3);
+        validate_exl3_projection_or_bf16(store, L + "mlp.shared_expert.down_proj", moe, H_i, exl3);
+        expect_float_tensor(store, L + "mlp.shared_expert_gate.weight", {1, H});
+
+        const bool gdn = info.layer_kinds[static_cast<std::size_t>(layer)] == Qwen38CheckpointLayerKind::Gdn;
+        if (gdn) {
+            validate_exl3_projection_or_bf16(store, L + "linear_attn.in_proj_qkv", H_i, 4 * H_i, exl3);
+            validate_exl3_projection_or_bf16(store, L + "linear_attn.in_proj_z", H_i, z, exl3);
+            validate_exl3_projection_or_bf16(store, L + "linear_attn.out_proj", z, H_i, exl3);
+            expect_float_tensor(store, L + "linear_attn.norm.weight",
+                                {static_cast<std::uint64_t>(info.linear_key_head_dim)});
+            expect_float_tensor(store, L + "linear_attn.in_proj_a.weight",
+                                {static_cast<std::uint64_t>(info.linear_num_value_heads), H});
+            expect_float_tensor(store, L + "linear_attn.in_proj_b.weight",
+                                {static_cast<std::uint64_t>(info.linear_num_value_heads), H});
+            expect_float_tensor(store, L + "linear_attn.conv1d.weight",
+                                {static_cast<std::uint64_t>(4 * H_i), 1, 4});
+            expect_float_tensor(store, L + "linear_attn.A_log", {static_cast<std::uint64_t>(info.linear_num_value_heads)});
+            expect_float_tensor(store, L + "linear_attn.dt_bias", {static_cast<std::uint64_t>(info.linear_num_value_heads)});
+        } else {
+            validate_exl3_projection_or_bf16(store, L + "self_attn.q_proj", H_i, q, exl3);
+            validate_exl3_projection_or_bf16(store, L + "self_attn.k_proj", H_i, kv, exl3);
+            validate_exl3_projection_or_bf16(store, L + "self_attn.v_proj", H_i, kv, exl3);
+            validate_exl3_projection_or_bf16(store, L + "self_attn.o_proj", q / 2, H_i, exl3);
+            expect_float_tensor(store, L + "self_attn.q_norm.weight", {static_cast<std::uint64_t>(info.head_dim)});
+            expect_float_tensor(store, L + "self_attn.k_norm.weight", {static_cast<std::uint64_t>(info.head_dim)});
+            expect_float_tensor(store, L + "self_attn.indexer.q_layernorm.weight", {static_cast<std::uint64_t>(info.indexer_head_dim)});
+            expect_float_tensor(store, L + "self_attn.indexer.k_layernorm.weight", {static_cast<std::uint64_t>(info.indexer_head_dim)});
+            if (!store.contains(L + "self_attn.indexer.index_qk_proj.weight") &&
+                !store.contains(L + "self_attn.indexer.index_qk_proj.trellis")) {
+                throw std::runtime_error("missing QSA indexer projection: " + L + "self_attn.indexer.index_qk_proj");
+            }
+        }
+        // Routed experts: EXL3 per-expert projections (sampled), or stacked BF16.
+        if (exl3) {
+            if (layer == 0 || layer == 3) {
+                for (int e = 0; e < 2; ++e) {
+                    const std::string E = L + "mlp.experts." + std::to_string(e) + ".";
+                    validate_exl3_projection(store, E + "gate_proj", H_i, moe);
+                    validate_exl3_projection(store, E + "up_proj", H_i, moe);
+                    validate_exl3_projection(store, E + "down_proj", moe, H_i);
+                }
+            }
+        } else {
+            expect_tensor(store, L + "mlp.experts.gate_up_proj", safetensors::DType::BF16,
+                          {static_cast<std::uint64_t>(info.num_experts), static_cast<std::uint64_t>(2 * moe), H});
+            expect_tensor(store, L + "mlp.experts.down_proj", safetensors::DType::BF16,
+                          {static_cast<std::uint64_t>(info.num_experts), H, static_cast<std::uint64_t>(moe)});
+        }
+    }
+    if (store.contains("model.language_model.layers.40.input_layernorm.weight")) {
+        throw std::runtime_error("Qwen4-35B-A3B checkpoint unexpectedly contains a layer 40 tensor");
     }
 }
 

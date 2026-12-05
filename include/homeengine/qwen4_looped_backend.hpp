@@ -29,8 +29,11 @@ struct Qwen4LoopedBackendConfig {
     std::filesystem::path tokenizer_dir;   // Qwen4 checkpoint (tokenizer-compat)
     std::string model_id = "Qwen4-35B-A3B-looped";
     int loop_passes = 3;                   // serving T; clamped to max_trained_passes
-    int max_context = 32768;               // server-side context cap (model: 1M)
-    int prefill_chunk = 2048;              // tokens per executor forward
+    int max_context = 16384;               // server-side context cap (model: 1M); sizes QSA state pools
+    int prefill_chunk = 256;               // tokens per executor forward; per-layer scratch pools
+                                           // scale with this (~0.85 GiB/layer at 2048), and resident
+                                           // EXL3 weights (~32 GiB over both GPUs) plus scratch/state
+                                           // must fit 2x24 GiB
     std::array<int, 2> devices{0, 1};
     int split_layer = 20;                  // snapped to a core-segment boundary
     std::size_t gpu_memory_limit_mib = 0;  // 0 -> available VRAM policy

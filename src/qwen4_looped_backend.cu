@@ -14,7 +14,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -111,6 +114,130 @@ std::vector<std::int32_t> read_eos_ids(const std::filesystem::path& dir) {
     return eos;
 }
 
+
+// ---------------------------------------------------------------------------
+// EXL3 token-embedding decode (ngram ring codec, exllamav3 modules/quant/
+// exl3_lib/ngram_codec.py): each vocab row is `groups` back-to-back 256-wide
+// rings; ring = [f16 scale word, 16*K-bit trellis bitstream]; a position's
+// state stacks the low K bits of the K preceding symbols (tail-biting);
+// group = signs[g] * hadamard256(mul1_codebook[state] * scale).
+// ---------------------------------------------------------------------------
+
+float mul1_codebook_value(std::uint16_t state) {
+    const std::uint32_t prod = (static_cast<std::uint32_t>(state) * 0x83DCD12Du) & 0xFFFFFFFFu;
+    const std::uint32_t bsum = (prod & 255u) + ((prod >> 8) & 255u) + ((prod >> 16) & 255u) + ((prod >> 24) & 255u);
+    const float h = static_cast<float>(1024u + bsum);
+    std::uint16_t ki_bits = 0x1eee, kb_bits = 0xc931;
+    float k_inv, k_bias;
+    std::memcpy(&k_inv, &ki_bits, 2);
+    std::memcpy(&k_bias, &kb_bits, 2);
+    // f16 bit patterns reinterpreted as float
+    auto f16_to_f32 = [](std::uint16_t h) -> float {
+        const std::uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, frac = h & 0x3ff;
+        std::uint32_t bits;
+        if (exp == 0) bits = sign << 31;  // subnormals ~0 for our constants
+        else bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    (void)k_inv; (void)k_bias;
+    return h * f16_to_f32(0x1eee) + f16_to_f32(0xc931);
+}
+
+// Decode one embedding row (groups*256 wide) into BF16 out (hidden wide).
+void dequant_embed_row(const std::int16_t* row_words, int words, const float* signs_g, int groups,
+                       int K, __nv_bfloat16* out, int hidden) {
+    const int words_per_group = 1 + 16 * K;  // dim=256 ring
+    float val[256];
+    for (int g = 0; g < groups && g * 256 < hidden; ++g) {
+        const std::int16_t* ring = row_words + static_cast<std::size_t>(g) * words_per_group;
+        const std::uint16_t scale_bits = static_cast<std::uint16_t>(ring[0]);
+        float scale;
+        {
+            const std::uint32_t sign = (scale_bits >> 15) & 1, exp = (scale_bits >> 10) & 0x1f,
+                                frac = scale_bits & 0x3ff;
+            std::uint32_t bits;
+            if (exp == 0)
+                bits = (sign << 31) | (frac << 13);  // subnormal path (rare for scales)
+            else
+                bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+            std::memcpy(&scale, &bits, 4);
+        }
+        const int stream_words = words_per_group - 1;  // 16*K/16 = K*16 bits... = dim*K/16
+        std::uint16_t sym[256];
+        for (int i = 0; i < 256; ++i) {
+            const int bit = i * K;
+            const std::uint32_t w0 = static_cast<std::uint16_t>(ring[1 + (bit >> 4)]);
+            const std::uint32_t w1 = static_cast<std::uint16_t>(ring[1 + (((bit >> 4) + 1) % stream_words)]);
+            const std::uint32_t window = w0 | (w1 << 16);
+            sym[i] = static_cast<std::uint16_t>((window >> (bit & 15)) & ((1u << K) - 1u));
+        }
+        std::uint16_t state[256];
+        for (int i = 0; i < 256; ++i) {
+            std::uint32_t st = 0;
+            for (int j = 0; j < (15 + K) / K; ++j) {
+                const int src = (i - j + 256) % 256;  // roll(symbols, j): state gets symbol of pos i-j
+                st |= static_cast<std::uint32_t>(sym[src]) << (j * K);
+            }
+            state[i] = static_cast<std::uint16_t>(st & 0xFFFFu);
+        }
+        for (int i = 0; i < 256; ++i) val[i] = mul1_codebook_value(state[i]) * scale;
+        // Walsh-Hadamard butterfly (normalized), matching hadamard_rotate
+        for (int h = 1; h < 256; h *= 2) {
+            for (int base = 0; base < 256; base += 2 * h) {
+                for (int i = 0; i < h; ++i) {
+                    const float a = val[base + i], b = val[base + h + i];
+                    val[base + i] = a + b;
+                    val[base + h + i] = a - b;
+                }
+            }
+        }
+        const float norm = 1.0f / 16.0f;  // 256 ** -0.5
+        for (int i = 0; i < 256 && g * 256 + i < hidden; ++i)
+            out[g * 256 + i] = __float2bfloat16(val[i] * norm * signs_g[static_cast<std::size_t>(g) * 256 + i]);
+    }
+}
+
+// Dequant the full EXL3 embedding table to BF16 [vocab, hidden] on the host.
+std::vector<std::uint16_t> dequant_exl3_embedding(const CheckpointStore& store, int vocab, int hidden,
+                                                  int* groups_out, int* k_out) {
+    const auto trellis = store.load_cpu("model.language_model.embed_tokens.trellis");
+    const auto signs = store.load_cpu("model.language_model.embed_tokens.signs");
+    const auto& tinfo = store.info("model.language_model.embed_tokens.trellis");
+    const auto& sinfo = store.info("model.language_model.embed_tokens.signs");
+    if (tinfo.dtype != safetensors::DType::I16 || tinfo.shape.size() != 2 ||
+        tinfo.shape[0] != static_cast<std::uint64_t>(vocab))
+        throw std::runtime_error("bad EXL3 embedding trellis");
+    const int groups = static_cast<int>(sinfo.shape[0]);
+    const int words = static_cast<int>(tinfo.shape[1]);
+    if (words % groups != 0 || ((words / groups - 1) % 16) != 0)
+        throw std::runtime_error("bad EXL3 embedding ring geometry");
+    const int K = (words / groups - 1) / 16;
+    *groups_out = groups;
+    *k_out = K;
+    // signs as float [groups, 256]
+    std::vector<float> signs_f(static_cast<std::size_t>(groups) * 256);
+    for (std::size_t i = 0; i < signs_f.size(); ++i) {
+        const std::uint16_t h = reinterpret_cast<const std::uint16_t*>(signs.data())[i];
+        const std::uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, frac = h & 0x3ff;
+        std::uint32_t bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+        if (exp == 0) bits = (sign << 31) | (frac << 13);
+        std::memcpy(&signs_f[i], &bits, 4);
+    }
+    const auto* rows = reinterpret_cast<const std::int16_t*>(trellis.data());
+    std::vector<std::uint16_t> out(static_cast<std::size_t>(vocab) * hidden);
+    const int words_per_row = words;
+    #pragma omp parallel for schedule(dynamic, 256)
+    for (int r = 0; r < vocab; ++r) {
+        dequant_embed_row(rows + static_cast<std::size_t>(r) * words_per_row, words_per_row,
+                          signs_f.data(), groups, K,
+                          reinterpret_cast<__nv_bfloat16*>(out.data()) + static_cast<std::size_t>(r) * hidden,
+                          hidden);
+    }
+    return out;
+}
+
 class Qwen4LoopedBackend : public IServingBackend {
 public:
     explicit Qwen4LoopedBackend(Qwen4LoopedBackendConfig cfg)
@@ -180,8 +307,18 @@ public:
             store_->validate_tensor(key, safetensors::DType::BF16, shape);
             return store_->load_device(key, pool);
         };
-        embedding_ = load_bf16(lm + "embed_tokens.weight", {static_cast<std::uint64_t>(vocab_),
-                                                             static_cast<std::uint64_t>(hidden)});
+        if (store_->contains(lm + "embed_tokens.weight")) {
+            embedding_ = load_bf16(lm + "embed_tokens.weight", {static_cast<std::uint64_t>(vocab_),
+                                                                 static_cast<std::uint64_t>(hidden)});
+        } else {
+            // EXL3 ring-codec embedding: dequant the full table to BF16 on the host once.
+            int groups = 0, k = 0;
+            auto bf16 = dequant_exl3_embedding(*store_, vocab_, hidden, &groups, &k);
+            embedding_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16,
+                                                     {static_cast<std::int64_t>(vocab_), hidden});
+            cuda_check(cudaMemcpy(embedding_.data(), bf16.data(), bf16.size() * 2, cudaMemcpyHostToDevice),
+                       "upload dequantized embedding");
+        }
         store_->validate_tensor(lm + "hyper_connection_mixer.hc_norm.weight", safetensors::DType::F16,
                                 {static_cast<std::uint64_t>(hc_dim)});
         final_norm_ = store_->load_device(lm + "hyper_connection_mixer.hc_norm.weight", pool);
@@ -222,7 +359,7 @@ public:
         base.max_batch_size = 1;
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
-        base.max_state_slots = loop.max_passes + 2;
+        base.max_state_slots = loop.max_passes + 1;
         base.hidden_size = info.hidden_size;
         base.hc_count = info.hc_count;
         base.hc_lowrank = info.hc_lowrank;
@@ -248,6 +385,12 @@ public:
         base.shared_expert_intermediate_size = info.shared_expert_intermediate_size;
         base.full_attention_period = info.full_attention_interval;
 
+        // All ranges are resident: each layer owns a private weight pool
+        // (~0.81 GiB EXL3 each, ~32 GiB total across both GPUs) and is loaded
+        // once at startup, so loop passes and decode steps pay no weight-load
+        // cost. This fits 2x24 GiB only with the reduced prefill chunk and
+        // context cap below (per-layer scratch scales with prefill_chunk,
+        // QSA state with max_seq_len).
         LoopedQwen4Tp2Config tcfg;
         tcfg.loop = loop;
         tcfg.requested_passes = cfg_.loop_passes;
@@ -259,7 +402,7 @@ public:
             rc.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
             rc.start_layer = start;
             rc.num_layers = count;
-            return looped::make_multilayer_range_factory(rc)(start, count);
+            return looped::make_multilayer_range_factory(rc, /*resident=*/true)(start, count);
         };
         executor_ = std::make_unique<LoopedQwen4Tp2Executor>(tcfg, adapter_);
         passes_ = executor_->effective_passes();

@@ -109,7 +109,7 @@ def main() -> None:
     decode_token_ids = [265] * 5
     params = {"cache": cache, "batch_shape": (1, 256), "past_len": 0, "attn_mode": "flash_attn"}
     block_idx = 0
-    captured_chunks: list[list[torch.Tensor]] = [[] for _ in range(1 if args.layer0_prefix else 48)]
+    captured_chunks: list[list[torch.Tensor]] = [[] for _ in range(1 if args.layer0_prefix else cfg.num_hidden_layers)]
     first_decode_chunks: list[torch.Tensor | None] = [None for _ in captured_chunks]
     decode_step = -1
     active_tag = "prefill"
@@ -213,7 +213,7 @@ def main() -> None:
                 return y
 
             module.forward = capture_block
-    expected_blocks = 1 if args.layer0_prefix else 48
+    expected_blocks = 1 if args.layer0_prefix else (40 if cfg.num_hidden_layers == 40 else 48)
     if block_idx != expected_blocks:
         raise RuntimeError(f"expected {expected_blocks} transformer blocks, found {block_idx}")
     t0 = time.perf_counter()
@@ -224,7 +224,8 @@ def main() -> None:
         if not chunks:
             raise RuntimeError(f"layer {idx} produced no boundary output")
         boundary = torch.cat(chunks, dim=1).contiguous()
-        if boundary.shape != (1, 3, 4, 2560):
+        expected_h = 2048 if cfg.num_hidden_layers == 40 else 2560
+        if boundary.shape != (1, 3, 4, expected_h):
             raise RuntimeError(f"layer {idx} boundary shape mismatch: {tuple(boundary.shape)}")
         boundary.view(torch.uint16).numpy().tofile(args.out / f"layer_{idx:02d}.bf16")
     for name, tensor in stage_captures["prefill"].items():
@@ -256,7 +257,7 @@ def main() -> None:
         params_dec["past_len"] += 1
     dec_sec = time.perf_counter() - t1
 
-    if not args.layer0_prefix and (pre is None or tuple(pre.shape) != (1, 3, cfg.vocab_size)):
+    if not args.layer0_prefix and (pre is None or tuple(pre.shape) != (1, 3, cfg.vocab_size)):  # noqa
         raise RuntimeError(f"unexpected reference prefill output: {None if pre is None else tuple(pre.shape)}")
     if not args.layer0_prefix and (dec is None or tuple(dec.shape) != (1, 1, cfg.vocab_size)):
         raise RuntimeError(f"unexpected reference decode output: {None if dec is None else tuple(dec.shape)}")

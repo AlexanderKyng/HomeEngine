@@ -59,13 +59,14 @@ int main(int argc, char** argv) {
             require((info.layer_kinds[l] == Qwen38CheckpointLayerKind::FullAttention) == want_full,
                     "3-GDN/1-QSA pattern at layer " + std::to_string(l));
         }
-        require(info.weight_format == Qwen38WeightFormat::Bf16, "local checkpoint is BF16");
+        require(info.weight_format == Qwen38WeightFormat::Bf16 || info.weight_format == Qwen38WeightFormat::Exl3,
+                "weight format must be BF16 or EXL3");
         require(report.schema_valid && report.loadable, "schema valid + loadable");
         // The full text runtime for qwen4_moe is being wired on the experiment branch;
         // ready_for_inference stays false until the EXL3 path lands (LIN-59).
         std::cout << "QWEN4_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
                   << " family=qwen4_moe layers=40 hidden=2048 hc=4 ple=[2] experts=256/8"
-                  << " format=BF16 tensors=" << report.indexed_tensor_count
+                  << " format=" << (info.weight_format == Qwen38WeightFormat::Exl3 ? "EXL3" : "BF16") << " tensors=" << report.indexed_tensor_count
                   << " shards=" << report.present_shard_count << "/" << report.expected_shard_count << "\n";
         return 0;
     } catch (const std::exception& e) {
