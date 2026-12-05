@@ -43,6 +43,9 @@ ChatWorker::~ChatWorker() {
 }
 
 std::string ChatWorker::request(const std::string& line) {
+    // One request line / one response line on a single pipe: concurrent callers
+    // would interleave responses, so the whole exchange is serialized.
+    std::lock_guard<std::mutex> lock(mu_);
     if (std::fprintf(in_, "%s\n", line.c_str()) < 0 || std::fflush(in_) != 0)
         throw std::runtime_error("chat worker write failed");
     std::string resp;
@@ -58,7 +61,13 @@ std::vector<std::int32_t> ChatWorker::parse_ids(const std::string& csv) {
     while (pos < csv.size()) {
         const auto comma = csv.find(',', pos);
         const auto part = csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-        if (!part.empty()) ids.push_back(static_cast<std::int32_t>(std::stoi(part)));
+        if (!part.empty()) {
+            try {
+                ids.push_back(static_cast<std::int32_t>(std::stoi(part)));
+            } catch (const std::exception&) {
+                throw std::runtime_error("chat worker: non-numeric id in response: '" + part + "'");
+            }
+        }
         if (comma == std::string::npos) break;
         pos = comma + 1;
     }

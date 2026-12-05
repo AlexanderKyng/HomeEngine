@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <sys/types.h>
@@ -31,6 +32,7 @@ private:
     pid_t child_ = -1;
     FILE* in_ = nullptr;
     FILE* out_ = nullptr;
+    std::mutex mu_;  // serializes request/response line pairs on the single pipe
 };
 
 }  // namespace homeengine::server
