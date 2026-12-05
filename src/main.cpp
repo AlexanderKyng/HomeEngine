@@ -70,6 +70,7 @@ void print_usage(std::ostream& out) {
         << "      --backend qwen4: --checkpoint EXL3_DIR --adapter A.safetensors --tokenizer DIR\n"
         << "      --loop-passes T (T=1 vanilla, T=3 looped; clamped to adapter max_trained_passes)\n"
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
+        << "      --default-max-tokens N (max_tokens when the request omits it; default 512)\n"
         << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n";
 }
 
@@ -1564,6 +1565,7 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--model-id") { model_id = next(); }
         else if (arg == "--workers") workers = parse_int(next(), "--workers");
         else if (arg == "--metrics-log") cfg.metrics_log_path = next();
+        else if (arg == "--default-max-tokens") cfg.default_max_tokens = parse_int(next(), "--default-max-tokens");
         else if (arg == "--no-thinking") no_thinking = true;
         else if (arg == "--reasoning-effort") reasoning_effort = next();
         else if (arg == "--checkpoint") checkpoint = next();

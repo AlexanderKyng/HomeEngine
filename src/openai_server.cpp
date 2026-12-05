@@ -509,7 +509,7 @@ struct OpenaiServer::Impl {
         sp.max_tokens = static_cast<int>(request.get_integer("max_tokens", 0));
         if (const json::Value* v = request.find("max_completion_tokens"); v && v->is_number())
             sp.max_tokens = static_cast<int>(v->as_integer());
-        if (sp.max_tokens <= 0) sp.max_tokens = 512;
+        if (sp.max_tokens <= 0) sp.max_tokens = cfg.default_max_tokens;  // request omitted max_tokens
         sp.presence_penalty = static_cast<float>(request.get_number("presence_penalty", 0.0));
         sp.frequency_penalty = static_cast<float>(request.get_number("frequency_penalty", 0.0));
         if (const json::Value* v = request.find("seed"); v && v->is_number()) sp.seed = v->as_integer();

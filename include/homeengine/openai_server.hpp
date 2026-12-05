@@ -73,6 +73,7 @@ struct OpenaiServerConfig {
     std::string metrics_log_path;  // JSONL per-request metrics; empty disables
     bool enable_thinking_default = true;
     std::string reasoning_effort_default;  // empty -> template default
+    int default_max_tokens = 512;  // used when the request omits max_tokens/max_completion_tokens
     std::string extra_model_description;
 };
 
