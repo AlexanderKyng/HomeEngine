@@ -2,6 +2,9 @@
 #include "homeengine/qwen38_text_runtime.hpp"
 #include "homeengine/incremental_text.hpp"
 #include "homeengine/looped_qwen4.hpp"
+#include "homeengine/mock_backend.hpp"
+#include "homeengine/openai_server.hpp"
+#include "homeengine/qwen4_looped_backend.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,12 +28,16 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <atomic>
+#include <csignal>
+#include <thread>
 #include <vector>
 
 int run_probe();
 int run_p2p_benchmark();
 int run_memory_benchmark();
 int run_looped_qwen4_info(int argc, char** argv);
+int run_serve(int argc, char** argv);
 
 namespace {
 
@@ -55,7 +62,14 @@ void print_usage(std::ostream& out) {
         << "  --help                Show this help\n\n"
         << "  homeengine looped-qwen4-info --adapter PATH.safetensors [--json PATH.json] [--passes N]\n"
         << "      Inspect a native Looped Qwen4 recurrent-depth adapter: loop geometry,\n"
-        << "      tensor inventory, pass-gate folding and a deterministic FP32 self-check.\n";
+        << "      tensor inventory, pass-gate folding and a deterministic FP32 self-check.\n\n"
+        << "  homeengine serve --backend mock|qwen4 --port N [options]\n"
+        << "      OpenAI-compatible HTTP server (GET /v1/models, GET /healthz,\n"
+        << "      POST /v1/chat/completions with streaming SSE).\n"
+        << "      --backend qwen4: --checkpoint EXL3_DIR --adapter A.safetensors --tokenizer DIR\n"
+        << "      --loop-passes T (T=1 vanilla, T=3 looped; clamped to adapter max_trained_passes)\n"
+        << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
+        << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n";
 }
 
 void print_generate_usage(std::ostream& out) {
@@ -1525,6 +1539,96 @@ int run_looped_qwen4_info(int argc, char** argv) {
     return 0;
 }
 
+
+int run_serve(int argc, char** argv) {
+    homeengine::server::OpenaiServerConfig cfg;
+    std::string backend = "mock";
+    std::string model_id;
+    std::filesystem::path checkpoint, adapter, adapter_json, tokenizer;
+    homeengine::server::Qwen4LoopedBackendConfig q4;
+    homeengine::server::MockBackendConfig mock;
+    int workers = 8;
+    bool no_thinking = false;
+    std::string reasoning_effort;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::invalid_argument(arg + " expects a value");
+            return argv[++i];
+        };
+        if (arg == "--help") { print_usage(std::cout); return 0; }
+        else if (arg == "--backend") backend = next();
+        else if (arg == "--port") cfg.port = parse_int(next(), "--port");
+        else if (arg == "--model-id") { model_id = next(); }
+        else if (arg == "--workers") workers = parse_int(next(), "--workers");
+        else if (arg == "--metrics-log") cfg.metrics_log_path = next();
+        else if (arg == "--no-thinking") no_thinking = true;
+        else if (arg == "--reasoning-effort") reasoning_effort = next();
+        else if (arg == "--checkpoint") checkpoint = next();
+        else if (arg == "--adapter") adapter = next();
+        else if (arg == "--adapter-json") adapter_json = next();
+        else if (arg == "--tokenizer") tokenizer = next();
+        else if (arg == "--loop-passes") q4.loop_passes = parse_int(next(), "--loop-passes");
+        else if (arg == "--max-context") q4.max_context = parse_int(next(), "--max-context");
+        else if (arg == "--prefill-chunk") q4.prefill_chunk = parse_int(next(), "--prefill-chunk");
+        else if (arg == "--split-layer") q4.split_layer = parse_int(next(), "--split-layer");
+        else if (arg == "--gpu-memory-limit-mib") q4.gpu_memory_limit_mib = static_cast<std::size_t>(parse_int(next(), "--gpu-memory-limit-mib"));
+        else throw std::invalid_argument("unknown serve option: " + arg);
+    }
+    cfg.worker_threads = workers;
+    cfg.enable_thinking_default = !no_thinking;
+    cfg.reasoning_effort_default = reasoning_effort;
+
+    if (backend == "mock") {
+        mock.model_id = model_id.empty() ? "homeengine-mock" : model_id;
+        if (!tokenizer.empty()) mock.tokenizer_dir = tokenizer;
+        cfg.backend = homeengine::server::create_mock_backend(mock);
+    } else if (backend == "qwen4") {
+        if (checkpoint.empty() || adapter.empty() || tokenizer.empty())
+            throw std::invalid_argument("serve --backend qwen4 requires --checkpoint, --adapter and --tokenizer");
+        q4.checkpoint_dir = checkpoint;
+        q4.adapter_path = adapter;
+        q4.adapter_json = adapter_json;
+        q4.tokenizer_dir = tokenizer;
+        q4.model_id = model_id.empty() ? "Qwen4-35B-A3B-looped" : model_id;
+        cfg.backend = homeengine::server::create_qwen4_looped_backend(q4);
+    } else {
+        throw std::invalid_argument("unknown --backend: " + backend + " (expected mock|qwen4)");
+    }
+
+    std::string backend_name = cfg.backend->backend_name();
+    std::string served_model = cfg.backend->model_id();
+    homeengine::server::OpenaiServer server(std::move(cfg));
+    std::atomic<bool> stop_flag{false};
+    auto on_signal = [](int) { /* handled via stop_flag below */ };
+    (void)on_signal;
+    std::thread runner([&] { server.run(); });
+    // wait for bind
+    int port = 0;
+    for (int i = 0; i < 200; ++i) {
+        port = server.port();
+        if (port > 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (port <= 0) throw std::runtime_error("serve: server failed to bind");
+    std::cout << "homeengine serve: backend=" << backend_name
+              << " model=" << served_model
+              << " listening on 0.0.0.0:" << port
+              << " (OpenAI-compatible: GET /v1/models, GET /healthz, POST /v1/chat/completions)"
+              << std::endl;
+    // block until SIGINT/SIGTERM
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    int sig = 0;
+    while (sigwait(&set, &sig) != 0) {}
+    std::cout << "homeengine serve: shutting down (signal " << sig << ")" << std::endl;
+    server.stop();
+    runner.join();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "probe") {
         return run_probe();
@@ -1540,6 +1644,7 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string_view(argv[1]) == "generate") return run_generate(argc, argv);
         if (argc >= 2 && std::string_view(argv[1]) == "chat") return run_chat(argc, argv);
         if (argc >= 2 && std::string_view(argv[1]) == "looped-qwen4-info") return run_looped_qwen4_info(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "serve") return run_serve(argc, argv);
         print_usage(std::cerr);
         return 2;
     } catch (const std::exception& e) {

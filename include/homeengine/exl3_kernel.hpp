@@ -30,6 +30,15 @@ struct Exl3GpuPtrs {
     const float* w_scales_f32 = nullptr;  // Optional per-output-column scales [n] for OTF W6A8
 };
 
+// EXL3 projection (mul1/trellis/suh/svh) with its W8A8 INT8 prepared form.
+struct LoadedExl3Projection {
+    cuda::DeviceTensor suh;
+    cuda::DeviceTensor svh;
+    cuda::DeviceTensor w8a8_prepared_i8;
+    cuda::DeviceTensor w8a8_scale_f32;
+    cuda::Exl3GpuPtrs ptrs;
+};
+
 enum class Exl3ShardAxis { InputK, OutputN };
 
 // Returns a non-owning rank-local view over a full EXL3 projection.

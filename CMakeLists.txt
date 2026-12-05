@@ -202,8 +202,16 @@ add_library(homeengine_runtime STATIC
     src/looped_qwen4_executor.cu
     src/looped_qwen4_tp2.cu
     src/looped_qwen4_runtime.cu
+    src/json.cpp
+    src/openai_server.cpp
+    src/mock_backend.cpp
+    src/chat_worker.cpp
+    src/qwen4_looped_backend.cu
 )
 target_include_directories(homeengine_runtime PUBLIC include)
+target_compile_definitions(homeengine_runtime PUBLIC
+    HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 if(HOMEENGINE_NVTX3_INCLUDE_DIR)
     target_include_directories(homeengine_runtime PUBLIC ${HOMEENGINE_NVTX3_INCLUDE_DIR})
 endif()
@@ -752,5 +760,23 @@ if(BUILD_TESTING)
     set_tests_properties(looped_qwen4_tp2 PROPERTIES
         PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_TP2_TEST_STATUS: PASS"
         TIMEOUT 300
+    )
+
+    add_executable(openai_server_test
+        tests/openai_server_test.cpp
+        src/json.cpp
+        src/openai_server.cpp
+        src/mock_backend.cpp
+        src/chat_worker.cpp
+    )
+    target_include_directories(openai_server_test PRIVATE include)
+    target_compile_definitions(openai_server_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_link_libraries(openai_server_test PRIVATE pthread)
+    add_test(NAME openai_server COMMAND openai_server_test)
+    set_tests_properties(openai_server PROPERTIES
+        PASS_REGULAR_EXPRESSION "OPENAI_SERVER_TEST_STATUS: PASS"
+        TIMEOUT 180
     )
 endif()
