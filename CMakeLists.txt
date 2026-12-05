@@ -119,6 +119,17 @@ add_executable(qwen38_long_context_eval
 target_include_directories(qwen38_long_context_eval PRIVATE include)
 target_link_libraries(qwen38_long_context_eval PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
+add_executable(looped_qwen4_bench
+    benchmarks/looped_qwen4_bench.cu
+    src/looped_qwen4.cpp
+    src/looped_qwen4_kernels.cu
+    src/safetensors.cpp
+    src/huam/block_manager.cpp
+)
+target_include_directories(looped_qwen4_bench PRIVATE include)
+set_target_properties(looped_qwen4_bench PROPERTIES CUDA_ARCHITECTURES 86)
+target_link_libraries(looped_qwen4_bench PRIVATE CUDA::cudart CUDA::cublas)
+
 add_executable(qsa_sm86_bench
     benchmarks/qsa_sm86_bench.cu
 )
@@ -186,6 +197,10 @@ add_library(homeengine_runtime STATIC
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
+    src/looped_qwen4.cpp
+    src/looped_qwen4_kernels.cu
+    src/looped_qwen4_executor.cu
+    src/looped_qwen4_runtime.cu
 )
 target_include_directories(homeengine_runtime PUBLIC include)
 if(HOMEENGINE_NVTX3_INCLUDE_DIR)
@@ -195,6 +210,7 @@ target_link_libraries(homeengine_runtime PUBLIC
     homeengine_safetensors
     homeengine_cpu_exl3
     homeengine_moe_placement
+    homeengine_huam_core
     CUDA::cudart
     CUDA::cublas
     CUDA::cublasLt
@@ -673,5 +689,38 @@ if(BUILD_TESTING)
     set_tests_properties(huam_kvarn_kernel_parity PROPERTIES
         PASS_REGULAR_EXPRESSION "HUAM_KVARN_KERNEL_PARITY_STATUS: PASS"
         TIMEOUT 180
+    )
+
+    add_executable(looped_qwen4_adapter_test
+        tests/looped_qwen4_adapter_test.cpp
+        src/looped_qwen4.cpp
+        src/safetensors.cpp
+        src/huam/block_manager.cpp
+    )
+    target_include_directories(looped_qwen4_adapter_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(looped_qwen4_adapter_test PRIVATE CUDA::cudart)
+    add_test(NAME looped_qwen4_adapter COMMAND looped_qwen4_adapter_test)
+    set_tests_properties(looped_qwen4_adapter PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_ADAPTER_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
+    add_executable(looped_qwen4_kernel_test
+        tests/looped_qwen4_kernel_test.cu
+        src/looped_qwen4.cpp
+        src/looped_qwen4_kernels.cu
+        src/looped_qwen4_executor.cu
+        src/safetensors.cpp
+        src/huam/block_manager.cpp
+    )
+    target_include_directories(looped_qwen4_kernel_test PRIVATE include)
+    target_compile_options(looped_qwen4_kernel_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(looped_qwen4_kernel_test PRIVATE CUDA::cudart CUDA::cublas)
+    add_test(NAME looped_qwen4_kernel COMMAND looped_qwen4_kernel_test)
+    set_tests_properties(looped_qwen4_kernel PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_KERNEL_TEST_STATUS: PASS"
+        TIMEOUT 300
     )
 endif()

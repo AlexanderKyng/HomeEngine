@@ -1,6 +1,7 @@
 #include "homeengine/qwen38_flash_next_model.hpp"
 #include "homeengine/qwen38_text_runtime.hpp"
 #include "homeengine/incremental_text.hpp"
+#include "homeengine/looped_qwen4.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,6 +30,7 @@
 int run_probe();
 int run_p2p_benchmark();
 int run_memory_benchmark();
+int run_looped_qwen4_info(int argc, char** argv);
 
 namespace {
 
@@ -50,7 +52,10 @@ void print_usage(std::ostream& out) {
         << "  --n-cpu-moe N         Flash-Next only: place routed MoE layers [0,N) on CPU (0..48; default 0)\n"
         << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N    Greedy decode steps (default 1)\n"
-        << "  --help                Show this help\n";
+        << "  --help                Show this help\n\n"
+        << "  homeengine looped-qwen4-info --adapter PATH.safetensors [--json PATH.json] [--passes N]\n"
+        << "      Inspect a native Looped Qwen4 recurrent-depth adapter: loop geometry,\n"
+        << "      tensor inventory, pass-gate folding and a deterministic FP32 self-check.\n";
 }
 
 void print_generate_usage(std::ostream& out) {
@@ -1416,6 +1421,110 @@ int run_chat(int argc, char** argv) {
 
 } // namespace
 
+int run_looped_qwen4_info(int argc, char** argv) {
+    std::string adapter_path, json_path;
+    int passes = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        auto next = [&](const char* name) -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + name);
+            return argv[++i];
+        };
+        if (arg == "--adapter") adapter_path = next("--adapter");
+        else if (arg == "--json") json_path = next("--json");
+        else if (arg == "--passes") passes = std::stoi(next("--passes"));
+        else if (arg == "--help") {
+            std::cout << "Usage: homeengine looped-qwen4-info --adapter PATH.safetensors [--json PATH.json] [--passes N]\n";
+            return 0;
+        } else {
+            throw std::runtime_error("unknown option: " + std::string(arg));
+        }
+    }
+    if (adapter_path.empty()) throw std::runtime_error("--adapter is required");
+
+    auto adapter = homeengine::looped::LoopedQwen4Adapter::load(adapter_path,
+                                                                json_path.empty()
+                                                                    ? std::filesystem::path{}
+                                                                    : std::filesystem::path(json_path));
+    const auto& lc = adapter.loop_config();
+    std::cout << "LOOPED_QWEN4_INFO_STATUS: PASS\n"
+              << "adapter: " << adapter_path << "\n"
+              << "num_tensors: " << adapter.num_tensors() << "\n"
+              << "num_parameters: " << adapter.parameter_count() << "\n"
+              << "zero_lora_only: " << (adapter.zero_lora_only() ? 1 : 0) << "\n"
+              << "num_hidden_layers: " << lc.num_hidden_layers << "\n"
+              << "core_start: " << lc.core_start << "\n"
+              << "core_end: " << lc.core_end << "\n"
+              << "num_passes: " << lc.num_passes << "\n"
+              << "max_passes: " << lc.max_passes << "\n"
+              << "max_trained_passes: " << lc.max_trained_passes << "\n"
+              << "hc_count: " << lc.hc_count << "\n"
+              << "hidden_size: " << lc.hidden_size << "\n"
+              << "entry_rank: " << lc.entry_rank << "\n"
+              << "mixer_rank: " << lc.mixer_rank << "\n"
+              << "mixer_layers:";
+    for (int l : lc.mixer_layers) std::cout << " " << l;
+    std::cout << "\nmixer_source: " << lc.mixer_source << "\n"
+              << "s_hat_mode: " << lc.s_hat_mode << "\n"
+              << "delta_rms_match: " << (lc.delta_rms_match ? 1 : 0) << "\n"
+              << "per_pass_conditioning: " << (lc.per_pass_conditioning ? 1 : 0) << "\n"
+              << "loop_cd_omega: " << lc.loop_cd_omega << "\n"
+              << "loop_cd_ref: " << lc.loop_cd_ref << "\n"
+              << "loop_cd_rms_match: " << (lc.loop_cd_rms_match ? 1 : 0) << "\n"
+              << "loop_cd_rms_mode: " << lc.loop_cd_rms_mode << "\n";
+
+    const int requested = passes > 0 ? passes : lc.num_passes;
+    const auto sched = homeengine::looped::LoopedQwen4Schedule::plan(lc, requested);
+    std::cout << "requested_passes: " << requested << "\n"
+              << "effective_passes: " << sched.passes << "\n"
+              << "clamped_to_trained: " << (sched.clamped ? 1 : 0) << "\n"
+              << "entry_passes:";
+    for (int p : sched.entry_passes) std::cout << " " << p;
+    std::cout << "\napply_loop_cd: " << (sched.apply_loop_cd ? 1 : 0) << "\n";
+
+    // Deterministic FP32 self-check on a fixed pattern so an external reference
+    // (e.g. NumPy over the same adapter) can reproduce these numbers.
+    const int rows = 2;
+    const int total = lc.hc_count * lc.hidden_size;
+    std::vector<float> anchor(static_cast<std::size_t>(rows) * total),
+        s_prev(static_cast<std::size_t>(rows) * total), x(static_cast<std::size_t>(rows) * total),
+        m_prev(static_cast<std::size_t>(rows) * total);
+    for (std::size_t i = 0; i < anchor.size(); ++i) {
+        anchor[i] = 0.01f * static_cast<float>((i * 2654435761u) % 1000u) - 5.0f;
+        s_prev[i] = 0.02f * static_cast<float>((i * 40503u) % 997u) - 4.0f;
+        x[i] = anchor[i] * 0.5f + 0.25f;
+        m_prev[i] = s_prev[i] * 0.75f - 0.125f;
+    }
+    auto print_stats = [](const char* name, const std::vector<float>& v) {
+        double sum = 0.0, sumsq = 0.0;
+        for (float f : v) {
+            sum += f;
+            sumsq += static_cast<double>(f) * f;
+        }
+        std::cout << name << " sum=" << std::fixed << std::setprecision(9) << sum
+                  << " sumsq=" << sumsq << " first=" << v[0] << " last=" << v.back() << "\n";
+    };
+    for (int p = 1; p < sched.passes; ++p) {
+        std::vector<float> out(static_cast<std::size_t>(rows) * total);
+        adapter.workspace_entry_f32(anchor.data(), s_prev.data(), rows, p, sched.passes, out.data());
+        print_stats(("workspace_entry p=" + std::to_string(p)).c_str(), out);
+        for (int slot = 0; slot < static_cast<int>(lc.mixer_layers.size()); ++slot) {
+            std::vector<float> mout(static_cast<std::size_t>(rows) * total);
+            adapter.cross_pass_mixer_f32(slot, x.data(), m_prev.data(), rows, p, sched.passes,
+                                         mout.data());
+            print_stats(("mixer slot=" + std::to_string(slot) + " p=" + std::to_string(p)).c_str(), mout);
+        }
+    }
+    if (sched.passes > 1) {
+        std::vector<float> cd(static_cast<std::size_t>(rows) * total);
+        adapter.loop_cd_hidden_f32(anchor.data(), s_prev.data(), rows, lc.loop_cd_omega, cd.data());
+        print_stats("loop_cd omega=adapter", cd);
+        adapter.loop_cd_hidden_f32(anchor.data(), s_prev.data(), rows, 0.15, cd.data());
+        print_stats("loop_cd omega=0.15", cd);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "probe") {
         return run_probe();
@@ -1430,6 +1539,7 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string_view(argv[1]) == "qwen38-exl3") return run_qwen38_exl3(argc, argv);
         if (argc >= 2 && std::string_view(argv[1]) == "generate") return run_generate(argc, argv);
         if (argc >= 2 && std::string_view(argv[1]) == "chat") return run_chat(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "looped-qwen4-info") return run_looped_qwen4_info(argc, argv);
         print_usage(std::cerr);
         return 2;
     } catch (const std::exception& e) {
