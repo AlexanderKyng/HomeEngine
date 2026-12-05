@@ -12,6 +12,7 @@ enum class Qwen38ModelFamily : std::uint8_t {
     Qwen38_27B,
     Qwen38FlashNext,
     Qwen36_35B_A3B,
+    Qwen4_35B_A3B,
 };
 
 enum class Qwen38CheckpointLayerKind : std::uint8_t {
@@ -59,6 +60,21 @@ struct Qwen38CheckpointInfo {
     bool has_shared_expert = false;
     bool exl3_h128_aligned = false;
     bool tp2_compatible = false;
+    // Qwen4-35B-A3B (qwen4_moe) text-trunk extras: HyperConnections, PLE/Engram,
+    // n-gram QSA indexer, MTP head.
+    bool has_hyper_connections = false;
+    int hc_count = 0;
+    int hc_lowrank = 0;
+    std::vector<int> ple_layer_ids;
+    int mtp_num_hidden_layers = 0;
+    int max_position_embeddings = 0;
+    int indexer_n_heads = 0;
+    int indexer_head_dim = 0;
+    int indexer_kv_heads = 0;
+    int indexer_compress_ratio = 0;
+    int indexer_budget = 0;
+    int ngram_size = 0;
+    bool has_ple = false;
 };
 
 struct Qwen38CheckpointInspection {

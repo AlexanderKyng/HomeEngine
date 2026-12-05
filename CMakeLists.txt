@@ -330,6 +330,15 @@ if(BUILD_TESTING)
         TIMEOUT 60
     )
 
+    add_executable(qwen4_35b_a3b_checkpoint_test tests/qwen4_35b_a3b_checkpoint_test.cpp)
+    target_include_directories(qwen4_35b_a3b_checkpoint_test PRIVATE include)
+    target_link_libraries(qwen4_35b_a3b_checkpoint_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen4_35b_a3b_checkpoint_inspection COMMAND qwen4_35b_a3b_checkpoint_test)
+    set_tests_properties(qwen4_35b_a3b_checkpoint_inspection PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN4_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_executable(moe_ep_placement_test tests/moe_ep_placement_test.cpp)
     target_include_directories(moe_ep_placement_test PRIVATE include)
     target_link_libraries(moe_ep_placement_test PRIVATE homeengine_moe_placement)
