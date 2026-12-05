@@ -38,6 +38,9 @@ struct Qwen4LoopedBackendConfig {
     int split_layer = 20;                  // snapped to a core-segment boundary
     std::size_t gpu_memory_limit_mib = 0;  // 0 -> available VRAM policy
     bool enable_ple = false;               // PLE hook (pending LIN-59 INT8 table)
+    int max_sessions = 1;                  // concurrent sessions; per-layer state pools are sized
+                                           // (max_passes+1) * max_sessions — raise together with
+                                           // lowering max_context if more concurrency is needed
 };
 
 [[nodiscard]] std::unique_ptr<IServingBackend> create_qwen4_looped_backend(Qwen4LoopedBackendConfig config);
