@@ -1,0 +1,229 @@
+#include "homeengine/looped_qwen4_executor.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace homeengine::looped {
+
+namespace {
+
+void cuda_check(cudaError_t status, const char* op) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("looped_qwen4_executor CUDA error at ") + op + ": " +
+                                 cudaGetErrorString(status));
+}
+
+}  // namespace
+
+LoopedQwen4Executor::LoopedQwen4Executor(LoopedQwen4ExecutorConfig config,
+                                         std::shared_ptr<LoopedQwen4Adapter> adapter)
+    : config_(std::move(config)), adapter_(std::move(adapter)) {
+    if (!config_.range_factory) throw std::runtime_error("looped_qwen4: range_factory required");
+    if (!adapter_) throw std::runtime_error("looped_qwen4: adapter required");
+    if (adapter_->loop_config().hc_count != config_.loop.hc_count ||
+        adapter_->loop_config().hidden_size != config_.loop.hidden_size)
+        throw std::runtime_error("looped_qwen4: adapter/config dimension mismatch");
+    config_.loop = adapter_->loop_config();
+
+    const int requested = config_.requested_passes > 0 ? config_.requested_passes
+                                                       : config_.loop.num_passes;
+    schedule_ = LoopedQwen4Schedule::plan(config_.loop, requested);
+
+    // Split the core [core_start, core_end) into segments at mixer layer boundaries.
+    const int cs = config_.loop.core_start;
+    const int ce = config_.loop.core_end;
+    auto mixers = config_.loop.mixer_core_offsets();  // core-relative
+    std::sort(mixers.begin(), mixers.end());
+    int cursor = cs;
+    for (int off : mixers) {
+        const int lid = cs + off;
+        if (lid > cursor) {
+            core_segments_.push_back(config_.range_factory(cursor, lid - cursor));
+            cursor = lid;
+        }
+    }
+    if (cursor < ce) core_segments_.push_back(config_.range_factory(cursor, ce - cursor));
+    if (core_segments_.empty()) throw std::runtime_error("looped_qwen4: empty core range");
+
+    prelude_ = config_.range_factory(0, cs);
+    coda_ = config_.range_factory(ce, config_.loop.num_hidden_layers - ce);
+
+    device_weights_ = adapter_->upload_weights(config_.device_id);
+    kernel_ws_ = std::make_unique<kernels::KernelWorkspace>(config_.device_id);
+
+    // HUAM registry: per-pass core state bytes estimated from the segment states is
+    // not knowable before create_state; register with the executor-level estimate of
+    // one state set per pass and refine on create_state via accounted bytes.
+    LoopedPassStateRegistry::Config reg_cfg;
+    reg_cfg.max_passes = config_.loop.max_passes;
+    reg_cfg.bytes_per_pass_state = 1;  // logical slot granularity; accounting below
+    registry_ = std::make_unique<LoopedPassStateRegistry>(reg_cfg);
+}
+
+LoopedQwen4Executor::~LoopedQwen4Executor() {
+    if (scratch_anchor_) cudaFree(scratch_anchor_);
+    if (scratch_m_prev_) cudaFree(scratch_m_prev_);
+    if (scratch_m0_) cudaFree(scratch_m0_);
+    if (scratch_x_) cudaFree(scratch_x_);
+    if (scratch_x2_) cudaFree(scratch_x2_);
+}
+
+int LoopedQwen4Executor::core_segment_start(int segment) const noexcept {
+    return core_segments_[static_cast<std::size_t>(segment)]->start_layer();
+}
+
+int LoopedQwen4Executor::segment_mixer_slot(int segment) const noexcept {
+    const int lid = core_segment_start(segment);
+    const auto& mixers = config_.loop.mixer_layers;
+    for (int i = 0; i < static_cast<int>(mixers.size()); ++i)
+        if (mixers[i] == lid) return i;
+    return -1;
+}
+
+void LoopedQwen4Executor::ensure_scratch(int batch_size, int seq_len) {
+    const std::size_t tokens = static_cast<std::size_t>(batch_size) * seq_len;
+    if (tokens <= scratch_capacity_tokens_) return;
+    const std::size_t bytes = tokens * config_.loop.hc_hidden() * sizeof(__nv_bfloat16);
+    if (scratch_anchor_) cudaFree(scratch_anchor_);
+    if (scratch_m_prev_) cudaFree(scratch_m_prev_);
+    if (scratch_m0_) cudaFree(scratch_m0_);
+    if (scratch_x_) cudaFree(scratch_x_);
+    if (scratch_x2_) cudaFree(scratch_x2_);
+    cuda_check(cudaSetDevice(config_.device_id), "cudaSetDevice");
+    cuda_check(cudaMalloc(&scratch_anchor_, bytes), "scratch anchor");
+    cuda_check(cudaMalloc(&scratch_m_prev_, bytes), "scratch m_prev");
+    cuda_check(cudaMalloc(&scratch_m0_, bytes), "scratch m0");
+    cuda_check(cudaMalloc(&scratch_x_, bytes), "scratch x");
+    cuda_check(cudaMalloc(&scratch_x2_, bytes), "scratch x2");
+    scratch_capacity_tokens_ = tokens;
+}
+
+LoopedSequenceState LoopedQwen4Executor::create_state(int batch_size) {
+    LoopedSequenceState state;
+    state.prelude_state = prelude_->create_state(batch_size);
+    state.coda_state = coda_->create_state(batch_size);
+    state.pass_core_states.resize(schedule_.passes);
+    std::size_t per_pass_bytes = 0;
+    for (int p = 0; p < schedule_.passes; ++p) {
+        for (const auto& seg : core_segments_) {
+            int id = seg->create_state(batch_size);
+            state.pass_core_states[p].push_back(id);
+            per_pass_bytes += seg->state_bytes(id);
+        }
+    }
+    // Register one HUAM logical block per pass; the compatibility domain carries the
+    // pass index, so a handle from another pass is rejected on inspection.
+    state.huam_sequence_id = next_sequence_id_++;
+    if (!registry_->create_sequence(state.huam_sequence_id, schedule_.passes)) {
+        // Pool exhausted: roll back and fail loudly (no silent aliasing).
+        for (int p = 0; p < schedule_.passes; ++p)
+            for (int id : state.pass_core_states[p]) core_segments_[0]->destroy_state(id);
+        prelude_->destroy_state(state.prelude_state);
+        coda_->destroy_state(state.coda_state);
+        state = LoopedSequenceState{};
+        throw std::runtime_error("looped_qwen4: HUAM pass-state pool exhausted");
+    }
+    state.huam_registered = true;
+    return state;
+}
+
+void LoopedQwen4Executor::destroy_state(LoopedSequenceState& state) {
+    if (state.huam_registered) registry_->release_sequence(state.huam_sequence_id);
+    for (auto& per_pass : state.pass_core_states)
+        for (std::size_t s = 0; s < per_pass.size(); ++s)
+            core_segments_[s]->destroy_state(per_pass[s]);
+    if (state.prelude_state >= 0) prelude_->destroy_state(state.prelude_state);
+    if (state.coda_state >= 0) coda_->destroy_state(state.coda_state);
+    state = LoopedSequenceState{};
+}
+
+void LoopedQwen4Executor::reset_state(LoopedSequenceState& state, cudaStream_t stream) {
+    prelude_->reset_state(state.prelude_state, stream);
+    coda_->reset_state(state.coda_state, stream);
+    for (auto& per_pass : state.pass_core_states)
+        for (std::size_t s = 0; s < per_pass.size(); ++s)
+            core_segments_[s]->reset_state(per_pass[s], stream);
+}
+
+std::size_t LoopedQwen4Executor::accounted_state_bytes(const LoopedSequenceState& state) const noexcept {
+    std::size_t bytes = 0;
+    if (state.prelude_state >= 0) bytes += prelude_->state_bytes(state.prelude_state);
+    if (state.coda_state >= 0) bytes += coda_->state_bytes(state.coda_state);
+    for (const auto& per_pass : state.pass_core_states)
+        for (std::size_t s = 0; s < per_pass.size(); ++s)
+            bytes += core_segments_[s]->state_bytes(per_pass[s]);
+    return bytes;
+}
+
+void LoopedQwen4Executor::forward(const void* input_hyper_bf16,
+                                  void* output_hyper_bf16,
+                                  int batch_size,
+                                  int seq_len,
+                                  LoopedSequenceState& state,
+                                  cudaStream_t stream) {
+    cuda_check(cudaSetDevice(config_.device_id), "cudaSetDevice");
+    ensure_scratch(batch_size, seq_len);
+    const int rows = batch_size * seq_len;
+    const float eps = 1e-6f;
+
+    // Prelude runs once per token; its output is the loop anchor.
+    prelude_->forward(state.prelude_state, input_hyper_bf16, scratch_anchor_, batch_size, seq_len, stream);
+
+    const void* anchor = scratch_anchor_;
+    void* m_prev = scratch_m_prev_;
+    const int passes = schedule_.passes;
+    void* buf_a = scratch_x_;
+    void* buf_b = scratch_x2_;
+
+    for (int p = 0; p < passes; ++p) {
+        const void* cur = anchor;
+        if (p > 0) {
+            kernels::workspace_entry_bf16(*device_weights_, *kernel_ws_, anchor, m_prev, buf_a, rows, p,
+                                           passes, eps, stream);
+            cur = buf_a;
+        }
+        for (int s = 0; s < static_cast<int>(core_segments_.size()); ++s) {
+            // Alternate between the two scratch buffers so no adapter or range
+            // forward ever runs in-place.
+            void* next = (cur == buf_a) ? buf_b : buf_a;
+            const int mixer_slot = segment_mixer_slot(s);
+            if (p > 0 && mixer_slot >= 0) {
+                // Cross-pass mixer reads the previous pass's core exit (m_prev) and is
+                // applied to the running stream before the mixer layer.
+                kernels::cross_pass_mixer_bf16(*device_weights_, *kernel_ws_, mixer_slot, cur, m_prev, next,
+                                               rows, p, passes, eps, stream);
+                cur = next;
+                next = (cur == buf_a) ? buf_b : buf_a;
+            }
+            const bool last = (s + 1 == static_cast<int>(core_segments_.size()));
+            void* seg_out = last ? m_prev : next;
+            core_segments_[s]->forward(state.pass_core_states[p][s], cur, seg_out, batch_size, seq_len,
+                                       stream);
+            cur = seg_out;
+        }
+        if (p == 0) {
+            // Keep the pass-0 core exit as the LoopCD reference (loop_cd_ref = "first").
+            cuda_check(cudaMemcpyAsync(scratch_m0_, m_prev,
+                                       static_cast<std::size_t>(rows) * config_.loop.hc_hidden() *
+                                           sizeof(__nv_bfloat16),
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "m0 copy");
+        }
+    }
+
+    const void* head_in = m_prev;
+    if (schedule_.apply_loop_cd) {
+        kernels::loop_cd_hidden_bf16(*kernel_ws_, m_prev, scratch_m0_, scratch_x_, rows, config_.loop.hc_count,
+                                     config_.loop.hidden_size, schedule_.loop_cd_omega,
+                                     config_.loop.loop_cd_rms_match,
+                                     config_.loop.loop_cd_rms_mode == "per_stream", eps, stream);
+        head_in = scratch_x_;
+    }
+
+    coda_->forward(state.coda_state, head_in, output_hyper_bf16, batch_size, seq_len, stream);
+}
+
+}  // namespace homeengine::looped
