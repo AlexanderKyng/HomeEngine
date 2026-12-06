@@ -36,6 +36,7 @@ public:
                          int batch_size,
                          int seq_len,
                          cudaStream_t stream) = 0;
+    virtual void advance_replayed_state(int /*state_id*/, int /*delta*/) {}
 };
 
 struct LoopedQwen4ExecutorConfig {
@@ -86,6 +87,7 @@ public:
                  int seq_len,
                  LoopedSequenceState& state,
                  cudaStream_t stream);
+    void advance_replayed_state(LoopedSequenceState& state, int delta = 1);
 
     // HUAM registry of per-pass state ownership for all live sequences.
     [[nodiscard]] const LoopedPassStateRegistry& registry() const noexcept { return *registry_; }

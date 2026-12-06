@@ -36,6 +36,10 @@
 #include <functional>
 #include <memory>
 
+namespace homeengine::cuda {
+class NvlinkAllReduceBf16;
+}
+
 namespace homeengine::looped {
 
 struct LoopedQwen4Tp2Config {
@@ -46,6 +50,7 @@ struct LoopedQwen4Tp2Config {
     int split_layer = 20;   // snapped to the nearest core-segment boundary in [core_start, core_end]
     int max_tokens = 2048;  // rendezvous buffer capacity; must cover batch*seq per forward
     bool tensor_parallel = false;  // true -> both ranks own all layers (sharded TP=2 over NVLink)
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     // Builds the OWNED (local) range for one rank: (rank, start, count) -> range.
     // Only invoked for ranges assigned to that rank.
     std::function<std::unique_ptr<ILoopRange>(int rank, int start, int count)> range_factory;
@@ -76,6 +81,13 @@ public:
                  int batch_size,
                  int seq_len,
                  State& state);
+    void forward_rank(int rank,
+                      const void* input_bf16,
+                      void* output_bf16,
+                      int batch_size,
+                      int seq_len,
+                      State& state);
+    void advance_replayed_state(State& state, int delta = 1);
 
     [[nodiscard]] cudaStream_t stream(int rank) const noexcept;
     [[nodiscard]] const void* rank_output_bf16(int rank) const noexcept;

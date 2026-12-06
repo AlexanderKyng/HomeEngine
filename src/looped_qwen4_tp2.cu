@@ -1,5 +1,7 @@
 #include "homeengine/looped_qwen4_tp2.hpp"
 
+#include "homeengine/nvlink_all_reduce.hpp"
+
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -245,6 +247,7 @@ struct LoopedQwen4Tp2Executor::Impl {
         LoopedSequenceState* state = nullptr;
         bool wait_ev_in = false;
         bool record_rank1_done = false;
+        bool use_nvlink_bcast = false;
     };
 
     struct RankWorker {
@@ -291,7 +294,12 @@ struct LoopedQwen4Tp2Executor::Impl {
                     }
                     std::exception_ptr err;
                     try {
-                        if (task.wait_ev_in) {
+                        if (task.use_nvlink_bcast) {
+                            const int elems = task.batch_size * task.seq_len * ch.hc_hidden;
+                            cfg.nvlink_all_reduce->broadcast_from_rank0(
+                                r, const_cast<void*>(task.input_bf16), elems,
+                                streams[static_cast<std::size_t>(r)]);
+                        } else if (task.wait_ev_in) {
                             cuda_check(cudaStreamWaitEvent(streams[static_cast<std::size_t>(r)], ev_in, 0),
                                        "wait ev_in");
                         }
@@ -512,10 +520,16 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
     }
 
     cuda_check(cudaSetDevice(impl.devices[0]), "cudaSetDevice");
-    // Replicate the input to rank 1; rank 1's stream waits on ev_in.
-    cuda_check(cudaMemcpyPeerAsync(impl.dev_in1, impl.devices[1], input_bf16, impl.devices[0], bytes, impl.streams[0]),
-               "input replicate");
-    cuda_check(cudaEventRecord(impl.ev_in, impl.streams[0]), "record ev_in");
+    const int m = batch_size * seq_len;
+    const bool use_nvlink_bcast =
+        (impl.cfg.tensor_parallel && impl.cfg.nvlink_all_reduce != nullptr && m <= 4 &&
+         (impl.ch.hc_hidden % 128) == 0 && m * impl.ch.hc_hidden <= 32768);
+    if (!use_nvlink_bcast) {
+        // Replicate the input to rank 1; rank 1's stream waits on ev_in.
+        cuda_check(cudaMemcpyPeerAsync(impl.dev_in1, impl.devices[1], input_bf16, impl.devices[0], bytes, impl.streams[0]),
+                   "input replicate");
+        cuda_check(cudaEventRecord(impl.ev_in, impl.streams[0]), "record ev_in");
+    }
 
     void* rank0_out = impl.cfg.tensor_parallel ? output_bf16 : impl.dev_out0;
     impl.last_out0 = rank0_out;
@@ -532,9 +546,10 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
         w.cv_req.notify_one();
     };
     dispatch(0, Impl::WorkerTask{
-        input_bf16, rank0_out, batch_size, seq_len, &state.rank[0], false, false});
+        input_bf16, rank0_out, batch_size, seq_len, &state.rank[0], false, false, use_nvlink_bcast});
     dispatch(1, Impl::WorkerTask{
-        impl.dev_in1, impl.dev_out1, batch_size, seq_len, &state.rank[1], true, !impl.cfg.tensor_parallel});
+        impl.dev_in1, impl.dev_out1, batch_size, seq_len, &state.rank[1],
+        !use_nvlink_bcast, !impl.cfg.tensor_parallel, use_nvlink_bcast});
 
     std::exception_ptr err0, err1;
     for (int r = 0; r < 2; ++r) {
@@ -557,6 +572,44 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
         cuda_check(cudaMemcpyPeerAsync(output_bf16, impl.devices[0], impl.dev_out1, impl.devices[1], bytes, impl.streams[0]),
                    "output gather");
     }
+}
+
+void LoopedQwen4Tp2Executor::forward_rank(int rank,
+                                          const void* input_bf16,
+                                          void* output_bf16,
+                                          int batch_size,
+                                          int seq_len,
+                                          State& state) {
+    Impl& impl = *impl_;
+    if (rank < 0 || rank > 1) {
+        throw std::invalid_argument("LoopedQwen4Tp2Executor::forward_rank: invalid rank");
+    }
+    if (!impl.cfg.tensor_parallel || impl.cfg.nvlink_all_reduce == nullptr) {
+        throw std::logic_error("LoopedQwen4Tp2Executor::forward_rank requires tensor_parallel + nvlink_all_reduce");
+    }
+    const int m = batch_size * seq_len;
+    const int elems = m * impl.ch.hc_hidden;
+    if (m > 4 || (impl.ch.hc_hidden % 128) != 0 || elems > 32768) {
+        throw std::invalid_argument("LoopedQwen4Tp2Executor::forward_rank requires m <= 4 and hc_hidden % 128 == 0");
+    }
+    cuda_check(cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]), "forward_rank setDevice");
+    impl.ensure_io(batch_size, seq_len);
+    cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
+    if (rank == 0) {
+        impl.last_out0 = output_bf16;
+        impl.cfg.nvlink_all_reduce->broadcast_from_rank0(
+            0, const_cast<void*>(input_bf16), elems, s);
+        impl.exec[0]->forward(input_bf16, output_bf16, batch_size, seq_len, state.rank[0], s);
+    } else {
+        void* dst = (output_bf16 != nullptr) ? output_bf16 : impl.dev_out1;
+        impl.cfg.nvlink_all_reduce->broadcast_from_rank0(1, impl.dev_in1, elems, s);
+        impl.exec[1]->forward(impl.dev_in1, dst, batch_size, seq_len, state.rank[1], s);
+    }
+}
+
+void LoopedQwen4Tp2Executor::advance_replayed_state(State& state, int delta) {
+    impl_->exec[0]->advance_replayed_state(state.rank[0], delta);
+    impl_->exec[1]->advance_replayed_state(state.rank[1], delta);
 }
 
 cudaStream_t LoopedQwen4Tp2Executor::stream(int rank) const noexcept {

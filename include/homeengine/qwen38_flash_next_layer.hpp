@@ -438,6 +438,8 @@ public:
                  void* const* layer_outputs_dev = nullptr,
                  Qwen38FlashNextLayer0Captures* layer0_captures = nullptr);
 
+    void advance_replayed_qsa_state(MultiLayerState& state, int delta = 1) const;
+
     [[nodiscard]] const MultiLayerConfig& config() const noexcept { return config_; }
     [[nodiscard]] LayerKind layer_kind(int offset) const;
     [[nodiscard]] const MoeExecutionStats& layer_moe_stats(int offset) const;

@@ -58,6 +58,7 @@ public:
                  int batch_size,
                  int seq_len,
                  cudaStream_t stream) override;
+    void advance_replayed_state(int state_id, int delta) override;
 
     [[nodiscard]] Qwen38FlashNextMultiLayer& layer(int offset) { return *layers_.at(static_cast<std::size_t>(offset)); }
 

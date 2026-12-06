@@ -240,4 +240,15 @@ void LoopedQwen4Executor::forward(const void* input_hyper_bf16,
     coda_->forward(state.coda_state, head_in, output_hyper_bf16, batch_size, seq_len, stream);
 }
 
+void LoopedQwen4Executor::advance_replayed_state(LoopedSequenceState& state, int delta) {
+    if (delta <= 0) return;
+    if (state.prelude_state >= 0) prelude_->advance_replayed_state(state.prelude_state, delta);
+    if (state.coda_state >= 0) coda_->advance_replayed_state(state.coda_state, delta);
+    for (auto& per_pass : state.pass_core_states) {
+        for (std::size_t s = 0; s < per_pass.size(); ++s) {
+            core_segments_[s]->advance_replayed_state(per_pass[s], delta);
+        }
+    }
+}
+
 }  // namespace homeengine::looped

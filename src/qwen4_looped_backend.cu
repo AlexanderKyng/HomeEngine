@@ -706,17 +706,16 @@ public:
     [[nodiscard]] int conv_hist() const noexcept { return conv_hist_; }
     [[nodiscard]] int ple_eos_id() const noexcept { return ple_eos_id_; }
 
-    void apply(void* streams_bf16,
-               int seq_len,
-               std::span<const std::int32_t> token_ids,
-               cuda::DeviceTensor& conv_state,
-               std::array<std::int64_t, 2>& token_history,
-               bool& history_initialized,
-               cudaStream_t stream) {
+    void upload_rows(int seq_len,
+                     std::span<const std::int32_t> token_ids,
+                     std::array<std::int64_t, 2>& token_history,
+                     bool& history_initialized,
+                     cudaStream_t stream,
+                     bool record_staging_event) {
         if (static_cast<int>(token_ids.size()) != seq_len || seq_len <= 0 || seq_len > max_m_) {
-            throw std::invalid_argument("Qwen4PleModule::apply: invalid token span");
+            throw std::invalid_argument("Qwen4PleModule::upload_rows: invalid token span");
         }
-        cuda_check(cudaSetDevice(device_), "ple apply setDevice");
+        cuda_check(cudaSetDevice(device_), "ple upload setDevice");
         hash_ngram_rows_qwen4(token_ids, seq_len, token_history, history_initialized, ple_eos_id_, meta_, row_ids_);
 
         const std::size_t raw_bytes = row_ids_.size() * static_cast<std::size_t>(meta_.record_bytes);
@@ -743,10 +742,23 @@ public:
         }
         cuda_check(cudaMemcpyAsync(ngram_rows_i8_.data(), dst, raw_bytes, cudaMemcpyHostToDevice, stream),
                    "ple h2d ngram rows");
-        cuda_check(cudaEventRecord(staging_ev_, stream), "ple record staging_ev");
-        staging_busy_ = true;
+        if (record_staging_event) {
+            cuda_check(cudaEventRecord(staging_ev_, stream), "ple record staging_ev");
+            staging_busy_ = true;
+        }
+        token_history = {
+            seq_len > 1 ? token_ids[static_cast<std::size_t>(seq_len - 2)]
+                        : (history_initialized ? token_history[1] : ple_eos_id_),
+            token_ids.back(),
+        };
+        history_initialized = true;
+    }
 
-        const int row_count = static_cast<int>(row_ids_.size());
+    void apply_preuploaded_gpu(void* streams_bf16,
+                               int seq_len,
+                               cuda::DeviceTensor& conv_state,
+                               cudaStream_t stream) {
+        const int row_count = seq_len * meta_.ngram_heads;
         ngram_dequant_int8_rows_kernel<<<static_cast<unsigned int>(row_count), 128, 0, stream>>>(
             ngram_rows_i8_.data_as<const std::int8_t>(), ngram_emb_.data_as<__half>(),
             row_count, meta_.row_dim);
@@ -780,13 +792,17 @@ public:
         cuda_check(cudaMemcpyAsync(conv_state.data(), state_scratch_.data(),
                                    conv_state.byte_size(), cudaMemcpyDeviceToDevice, stream),
                    "ple commit conv state");
+    }
 
-        token_history = {
-            seq_len > 1 ? token_ids[static_cast<std::size_t>(seq_len - 2)]
-                        : (history_initialized ? token_history[1] : ple_eos_id_),
-            token_ids.back(),
-        };
-        history_initialized = true;
+    void apply(void* streams_bf16,
+               int seq_len,
+               std::span<const std::int32_t> token_ids,
+               cuda::DeviceTensor& conv_state,
+               std::array<std::int64_t, 2>& token_history,
+               bool& history_initialized,
+               cudaStream_t stream) {
+        upload_rows(seq_len, token_ids, token_history, history_initialized, stream, true);
+        apply_preuploaded_gpu(streams_bf16, seq_len, conv_state, stream);
     }
 
 private:
@@ -883,7 +899,8 @@ public:
                     int hc_dim,
                     int max_state_slots,
                     int total_layers,
-                    std::shared_ptr<PlePeerSync> peer_sync = nullptr)
+                    std::shared_ptr<PlePeerSync> peer_sync = nullptr,
+                    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce = nullptr)
         : layer0_(std::move(layer0)),
           rest_(std::move(rest)),
           ple_(std::move(ple)),
@@ -891,6 +908,7 @@ public:
           hc_dim_(hc_dim),
           total_layers_(total_layers),
           peer_sync_(std::move(peer_sync)),
+          nvlink_all_reduce_(std::move(nvlink_all_reduce)),
           scratch_pool_(device, {static_cast<std::size_t>(max_m) * hc_dim * 2}),
           state_pool_(device, [&] {
               const std::size_t slot_bytes =
@@ -902,6 +920,17 @@ public:
 
     void set_active_tokens(const std::int32_t* ids, int count) {
         active_tokens_.assign(ids, ids + count);
+        pre_uploaded_state_id_ = -1;
+    }
+
+    void prepare_m1_token(int state_id, std::int32_t token_id, cudaStream_t upload_stream) {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
+            throw std::runtime_error("PlePreludeRange::prepare_m1_token: invalid state id");
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        active_tokens_.assign(1, token_id);
+        ple_->upload_rows(1, active_tokens_, st.token_history, st.history_initialized, upload_stream, false);
+        pre_uploaded_state_id_ = state_id;
     }
 
     [[nodiscard]] int start_layer() const override { return 0; }
@@ -946,6 +975,16 @@ public:
         cuda_check(cudaMemsetAsync(st.conv_state.data(), 0, st.conv_state.byte_size(), stream), "reset ple conv_state");
         st.token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
         st.history_initialized = false;
+        if (pre_uploaded_state_id_ == state_id) pre_uploaded_state_id_ = -1;
+    }
+
+    void advance_replayed_state(int state_id, int delta) override {
+        if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
+            return;
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->advance_replayed_state(st.s0, delta);
+        rest_->advance_replayed_state(st.s1, delta);
     }
 
     [[nodiscard]] std::size_t state_bytes(int state_id) const override {
@@ -972,9 +1011,18 @@ public:
             // two bidirectional NVLink AllReduce barriers, so rank 1 has completed pulling step
             // t's mid_buf_ before rank 0 overwrites it on step t+1.
             layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
-            ple_->apply(mid_buf_.data(), seq_len, active_tokens_, st.conv_state, st.token_history,
-                        st.history_initialized, stream);
-            if (peer_sync_) {
+            if (batch_size == 1 && seq_len == 1 && pre_uploaded_state_id_ == state_id) {
+                ple_->apply_preuploaded_gpu(mid_buf_.data(), 1, st.conv_state, stream);
+                pre_uploaded_state_id_ = -1;
+            } else {
+                ple_->apply(mid_buf_.data(), seq_len, active_tokens_, st.conv_state, st.token_history,
+                            st.history_initialized, stream);
+            }
+            if (batch_size * seq_len <= 4 && nvlink_all_reduce_ &&
+                (hc_dim_ % 128) == 0 && batch_size * seq_len * hc_dim_ <= 32768) {
+                nvlink_all_reduce_->broadcast_from_rank0(
+                    0, mid_buf_.data(), batch_size * seq_len * hc_dim_, stream);
+            } else if (peer_sync_) {
                 const std::size_t bytes =
                     static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(hc_dim_) * sizeof(std::uint16_t);
                 peer_sync_->publish_ready(mid_buf_.data(), bytes, stream);
@@ -1003,7 +1051,9 @@ private:
     int device_ = 0;
     int hc_dim_ = 0;
     int total_layers_ = 0;
+    int pre_uploaded_state_id_ = -1;
     std::shared_ptr<PlePeerSync> peer_sync_;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
     cuda::DeviceBufferPool scratch_pool_;
     cuda::DeviceBufferPool state_pool_;
     cuda::DeviceTensor mid_buf_;
@@ -1021,12 +1071,15 @@ public:
                         int max_m,
                         int hc_dim,
                         int total_layers,
-                        std::shared_ptr<PlePeerSync> peer_sync)
+                        std::shared_ptr<PlePeerSync> peer_sync,
+                        std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce = nullptr)
         : layer0_(std::move(layer0)),
           rest_(std::move(rest)),
           device_(device),
+          hc_dim_(hc_dim),
           total_layers_(total_layers),
           peer_sync_(std::move(peer_sync)),
+          nvlink_all_reduce_(std::move(nvlink_all_reduce)),
           scratch_pool_(device, {static_cast<std::size_t>(max_m) * hc_dim * 2}) {
         mid_buf_ = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {max_m, hc_dim});
     }
@@ -1065,6 +1118,15 @@ public:
         rest_->reset_state(st.s1, stream);
     }
 
+    void advance_replayed_state(int state_id, int delta) override {
+        if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
+            return;
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->advance_replayed_state(st.s0, delta);
+        rest_->advance_replayed_state(st.s1, delta);
+    }
+
     [[nodiscard]] std::size_t state_bytes(int state_id) const override {
         if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
             return 0;
@@ -1082,13 +1144,19 @@ public:
             throw std::runtime_error("PlePeerPreludeRange: invalid state id");
         auto& st = *states_[static_cast<std::size_t>(state_id)];
         layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
-        const void* peer_src = nullptr;
-        std::size_t bytes = 0;
-        peer_sync_->wait_ready(++expected_seq_, &peer_src, &bytes);
-        cuda_check(cudaSetDevice(device_), "PlePeerPreludeRange setDevice");
-        cuda_check(cudaStreamWaitEvent(stream, peer_sync_->ev_ready, 0), "PlePeerPreludeRange wait ev_ready");
-        cuda_check(cudaMemcpyPeerAsync(mid_buf_.data(), device_, peer_src, peer_sync_->src_device, bytes, stream),
-                   "PlePeerPreludeRange pull ple mid_buf");
+        if (batch_size * seq_len <= 4 && nvlink_all_reduce_ &&
+            (hc_dim_ % 128) == 0 && batch_size * seq_len * hc_dim_ <= 32768) {
+            nvlink_all_reduce_->broadcast_from_rank0(
+                1, mid_buf_.data(), batch_size * seq_len * hc_dim_, stream);
+        } else {
+            const void* peer_src = nullptr;
+            std::size_t bytes = 0;
+            peer_sync_->wait_ready(++expected_seq_, &peer_src, &bytes);
+            cuda_check(cudaSetDevice(device_), "PlePeerPreludeRange setDevice");
+            cuda_check(cudaStreamWaitEvent(stream, peer_sync_->ev_ready, 0), "PlePeerPreludeRange wait ev_ready");
+            cuda_check(cudaMemcpyPeerAsync(mid_buf_.data(), device_, peer_src, peer_sync_->src_device, bytes, stream),
+                       "PlePeerPreludeRange pull ple mid_buf");
+        }
         rest_->forward(st.s1, mid_buf_.data(), output_hyper_bf16, batch_size, seq_len, stream);
     }
 
@@ -1101,8 +1169,10 @@ private:
     std::unique_ptr<ILoopRange> layer0_;
     std::unique_ptr<ILoopRange> rest_;
     int device_ = 0;
+    int hc_dim_ = 0;
     int total_layers_ = 0;
     std::shared_ptr<PlePeerSync> peer_sync_;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
     std::uint64_t expected_seq_ = 0;
     cuda::DeviceBufferPool scratch_pool_;
     cuda::DeviceTensor mid_buf_;
@@ -1380,6 +1450,7 @@ public:
         tcfg.split_layer = cfg_.split_layer;
         tcfg.max_tokens = max_m;
         tcfg.tensor_parallel = true;
+        tcfg.nvlink_all_reduce = nvlink_all_reduce_;
         const int ple_eos_id = read_ple_eos_id(probe.resolved_dir, 248044);
         tcfg.range_factory = [&, base, ple_eos_id, max_sessions, effective_passes](
                                  int rank, int start, int count) -> std::unique_ptr<ILoopRange> {
@@ -1409,13 +1480,14 @@ public:
                         info.rms_norm_eps, max_m);
                     auto wrapped = std::make_unique<PlePreludeRange>(
                         std::move(layer0), std::move(rest), std::move(ple),
-                        cfg_.devices[0], max_m, hc_dim, rc.max_state_slots, count, ple_sync_);
+                        cfg_.devices[0], max_m, hc_dim, rc.max_state_slots, count,
+                        ple_sync_, nvlink_all_reduce_);
                     ple_prelude_ = wrapped.get();
                     return wrapped;
                 }
                 return std::make_unique<PlePeerPreludeRange>(
                     std::move(layer0), std::move(rest),
-                    cfg_.devices[1], max_m, hc_dim, count, ple_sync_);
+                    cfg_.devices[1], max_m, hc_dim, count, ple_sync_, nvlink_all_reduce_);
             }
             rc.start_layer = start;
             rc.num_layers = count;
@@ -1463,7 +1535,19 @@ public:
     }
 
     struct Qwen4Session : Session {
+        ~Qwen4Session() override { destroy_graphs(); }
+        void destroy_graphs() noexcept {
+            for (auto& exec : decode_graph_exec) {
+                if (exec) {
+                    (void)cudaGraphExecDestroy(exec);
+                    exec = nullptr;
+                }
+            }
+        }
         LoopedQwen4Tp2Executor::State state;
+        cudaGraphExec_t decode_graph_exec[2] = {nullptr, nullptr};
+        bool decode_warmup_done = false;
+        int max_seen_m = 1;
     };
 
     [[nodiscard]] std::unique_ptr<Session> create_session() override {
@@ -1471,7 +1555,11 @@ public:
         s->state = executor_->create_state(1);
         return s;
     }
-    void destroy_session(Session& s) override { executor_->destroy_state(static_cast<Qwen4Session&>(s).state); }
+    void destroy_session(Session& s) override {
+        auto& qs = static_cast<Qwen4Session&>(s);
+        qs.destroy_graphs();
+        executor_->destroy_state(qs.state);
+    }
 
     std::vector<float> forward_last_logits(Session& session, const std::vector<std::int32_t>& tokens) override {
         auto& qs = static_cast<Qwen4Session&>(session);
@@ -1481,11 +1569,127 @@ public:
         const int hc_lowrank = probe_hc_lowrank_;
         const int chunk = cfg_.prefill_chunk;
         cudaStream_t stream = executor_->stream(0);
+        cudaStream_t stream1 = executor_->stream(1);
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice");
+
+        auto launch_final_all_ranks = [&](int token_index) {
+            for (int rank = 0; rank < 2; ++rank) {
+                launch_final_hc_and_head(
+                    rank,
+                    executor_->rank_output_bf16(rank),
+                    token_index,
+                    hc_dim,
+                    hc,
+                    hc_lowrank,
+                    hidden,
+                    head_logits_host_.as<std::uint16_t>() +
+                        head_ranks_[static_cast<std::size_t>(rank)].vocab_offset,
+                    executor_->stream(rank));
+            }
+        };
+
+        auto decode_host_logits = [&]() {
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1");
+            cuda_check(cudaStreamSynchronize(stream1), "sync logits rank 1");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
+            cuda_check(cudaStreamSynchronize(stream), "sync logits rank 0");
+            std::vector<float> logits(static_cast<std::size_t>(vocab_), 0.0f);
+            const auto* raw = head_logits_host_.as<const std::uint16_t>();
+            for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_); ++i) {
+                const std::uint32_t bits = static_cast<std::uint32_t>(raw[i]) << 16;
+                float f;
+                std::memcpy(&f, &bits, 4);
+                logits[i] = f;
+            }
+            return logits;
+        };
+
+        if (tokens.size() == 1 && nvlink_all_reduce_ != nullptr &&
+            (hc_dim % 128) == 0 && hc_dim <= 32768) {
+            cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens.data(), sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream), "h2d decode token");
+            if (ple_prelude_) {
+                ple_prelude_->prepare_m1_token(qs.state.rank[0].prelude_state, tokens[0], stream);
+            }
+            if (!qs.decode_warmup_done) {
+                embedding_lookup_bf16_kernel<<<dim3(32, 1), 256, 0, stream>>>(
+                    embedding_.data_as<const __nv_bfloat16>(), token_ids_.data_as<const std::int32_t>(),
+                    embed_out_.data_as<__nv_bfloat16>(), 1, hidden);
+                cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
+                executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
+                launch_final_all_ranks(0);
+                qs.decode_warmup_done = true;
+                return decode_host_logits();
+            }
+
+            if (qs.decode_graph_exec[0] == nullptr) {
+                cudaGraph_t g0 = nullptr;
+                cudaGraph_t g1 = nullptr;
+                try {
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "capture rank0 setDevice");
+                    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                               "begin capture rank0");
+                    embedding_lookup_bf16_kernel<<<dim3(32, 1), 256, 0, stream>>>(
+                        embedding_.data_as<const __nv_bfloat16>(), token_ids_.data_as<const std::int32_t>(),
+                        embed_out_.data_as<__nv_bfloat16>(), 1, hidden);
+                    cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
+                    executor_->forward_rank(0, hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
+                    launch_final_hc_and_head(
+                        0, executor_->rank_output_bf16(0), 0, hc_dim, hc, hc_lowrank, hidden,
+                        head_logits_host_.as<std::uint16_t>() + head_ranks_[0].vocab_offset, stream);
+                    cuda_check(cudaStreamEndCapture(stream, &g0), "end capture rank0");
+
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "capture rank1 setDevice");
+                    cuda_check(cudaStreamBeginCapture(stream1, cudaStreamCaptureModeThreadLocal),
+                               "begin capture rank1");
+                    executor_->forward_rank(1, nullptr, nullptr, 1, 1, qs.state);
+                    launch_final_hc_and_head(
+                        1, executor_->rank_output_bf16(1), 0, hc_dim, hc, hc_lowrank, hidden,
+                        head_logits_host_.as<std::uint16_t>() + head_ranks_[1].vocab_offset, stream1);
+                    cuda_check(cudaStreamEndCapture(stream1, &g1), "end capture rank1");
+
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "instantiate rank0 setDevice");
+                    cuda_check(cudaGraphInstantiate(&qs.decode_graph_exec[0], g0, nullptr, nullptr, 0),
+                               "instantiate rank0 decode graph");
+                    cuda_check(cudaGraphUpload(qs.decode_graph_exec[0], stream),
+                               "upload rank0 decode graph");
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "instantiate rank1 setDevice");
+                    cuda_check(cudaGraphInstantiate(&qs.decode_graph_exec[1], g1, nullptr, nullptr, 0),
+                               "instantiate rank1 decode graph");
+                    cuda_check(cudaGraphUpload(qs.decode_graph_exec[1], stream1),
+                               "upload rank1 decode graph");
+                    (void)cudaGraphDestroy(g0);
+                    (void)cudaGraphDestroy(g1);
+                } catch (...) {
+                    if (g0) (void)cudaGraphDestroy(g0);
+                    if (g1) (void)cudaGraphDestroy(g1);
+                    qs.destroy_graphs();
+                    throw;
+                }
+                // Note: capture already advanced host QSA current_seq_len by +1 for this step.
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "launch rank1 setDevice");
+                cuda_check(cudaGraphLaunch(qs.decode_graph_exec[1], stream1), "launch rank1 decode graph");
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");
+                cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "launch rank0 decode graph");
+                return decode_host_logits();
+            }
+
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "replay rank1 setDevice");
+            cuda_check(cudaGraphLaunch(qs.decode_graph_exec[1], stream1), "replay rank1 decode graph");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "replay rank0 setDevice");
+            cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "replay rank0 decode graph");
+            executor_->advance_replayed_state(qs.state, 1);
+            return decode_host_logits();
+        }
 
         std::vector<float> last_logits;
         for (std::size_t off = 0; off < tokens.size(); off += static_cast<std::size_t>(chunk)) {
             const int m = static_cast<int>(std::min<std::size_t>(chunk, tokens.size() - off));
+            if (m > qs.max_seen_m) {
+                qs.destroy_graphs();
+                qs.decode_warmup_done = false;
+                qs.max_seen_m = m;
+            }
             cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens.data() + off, m * sizeof(std::int32_t),
                                        cudaMemcpyHostToDevice, stream), "h2d tokens");
             embedding_lookup_bf16_kernel<<<dim3(32, m), 256, 0, stream>>>(
@@ -1498,32 +1702,8 @@ public:
             executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, m, qs.state);
 
             if (off + static_cast<std::size_t>(m) == tokens.size()) {
-                // Final HC collapse + sharded lm_head in parallel across both GPUs.
-                for (int rank = 0; rank < 2; ++rank) {
-                    launch_final_hc_and_head(
-                        rank,
-                        executor_->rank_output_bf16(rank),
-                        m - 1,
-                        hc_dim,
-                        hc,
-                        hc_lowrank,
-                        hidden,
-                        head_logits_host_.as<std::uint16_t>() +
-                            head_ranks_[static_cast<std::size_t>(rank)].vocab_offset,
-                        executor_->stream(rank));
-                }
-                cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1");
-                cuda_check(cudaStreamSynchronize(executor_->stream(1)), "sync logits rank 1");
-                cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
-                cuda_check(cudaStreamSynchronize(executor_->stream(0)), "sync logits rank 0");
-                last_logits.assign(static_cast<std::size_t>(vocab_), 0.0f);
-                const auto* raw = head_logits_host_.as<const std::uint16_t>();
-                for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_); ++i) {
-                    std::uint32_t bits = static_cast<std::uint32_t>(raw[i]) << 16;
-                    float f;
-                    std::memcpy(&f, &bits, 4);
-                    last_logits[i] = f;
-                }
+                launch_final_all_ranks(m - 1);
+                last_logits = decode_host_logits();
             }
         }
         return last_logits;

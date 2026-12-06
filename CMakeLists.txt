@@ -818,6 +818,9 @@ if(BUILD_TESTING)
         src/looped_qwen4_kernels.cu
         src/looped_qwen4_executor.cu
         src/looped_qwen4_tp2.cu
+        src/nvlink_all_reduce.cu
+        src/cuda_buffer_pool.cu
+        src/tensor.cu
         src/safetensors.cpp
         src/huam/block_manager.cpp
     )

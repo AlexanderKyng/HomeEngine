@@ -103,6 +103,18 @@ void MultiLayerLoopRange::forward(int state_id,
     }
 }
 
+void MultiLayerLoopRange::advance_replayed_state(int state_id, int delta) {
+    if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id]) {
+        return;
+    }
+    auto& state = *states_[state_id];
+    const int n = static_cast<int>(layers_.size());
+    for (int i = 0; i < n; ++i) {
+        layers_[static_cast<std::size_t>(i)]->advance_replayed_qsa_state(
+            *state.per_layer[static_cast<std::size_t>(i)], delta);
+    }
+}
+
 std::function<std::unique_ptr<ILoopRange>(int, int)> make_multilayer_range_factory(
     MultiLayerConfig base_config, bool resident) {
     return [base_config, resident](int start, int count) {

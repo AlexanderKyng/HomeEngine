@@ -5045,6 +5045,19 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
     }
 }
 
+void Qwen38FlashNextMultiLayer::advance_replayed_qsa_state(MultiLayerState& state, int delta) const {
+    if (delta <= 0) return;
+    const int num_layers = static_cast<int>(impl_->layers.size());
+    for (int i = 0; i < num_layers; ++i) {
+        const auto& slot = impl_->layers[static_cast<std::size_t>(i)];
+        if (slot.kind == LayerKind::FullAttention) {
+            auto& qsa = state.layers[static_cast<std::size_t>(i)].qsa;
+            qsa.current_seq_len += delta;
+            qsa.pooled_blocks_count = qsa.current_seq_len / config_.attn.indexer_block_size;
+        }
+    }
+}
+
 LayerKind Qwen38FlashNextMultiLayer::layer_kind(int offset) const {
     if (offset < 0 || static_cast<std::size_t>(offset) >= impl_->layers.size()) {
         throw std::out_of_range("Qwen38FlashNextMultiLayer::layer_kind: offset out of range");
