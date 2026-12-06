@@ -64,6 +64,13 @@ public:
                     int shard_width,
                     const std::array<cudaStream_t, 2>& streams);
 
+    // Self-synchronizing rank-0 -> rank-1 NVLink broadcast for up to 32768 BF16 elements
+    // (128-element aligned), capture-safe for per-rank decode CUDA graphs.
+    void broadcast_from_rank0(int rank,
+                              void* src_or_dst_bf16,
+                              int elements,
+                              cudaStream_t stream);
+
     [[nodiscard]] const NvlinkAllReduceConfig& config() const noexcept;
 
 private:

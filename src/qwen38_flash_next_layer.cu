@@ -1442,7 +1442,7 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         m,
         stream);
     const bool fuse_inject =
-        (tp_size > 1 && m > 16 && !captures && residual_hyper_bf16 != nullptr &&
+        (tp_size > 1 && (m <= 4 || m > 16) && !captures && residual_hyper_bf16 != nullptr &&
          output_hyper_bf16 != nullptr && hc_count > 0);
     if (tp_size > 1) {
         if (fuse_inject) {
@@ -3136,7 +3136,7 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.rms_norm_eps,
         stream);
     run_linear_weight(impl_->out_proj, gs.gdn_normed_out, hc_s.branch_out, m, lin_scratch, stream);
-    const bool fuse_gdn_inject = (tp_size > 1 && m > 16 && !captures);
+    const bool fuse_gdn_inject = (tp_size > 1 && (m <= 4 || m > 16) && !captures);
     if (tp_size > 1) {
         if (fuse_gdn_inject) {
             config_.nvlink_all_reduce->all_reduce_rank(
@@ -3202,7 +3202,7 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.hc_count);
 
     // 6. MLP Hyper-Connection residual injection
-    if (!(tp_size > 1 && m > 16 && !captures)) {
+    if (!(tp_size > 1 && (m <= 4 || m > 16) && !captures)) {
         cuda::hc_residual_inject_bf16(
             hc_s.hyper_mid.data(),
             hc_s.branch_out.data(),
@@ -4326,7 +4326,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
 
     // 6. Output projection & Attn Hyper-Connection residual injection.
     run_linear_weight(impl_->o_proj, qs.attn_out, hc_s.branch_out, m, lin_scratch, stream);
-    const bool fuse_qsa_inject = (tp_size > 1 && m > 16);
+    const bool fuse_qsa_inject = (tp_size > 1 && (m <= 4 || m > 16));
     if (tp_size > 1) {
         if (fuse_qsa_inject) {
             config_.nvlink_all_reduce->all_reduce_rank(

@@ -18,6 +18,8 @@ namespace homeengine::cuda {
 namespace {
 
 constexpr int kValuesPerPacket = 6;
+constexpr int kLlMaxU2 = 8192;      // up to 32768 BF16 elements (4 * 8192 or 8 * 4096)
+constexpr int kLlMaxBlocks = 256;   // kLlMaxU2 / 32 warps
 
 struct alignas(16) Packet {
     __nv_bfloat16 values[kValuesPerPacket];
@@ -452,6 +454,161 @@ void nvlink_bulk_sum_hc_inject_kernel(const __nv_bfloat16* __restrict__ input,
     }
 }
 
+__global__ __launch_bounds__(32)
+void nvlink_ll_allreduce_kernel(const __nv_bfloat16* __restrict__ input,
+                                __nv_bfloat16* output,
+                                const __nv_bfloat16* hyper_in,
+                                const __nv_bfloat16* __restrict__ inject_w,
+                                uint4* __restrict__ peer_ll_mailbox,
+                                const uint4* __restrict__ local_ll_mailbox,
+                                std::uint32_t* __restrict__ ll_seqs,
+                                int total_u2,
+                                int row_u2,
+                                int ll_slot_u4,
+                                int hc_count,
+                                int rank) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x);
+    const int idx = b * 32 + lane;
+    if (idx >= total_u2) return;
+
+    std::uint32_t seq = 0;
+    if (lane == 0) {
+        seq = ll_seqs[b] + 1u;
+        ll_seqs[b] = seq;
+    }
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+
+    const std::size_t slot_off = static_cast<std::size_t>(seq & 1u) * static_cast<std::size_t>(ll_slot_u4) +
+                                 static_cast<std::size_t>(idx);
+    const uint2 own_u2 = reinterpret_cast<const uint2*>(input)[idx];
+    store_peer_u4(peer_ll_mailbox + slot_off, make_uint4(own_u2.x, seq, own_u2.y, seq));
+
+    uint4 peer_w;
+    do {
+        peer_w = load_peer_u4(local_ll_mailbox + slot_off);
+    } while (peer_w.y != seq || peer_w.w != seq);
+
+    const uint2 peer_u2 = make_uint2(peer_w.x, peer_w.z);
+    const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&own_u2);
+    const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&peer_u2);
+    __nv_bfloat162 sum2[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float2 fa = __bfloat1622float2(a2[j]);
+        const float2 fb = __bfloat1622float2(b2[j]);
+        sum2[j] = (rank == 0) ? __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y)
+                              : __floats2bfloat162_rn(fb.x + fa.x, fb.y + fa.y);
+    }
+
+    if (inject_w != nullptr) {
+        const int row = idx / row_u2;
+        const int col_u2 = idx - row * row_u2;
+        const auto* h_in = reinterpret_cast<const uint2*>(hyper_in);
+        auto* h_out = reinterpret_cast<uint2*>(output);
+        const std::size_t w_base = static_cast<std::size_t>(row) * hc_count;
+        const std::size_t h_base = w_base * row_u2 + col_u2;
+        for (int s = 0; s < hc_count; ++s) {
+            const float w = __bfloat162float(inject_w[w_base + static_cast<std::size_t>(s)]);
+            const std::size_t h_idx = h_base + static_cast<std::size_t>(s) * row_u2;
+            const uint2 h = h_in[h_idx];
+            const auto* h2 = reinterpret_cast<const __nv_bfloat162*>(&h);
+            uint2 out_u2;
+            auto* o2 = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float2 fs = __bfloat1622float2(sum2[j]);
+                const __nv_bfloat162 inj2 = __floats2bfloat162_rn(fs.x * w, fs.y * w);
+                const float2 fi = __bfloat1622float2(inj2);
+                const float2 fh = __bfloat1622float2(h2[j]);
+                o2[j] = __floats2bfloat162_rn(fh.x + fi.x, fh.y + fi.y);
+            }
+            h_out[h_idx] = out_u2;
+        }
+    } else if (hyper_in != nullptr) {
+        const uint2 r = reinterpret_cast<const uint2*>(hyper_in)[idx];
+        const auto* r2 = reinterpret_cast<const __nv_bfloat162*>(&r);
+        uint2 out_u2;
+        auto* o2 = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float2 fs = __bfloat1622float2(sum2[j]);
+            const float2 fr = __bfloat1622float2(r2[j]);
+            o2[j] = __floats2bfloat162_rn(fs.x + fr.x, fs.y + fr.y);
+        }
+        reinterpret_cast<uint2*>(output)[idx] = out_u2;
+    } else {
+        uint2 out_u2;
+        auto* o2 = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+        o2[0] = sum2[0];
+        o2[1] = sum2[1];
+        reinterpret_cast<uint2*>(output)[idx] = out_u2;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void nvlink_bcast_push_kernel(const __nv_bfloat16* __restrict__ src,
+                              uint4* __restrict__ peer_mailbox,
+                              std::uint32_t* __restrict__ seqs,
+                              const std::uint32_t* __restrict__ local_acks,
+                              int total_u2) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x);
+    const int idx = b * 32 + lane;
+    if (idx >= total_u2) return;
+
+    std::uint32_t seq = 0;
+    if (lane == 0) {
+        seq = seqs[b] + 1u;
+        seqs[b] = seq;
+        if (seq > 2u) {
+            const std::uint32_t needed = seq - 2u;
+            while (load_sequence(&local_acks[b]) < needed) {
+            }
+        }
+    }
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+
+    const std::size_t slot_off =
+        static_cast<std::size_t>(seq & 1u) * static_cast<std::size_t>(kLlMaxU2) +
+        static_cast<std::size_t>(idx);
+    const uint2 u2 = reinterpret_cast<const uint2*>(src)[idx];
+    store_peer_u4(peer_mailbox + slot_off, make_uint4(u2.x, seq, u2.y, seq));
+}
+
+__global__ __launch_bounds__(32)
+void nvlink_bcast_pull_kernel(__nv_bfloat16* __restrict__ dst,
+                              const uint4* __restrict__ local_mailbox,
+                              std::uint32_t* __restrict__ seqs,
+                              std::uint32_t* __restrict__ peer_acks,
+                              int total_u2) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x);
+    const int idx = b * 32 + lane;
+    if (idx >= total_u2) return;
+
+    std::uint32_t seq = 0;
+    if (lane == 0) {
+        seq = seqs[b] + 1u;
+        seqs[b] = seq;
+    }
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+
+    const std::size_t slot_off =
+        static_cast<std::size_t>(seq & 1u) * static_cast<std::size_t>(kLlMaxU2) +
+        static_cast<std::size_t>(idx);
+    uint4 w;
+    do {
+        w = load_peer_u4(local_mailbox + slot_off);
+    } while (w.y != seq || w.w != seq);
+
+    reinterpret_cast<uint2*>(dst)[idx] = make_uint2(w.x, w.z);
+    __syncwarp();
+    if (lane == 0) {
+        publish_sequence(&peer_acks[b], seq);
+    }
+}
+
 void enable_peer_access(int device, int peer) {
     DeviceGuard guard(device);
     const cudaError_t status = cudaDeviceEnablePeerAccess(peer, 0);
@@ -468,10 +625,16 @@ struct NvlinkAllReduceBf16::Impl {
     std::array<int, 2> devices{};
     int max_concurrent_blocks = 64;
     int sm_count = 64;
+    int ll_slot_u4 = 0;
     std::array<std::unique_ptr<DeviceBufferPool>, 2> pools;
     std::array<BufferLease, 2> mailboxes;
     std::array<BufferLease, 2> sequences;
     std::array<BufferLease, 2> bulk_ctrls;
+    std::array<BufferLease, 2> ll_mailboxes;
+    std::array<BufferLease, 2> ll_seqs;
+    std::array<BufferLease, 2> bcast_mailboxes;
+    std::array<BufferLease, 2> bcast_seqs;
+    std::array<BufferLease, 2> bcast_acks;
     std::size_t sequence_bytes = 0;
 
     ~Impl() {
@@ -525,21 +688,49 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
     const std::size_t mailbox_bytes = packets * sizeof(Packet);
     impl_->sequence_bytes = static_cast<std::size_t>(config_.max_tokens) * sizeof(std::uint32_t);
     constexpr std::size_t kBulkCtrlBytes = 4 * sizeof(std::uint32_t);
+    const int ll_tokens = std::min(4, config_.max_tokens);
+    impl_->ll_slot_u4 = ll_tokens * (config_.hidden_size >> 2);
+    const std::size_t ll_mailbox_bytes =
+        2ull * static_cast<std::size_t>(std::max(1, impl_->ll_slot_u4)) * sizeof(uint4);
+    constexpr std::size_t kLlSeqBytes = static_cast<std::size_t>(kLlMaxBlocks) * sizeof(std::uint32_t);
+    constexpr std::size_t kBcastMailboxBytes = 2ull * static_cast<std::size_t>(kLlMaxU2) * sizeof(uint4);
     for (int rank = 0; rank < 2; ++rank) {
         impl_->pools[static_cast<std::size_t>(rank)] = std::make_unique<DeviceBufferPool>(
             config_.devices[static_cast<std::size_t>(rank)],
-            std::vector<std::size_t>{mailbox_bytes, impl_->sequence_bytes, kBulkCtrlBytes});
+            std::vector<std::size_t>{mailbox_bytes, impl_->sequence_bytes, kBulkCtrlBytes,
+                                     ll_mailbox_bytes, kLlSeqBytes, kBcastMailboxBytes,
+                                     kLlSeqBytes, kLlSeqBytes});
         impl_->mailboxes[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(mailbox_bytes);
         impl_->sequences[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(impl_->sequence_bytes);
         impl_->bulk_ctrls[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(kBulkCtrlBytes);
+        impl_->ll_mailboxes[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(ll_mailbox_bytes);
+        impl_->ll_seqs[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(kLlSeqBytes);
+        impl_->bcast_mailboxes[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(kBcastMailboxBytes);
+        impl_->bcast_seqs[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(kLlSeqBytes);
+        impl_->bcast_acks[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(kLlSeqBytes);
         DeviceGuard guard(config_.devices[static_cast<std::size_t>(rank)]);
         cuda_check(cudaMemset(impl_->sequences[static_cast<std::size_t>(rank)].data(), 0, impl_->sequence_bytes),
                    "initialize AllReduce graph sequence counters");
         cuda_check(cudaMemset(impl_->bulk_ctrls[static_cast<std::size_t>(rank)].data(), 0, kBulkCtrlBytes),
                    "initialize AllReduce bulk control counters");
+        cuda_check(cudaMemset(impl_->ll_seqs[static_cast<std::size_t>(rank)].data(), 0, kLlSeqBytes),
+                   "initialize AllReduce LL sequence counters");
+        cuda_check(cudaMemset(impl_->ll_mailboxes[static_cast<std::size_t>(rank)].data(), 0, ll_mailbox_bytes),
+                   "initialize AllReduce LL mailboxes");
+        cuda_check(cudaMemset(impl_->bcast_mailboxes[static_cast<std::size_t>(rank)].data(), 0, kBcastMailboxBytes),
+                   "initialize NVLink broadcast mailboxes");
+        cuda_check(cudaMemset(impl_->bcast_seqs[static_cast<std::size_t>(rank)].data(), 0, kLlSeqBytes),
+                   "initialize NVLink broadcast sequence counters");
+        cuda_check(cudaMemset(impl_->bcast_acks[static_cast<std::size_t>(rank)].data(), 0, kLlSeqBytes),
+                   "initialize NVLink broadcast ack counters");
     }
 }
 
@@ -578,6 +769,24 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
     DeviceGuard guard(device);
     auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
     auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
+    const int row_u2 = config_.hidden_size >> 2;
+    const int total_u2 = tokens * row_u2;
+    if (tokens <= 4 && !norm_weight && !pre_norm_output &&
+        (!residual || hc_inject != nullptr) &&
+        total_u2 <= impl_->ll_slot_u4 && total_u2 <= kLlMaxU2) {
+        const int grid_ll = (total_u2 + 31) / 32;
+        nvlink_ll_allreduce_kernel<<<grid_ll, 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(input),
+            static_cast<__nv_bfloat16*>(output),
+            static_cast<const __nv_bfloat16*>(residual),
+            static_cast<const __nv_bfloat16*>(hc_inject),
+            static_cast<uint4*>(impl_->ll_mailboxes[static_cast<std::size_t>(peer_rank)].data()),
+            static_cast<const uint4*>(impl_->ll_mailboxes[static_cast<std::size_t>(rank)].data()),
+            static_cast<std::uint32_t*>(impl_->ll_seqs[static_cast<std::size_t>(rank)].data()),
+            total_u2, row_u2, impl_->ll_slot_u4, hc_count, rank);
+        cuda_check(cudaGetLastError(), "nvlink_ll_allreduce_kernel");
+        return;
+    }
     if ((tokens > 16 || hc_inject != nullptr) && !norm_weight && !pre_norm_output &&
         (!residual || hc_inject != nullptr)) {
         const std::size_t row_u4 = static_cast<std::size_t>(config_.hidden_size >> 3);
@@ -681,5 +890,40 @@ void NvlinkAllReduceBf16::all_gather(const std::array<const void*, 2>& inputs,
 }
 
 const NvlinkAllReduceConfig& NvlinkAllReduceBf16::config() const noexcept { return config_; }
+
+void NvlinkAllReduceBf16::broadcast_from_rank0(int rank,
+                                               void* src_or_dst_bf16,
+                                               int elements,
+                                               cudaStream_t stream) {
+    if (rank != 0 && rank != 1) {
+        throw std::invalid_argument("NvlinkAllReduceBf16::broadcast_from_rank0: rank must be 0 or 1");
+    }
+    if (!src_or_dst_bf16 || elements <= 0 || (elements % 128) != 0) {
+        throw std::invalid_argument("NvlinkAllReduceBf16::broadcast_from_rank0: invalid buffer or element count");
+    }
+    const int total_u2 = elements >> 2;
+    if (total_u2 > kLlMaxU2) {
+        throw std::invalid_argument("NvlinkAllReduceBf16::broadcast_from_rank0: element count exceeds LL capacity");
+    }
+    const int grid = (total_u2 + 31) / 32;
+    DeviceGuard guard(config_.devices[static_cast<std::size_t>(rank)]);
+    if (rank == 0) {
+        nvlink_bcast_push_kernel<<<grid, 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(src_or_dst_bf16),
+            static_cast<uint4*>(impl_->bcast_mailboxes[1].data()),
+            static_cast<std::uint32_t*>(impl_->bcast_seqs[0].data()),
+            static_cast<const std::uint32_t*>(impl_->bcast_acks[0].data()),
+            total_u2);
+        cuda_check(cudaGetLastError(), "nvlink_bcast_push_kernel");
+    } else {
+        nvlink_bcast_pull_kernel<<<grid, 32, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(src_or_dst_bf16),
+            static_cast<const uint4*>(impl_->bcast_mailboxes[1].data()),
+            static_cast<std::uint32_t*>(impl_->bcast_seqs[1].data()),
+            static_cast<std::uint32_t*>(impl_->bcast_acks[0].data()),
+            total_u2);
+        cuda_check(cudaGetLastError(), "nvlink_bcast_pull_kernel");
+    }
+}
 
 }  // namespace homeengine::cuda
