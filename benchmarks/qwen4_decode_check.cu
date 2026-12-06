@@ -27,6 +27,19 @@ int main(int argc, char** argv) {
     cfg.tokenizer_dir = "local/path";
     cfg.model_id = "qwen4-check";
     cfg.loop_passes = passes;
+    const bool vanilla = std::getenv("QSA_PHASE0_NO_ADAPTER") != nullptr;
+    if (vanilla) {
+        if (passes != 1) {
+            std::fprintf(stderr, "adapter-free Qwen4 diagnostics require T=1\n");
+            return 2;
+        }
+        cfg.adapter_path.clear();
+        cfg.adapter_json.clear();
+    }
+    if (const char* max_context = std::getenv("QSA_PHASE0_MAX_CONTEXT"); max_context && *max_context)
+        cfg.max_context = std::atoi(max_context);
+    if (const char* prefill_chunk = std::getenv("QSA_PHASE0_PREFILL_CHUNK"); prefill_chunk && *prefill_chunk)
+        cfg.prefill_chunk = std::atoi(prefill_chunk);
 
     auto backend = server::create_qwen4_looped_backend(cfg);
     const int vocab = backend->vocab_size();
@@ -104,7 +117,24 @@ int main(int argc, char** argv) {
         std::vector<std::int32_t> generated;
         auto session = backend->create_session();
         auto logits = backend->forward_last_logits(*session, prompt);
+        std::ofstream logits_file;
+        const char* logits_path = std::getenv("QSA_PHASE0_LOGITS_OUTPUT");
+        if (logits_path && *logits_path) {
+            logits_file.open(logits_path, std::ios::binary | std::ios::trunc);
+            if (!logits_file) {
+                std::fprintf(stderr, "failed to create QSA phase-0 logits output: %s\n", logits_path);
+                return 2;
+            }
+        }
         for (int step = 0; step < steps; ++step) {
+            if (logits_file) {
+                logits_file.write(reinterpret_cast<const char*>(logits.data()),
+                                  static_cast<std::streamsize>(logits.size() * sizeof(float)));
+                if (!logits_file) {
+                    std::fprintf(stderr, "failed while writing QSA phase-0 logits output\n");
+                    return 2;
+                }
+            }
             const auto token = argmax(logits);
             generated.push_back(token);
             if (step + 1 < steps) {
@@ -119,6 +149,15 @@ int main(int argc, char** argv) {
         std::printf("phase0 passes=%d generated=%d prompt_tokens=%zu ids=%s\n",
                     passes, steps, prompt.size(), ids.c_str());
         std::printf("phase0 text: %s\n", backend->decode(generated, true).c_str());
+        if (logits_file) {
+            logits_file.flush();
+            if (!logits_file) {
+                std::fprintf(stderr, "failed while flushing QSA phase-0 logits output\n");
+                return 2;
+            }
+            std::printf("phase0 logits_output=%s rows=%d dtype=f32 vocab=%d\n",
+                        logits_path, steps, vocab);
+        }
         return 0;
     }
 
