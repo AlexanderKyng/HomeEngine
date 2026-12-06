@@ -2687,15 +2687,13 @@ void exl3_w8a8_moe_imma_kernel(
         : (projection == 0 ? &experts[tile.exp_id].gate : &experts[tile.exp_id].up);
     extern __shared__ std::int8_t a_shared[];
     const std::int8_t* a = activation_i8 + static_cast<std::size_t>(tile.sorted_start) * k;
-    for (int idx = static_cast<int>(threadIdx.x); idx < 16 * k; idx += blockDim.x) {
-        const int row = idx / k;
-        a_shared[idx] = row < tile.len ? a[idx] : static_cast<std::int8_t>(0);
-    }
-    __syncthreads();
     const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_tile * 16) * k;
     constexpr int kWmmaTileElements = 16 * 16;
     constexpr int kWarpsPerBlock = 4;
+    constexpr int kSharedKChunk = 128;
+    constexpr int kSharedATileElements = 16 * kSharedKChunk;
     const int warp_id = static_cast<int>(threadIdx.x) / warpSize;
+    const int lane_id = static_cast<int>(threadIdx.x) % warpSize;
     const int k_tiles = k / 16;
     const int k_tiles_per_warp = (k_tiles + kWarpsPerBlock - 1) / kWarpsPerBlock;
     const int warp_k_begin = warp_id * k_tiles_per_warp * 16;
@@ -2704,10 +2702,23 @@ void exl3_w8a8_moe_imma_kernel(
     wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag;
     wmma::fill_fragment(c_frag, 0);
-    for (int kk = warp_k_begin; kk < warp_k_end; kk += 16) {
-        wmma::load_matrix_sync(a_frag, a_shared + kk, k);
-        wmma::load_matrix_sync(b_frag, b + kk, k);
-        wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+    for (int chunk_begin = warp_k_begin; chunk_begin < warp_k_end; chunk_begin += kSharedKChunk) {
+        std::int8_t* warp_a = a_shared + warp_id * kSharedATileElements;
+        for (int idx = lane_id; idx < kSharedATileElements; idx += warpSize) {
+            const int row = idx / kSharedKChunk;
+            const int global_k = chunk_begin + idx % kSharedKChunk;
+            warp_a[idx] = row < tile.len && global_k < warp_k_end
+                ? a[static_cast<std::size_t>(row) * k + global_k]
+                : static_cast<std::int8_t>(0);
+        }
+        __syncwarp();
+        const int chunk_end = min(warp_k_end, chunk_begin + kSharedKChunk);
+        for (int kk = 0; chunk_begin + kk < chunk_end; kk += 16) {
+            wmma::load_matrix_sync(a_frag, warp_a + kk, kSharedKChunk);
+            wmma::load_matrix_sync(b_frag, b + chunk_begin + kk, k);
+            wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+        }
+        __syncwarp();
     }
     __shared__ int accum[kWarpsPerBlock * kWmmaTileElements];
     wmma::store_matrix_sync(accum + warp_id * kWmmaTileElements, c_frag, 16, wmma::mem_row_major);
@@ -3608,7 +3619,10 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
 
         const dim3 gemm_grid(static_cast<unsigned int>(n / 16),
                              static_cast<unsigned int>(max_tiles));
-        exl3_w8a8_moe_imma_kernel<<<gemm_grid, 128, static_cast<std::size_t>(16 * k), stream>>>(
+        constexpr int kSharedKChunk = 128;
+        constexpr int kWarpsPerBlock = 4;
+        exl3_w8a8_moe_imma_kernel<<<gemm_grid, 128,
+                                    static_cast<std::size_t>(kWarpsPerBlock * 16 * kSharedKChunk), stream>>>(
             activation_i8, activation_scales, d_experts, scratch.tiles, scratch.num_tiles,
             scratch.sorted_pairs, dst, n, k, projection);
         cuda_check(cudaGetLastError(), "exl3_w8a8_moe_imma_kernel");
