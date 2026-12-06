@@ -933,6 +933,13 @@ void HybridMoeExecutor::run_gpu_w8a8_moe(const void* input_bf16,
         nullptr,
     };
 
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(compute_stream, &capture_status) == cudaSuccess &&
+        capture_status != cudaStreamCaptureStatusNone) {
+        execute();
+        return;
+    }
+
     std::unique_lock<std::mutex> lock;
     if (w8a8_moe_graph_mutex_) {
         lock = std::unique_lock<std::mutex>(*w8a8_moe_graph_mutex_);
@@ -947,10 +954,7 @@ void HybridMoeExecutor::run_gpu_w8a8_moe(const void* input_bf16,
         }
     }
 
-    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(compute_stream, &capture_status) != cudaSuccess ||
-        capture_status != cudaStreamCaptureStatusNone ||
-        cudaStreamBeginCapture(compute_stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    if (cudaStreamBeginCapture(compute_stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         (void)cudaGetLastError();
         execute();
         return;
