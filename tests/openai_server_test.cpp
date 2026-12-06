@@ -247,9 +247,23 @@ void test_server_live() {
     std::ifstream in("/tmp/openai_server_test_metrics.jsonl");
     std::string line;
     int lines = 0;
-    while (std::getline(in, line))
-        if (!line.empty()) ++lines;
+    bool has_prefill_metrics = false;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        ++lines;
+        const auto record = json::Value::parse(line);
+        const auto* prefill_ms = record.find("prefill_ms");
+        const auto* prefill_tok_s = record.find("prefill_tok_s");
+        if (!record.get_bool("error") && prefill_ms && prefill_ms->is_number() &&
+            prefill_tok_s && prefill_tok_s->is_number()) {
+            require(record.get_integer("prompt_tokens") > 0 && prefill_ms->as_number() > 0.0 &&
+                        prefill_tok_s->as_number() > 0.0,
+                    "successful metrics include separate prefill timing and throughput");
+            has_prefill_metrics = true;
+        }
+    }
     require(lines >= 3, "metrics log has one line per request");
+    require(has_prefill_metrics, "successful metrics include prefill measurements");
 
     std::cout << "server live tests OK on port " << port << "\n";
 }

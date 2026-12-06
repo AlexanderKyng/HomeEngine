@@ -373,6 +373,7 @@ struct OpenaiServer::Impl {
     std::atomic<int> active_requests{0};
 
     struct GenMetrics {
+        double prefill_ms = 0;
         double ttft_ms = 0;
         double total_ms = 0;
         int prompt_tokens = 0;
@@ -406,6 +407,10 @@ struct OpenaiServer::Impl {
             {"prompt_tokens", json::Value::integer(m.prompt_tokens)},
             {"completion_tokens", json::Value::integer(m.completion_tokens)},
             {"finish_reason", json::Value::string(m.finish_reason)},
+            {"prefill_ms", json::Value::number(m.prefill_ms)},
+            {"prefill_tok_s", json::Value::number(m.prefill_ms > 0
+                                                        ? 1000.0 * m.prompt_tokens / m.prefill_ms
+                                                        : 0.0)},
             {"ttft_ms", json::Value::number(m.ttft_ms)},
             {"total_ms", json::Value::number(m.total_ms)},
             {"decode_tok_s", json::Value::number(m.total_ms > m.ttft_ms && m.completion_tokens > 1
@@ -558,7 +563,10 @@ struct OpenaiServer::Impl {
         std::vector<float> logits;
         {
             std::lock_guard<std::mutex> lock(backend_mu);
+            const auto prefill_start = std::chrono::steady_clock::now();
             logits = cfg.backend->forward_last_logits(*guard.s, prompt_ids);
+            gm.prefill_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - prefill_start).count();
         }
         gm.ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
