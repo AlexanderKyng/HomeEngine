@@ -648,6 +648,16 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "EXL3_TP_SHARD_TEST_STATUS: PASS"
         TIMEOUT 120
     )
+
+    add_executable(qwen4_tp2_parity_test
+        tests/qwen4_tp2_parity_test.cu
+    )
+    target_link_libraries(qwen4_tp2_parity_test PRIVATE homeengine_runtime CUDA::cudart pthread)
+    add_test(NAME qwen4_tp2_parity COMMAND qwen4_tp2_parity_test)
+    set_tests_properties(qwen4_tp2_parity PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN4_TP2_PARITY_TEST_STATUS: PASS"
+        TIMEOUT 240
+    )
     set_tests_properties(qwen38_flash_next_layer3 PROPERTIES
         PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER3_TEST_STATUS: PASS"
         TIMEOUT 600

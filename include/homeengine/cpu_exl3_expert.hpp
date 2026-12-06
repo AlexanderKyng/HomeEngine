@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace homeengine::cpu {
@@ -142,6 +143,18 @@ void exl3_prepare_w8a8(const Exl3ProjectionView& proj,
 void exl3_prepare_w8a8_prepared(const Exl3ProjectionView& proj,
                                std::int8_t* weights_nk_i8,
                                float* weight_scales_f32);
+
+// Sliced variant of exl3_prepare_w8a8_prepared selecting an InputK slice
+// [k_begin, k_begin + k_len) and one or more disjoint OutputN ranges
+// [{n_begin, n_len}, ...], concatenated in order along axis 0 of weights_nk_i8.
+// k_begin, k_len, and every n_begin/n_len must be positive multiples of 128.
+void exl3_prepare_w8a8_prepared_sliced(
+    const Exl3ProjectionView& proj,
+    int k_begin,
+    int k_len,
+    std::span<const std::pair<int, int>> n_ranges,
+    std::int8_t* weights_nk_i8,
+    float* weight_scales_f32);
 
 // Alternative preparation: reconstruct the effective original-basis matrix
 // W = diag(suh) @ H128 @ q @ H128 @ diag(svh) (normalized H128 per 128 block)

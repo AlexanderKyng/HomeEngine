@@ -711,6 +711,98 @@ void exl3_prepare_w8a8_prepared(const Exl3ProjectionView& proj,
     exl3_prepare_w8a8_impl(proj, weights_nk_i8, weight_scales_f32, true);
 }
 
+void exl3_prepare_w8a8_prepared_sliced(
+    const Exl3ProjectionView& proj,
+    int k_begin,
+    int k_len,
+    std::span<const std::pair<int, int>> n_ranges,
+    std::int8_t* weights_nk_i8,
+    float* weight_scales_f32)
+{
+    const bool format_supported = proj.half_bpw ? proj.bpw == 3
+                                                : (proj.bpw >= 2 && proj.bpw <= 8);
+    if (!proj.trellis || proj.k <= 0 || proj.n <= 0 || (proj.k % 128) != 0 ||
+        (proj.n % 128) != 0 || !format_supported) {
+        throw std::invalid_argument("exl3_prepare_w8a8_prepared_sliced requires a supported EXL3 projection");
+    }
+    if (!weights_nk_i8 || !weight_scales_f32) {
+        throw std::invalid_argument("exl3_prepare_w8a8_prepared_sliced requires output buffers");
+    }
+    if (k_begin < 0 || k_len <= 0 || (k_begin % 128) != 0 || (k_len % 128) != 0 ||
+        k_begin + k_len > proj.k) {
+        throw std::invalid_argument("exl3_prepare_w8a8_prepared_sliced invalid K slice range");
+    }
+
+    const std::pair<int, int> full_n_range{0, proj.n};
+    const std::span<const std::pair<int, int>> active_ranges =
+        n_ranges.empty() ? std::span<const std::pair<int, int>>(&full_n_range, 1) : n_ranges;
+
+    struct TileNWork {
+        int src_tn;
+        int dst_n_base;
+    };
+    std::vector<TileNWork> n_work;
+    int total_local_n = 0;
+    for (const auto& [n_begin, n_len] : active_ranges) {
+        if (n_begin < 0 || n_len <= 0 || (n_begin % 128) != 0 || (n_len % 128) != 0 ||
+            n_begin + n_len > proj.n) {
+            throw std::invalid_argument("exl3_prepare_w8a8_prepared_sliced invalid N slice range");
+        }
+        const int tn_begin = n_begin / 16;
+        const int tn_count = n_len / 16;
+        for (int off = 0; off < tn_count; ++off) {
+            n_work.push_back(TileNWork{tn_begin + off, total_local_n + off * 16});
+        }
+        total_local_n += n_len;
+    }
+
+    const int tiles_n_full = proj.n / 16;
+    const int tk_begin = k_begin / 16;
+    const int tk_count = k_len / 16;
+    const std::size_t tile_u16 = proj.half_bpw ? 56u : static_cast<std::size_t>(16 * proj.bpw);
+    const int num_work = static_cast<int>(n_work.size());
+
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < num_work; ++idx) {
+        const auto item = n_work[static_cast<std::size_t>(idx)];
+        float maxima[16] = {};
+        for (int tk_off = 0; tk_off < tk_count; ++tk_off) {
+            float decoded[16][16];
+            const auto* tile = proj.trellis +
+                (static_cast<std::size_t>(tk_begin + tk_off) * tiles_n_full + item.src_tn) * tile_u16;
+            decode_mul1_tile_scalar(tile, proj.bpw, proj.half_bpw, decoded);
+            for (int k = 0; k < 16; ++k) {
+                for (int n = 0; n < 16; ++n) {
+                    maxima[n] = std::max(maxima[n], std::fabs(decoded[k][n]));
+                }
+            }
+        }
+        for (int n = 0; n < 16; ++n) {
+            weight_scales_f32[item.dst_n_base + n] = maxima[n] == 0.0f ? 1.0f : maxima[n] / 127.0f;
+        }
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < num_work; ++idx) {
+        const auto item = n_work[static_cast<std::size_t>(idx)];
+        for (int tk_off = 0; tk_off < tk_count; ++tk_off) {
+            float decoded[16][16];
+            const auto* tile = proj.trellis +
+                (static_cast<std::size_t>(tk_begin + tk_off) * tiles_n_full + item.src_tn) * tile_u16;
+            decode_mul1_tile_scalar(tile, proj.bpw, proj.half_bpw, decoded);
+            for (int n = 0; n < 16; ++n) {
+                const int local_n = item.dst_n_base + n;
+                const float inv_scale = 1.0f / weight_scales_f32[local_n];
+                std::int8_t* dst = weights_nk_i8 + static_cast<std::size_t>(local_n) * k_len + tk_off * 16;
+                for (int k = 0; k < 16; ++k) {
+                    const float q = std::nearbyint(decoded[k][n] * inv_scale);
+                    dst[k] = static_cast<std::int8_t>(std::max(-127, std::min(127, static_cast<int>(q))));
+                }
+            }
+        }
+    }
+}
+
 // Alternative W6A8 preparation: reconstruct the effective matrix in the original
 // basis, W = diag(suh) @ H128 @ q @ H128 @ diag(svh) (normalized H128 per 128
 // block), then symmetric per-output-column INT8. Runtime then needs no Hadamard

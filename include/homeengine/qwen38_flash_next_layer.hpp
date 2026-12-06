@@ -3,6 +3,7 @@
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/hybrid_moe.hpp"
 #include "homeengine/model_loader.hpp"
+#include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/qsa_attention.hpp"
 #include "homeengine/tensor.hpp"
@@ -75,6 +76,7 @@ struct Layer0Config {
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
 
     // Signed-W8A8 path for direct GDN layer use; MultiLayerConfig enables it by default.
@@ -219,6 +221,7 @@ struct FullAttentionConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
     // Signed-W8A8 path for direct QSA layer use; MultiLayerConfig enables it by default.
     // Requires EXL3 precision mode and can be disabled for reference comparisons.
@@ -318,6 +321,7 @@ struct MultiLayerConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
     bool enable_exl3_w8a8_dense = true;
     std::size_t gpu_memory_limit_bytes = 0;  // 0 keeps the runtime's available-memory policy.

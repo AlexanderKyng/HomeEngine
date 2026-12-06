@@ -4,12 +4,13 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
-#include <cstdlib>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,9 +47,12 @@ void enable_peer_access(int from, int to) {
         throw std::runtime_error("looped_qwen4_tp2: devices do not support peer access (NVLink required)");
     cuda_check(cudaSetDevice(from), "cudaSetDevice");
     const cudaError_t status = cudaDeviceEnablePeerAccess(to, 0);
-    if (status != cudaSuccess && status != cudaErrorPeerAccessAlreadyEnabled)
+    if (status == cudaErrorPeerAccessAlreadyEnabled) {
+        (void)cudaGetLastError();
+    } else if (status != cudaSuccess) {
         throw std::runtime_error(std::string("looped_qwen4_tp2: cudaDeviceEnablePeerAccess: ") +
                                  cudaGetErrorString(status));
+    }
 }
 
 // Rendezvous channel between the two ranks. Both ranks execute the identical
@@ -233,6 +237,28 @@ private:
 }  // namespace
 
 struct LoopedQwen4Tp2Executor::Impl {
+    struct WorkerTask {
+        const void* input_bf16 = nullptr;
+        void* output_bf16 = nullptr;
+        int batch_size = 0;
+        int seq_len = 0;
+        LoopedSequenceState* state = nullptr;
+        bool wait_ev_in = false;
+        bool record_rank1_done = false;
+    };
+
+    struct RankWorker {
+        std::mutex mu;
+        std::condition_variable cv_req;
+        std::condition_variable cv_done;
+        bool stop = false;
+        bool has_work = false;
+        bool busy = false;
+        WorkerTask work{};
+        std::exception_ptr err;
+        std::thread thread;
+    };
+
     LoopedQwen4Tp2Config cfg;
     std::shared_ptr<LoopedQwen4Adapter> adapter;
     std::array<int, 2> devices;
@@ -240,12 +266,59 @@ struct LoopedQwen4Tp2Executor::Impl {
     Tp2Channel ch;
     std::array<std::unique_ptr<LoopedQwen4Executor>, 2> exec;
     std::array<cudaStream_t, 2> streams{nullptr, nullptr};
-    void* dev_in1 = nullptr;   // rank-1 input replica (device 1)
-    void* dev_out0 = nullptr;  // rank-0 scratch output (device 0)
-    void* dev_out1 = nullptr;  // rank-1 output (device 1), gathered back to the caller
+    void* dev_in1 = nullptr;       // rank-1 input replica (device 1)
+    void* dev_out0 = nullptr;      // rank-0 scratch output (device 0, PP mode only)
+    void* dev_out1 = nullptr;      // rank-1 output (device 1)
+    const void* last_out0 = nullptr;
     std::size_t io_capacity_tokens = 0;
     cudaEvent_t ev_in = nullptr;
     cudaEvent_t ev_rank1_done = nullptr;
+    std::array<RankWorker, 2> workers;
+
+    void start_workers() {
+        for (int r = 0; r < 2; ++r) {
+            auto& w = workers[static_cast<std::size_t>(r)];
+            w.thread = std::thread([this, r, &w] {
+                cudaSetDevice(devices[static_cast<std::size_t>(r)]);
+                for (;;) {
+                    WorkerTask task;
+                    {
+                        std::unique_lock<std::mutex> lk(w.mu);
+                        w.cv_req.wait(lk, [&] { return w.stop || w.has_work; });
+                        if (w.stop && !w.has_work) return;
+                        task = w.work;
+                        w.has_work = false;
+                    }
+                    std::exception_ptr err;
+                    try {
+                        if (task.wait_ev_in) {
+                            cuda_check(cudaStreamWaitEvent(streams[static_cast<std::size_t>(r)], ev_in, 0),
+                                       "wait ev_in");
+                        }
+                        exec[static_cast<std::size_t>(r)]->forward(
+                            task.input_bf16, task.output_bf16,
+                            task.batch_size, task.seq_len, *task.state,
+                            streams[static_cast<std::size_t>(r)]);
+                        if (task.record_rank1_done) {
+                            cuda_check(cudaEventRecord(ev_rank1_done, streams[1]),
+                                       "record ev_rank1_done");
+                        }
+                    } catch (...) {
+                        err = std::current_exception();
+                        if (!cfg.tensor_parallel) {
+                            ch.abort(err);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(w.mu);
+                        w.err = err;
+                        w.busy = false;
+                    }
+                    w.cv_done.notify_one();
+                }
+            });
+        }
+    }
 
     Impl(LoopedQwen4Tp2Config config, std::shared_ptr<LoopedQwen4Adapter> a) : cfg(std::move(config)), adapter(std::move(a)) {
         if (!cfg.range_factory) throw std::runtime_error("looped_qwen4_tp2: range_factory required");
@@ -254,19 +327,23 @@ struct LoopedQwen4Tp2Executor::Impl {
         devices = cfg.devices;
         cfg.loop = adapter->loop_config();
 
-        // Snap the split to the nearest core-segment boundary inside [core_start, core_end].
-        const int cs = cfg.loop.core_start;
-        const int ce = cfg.loop.core_end;
-        std::vector<int> bounds{cs};
-        auto offs = cfg.loop.mixer_core_offsets();
-        for (int o : offs) bounds.push_back(cs + o);
-        bounds.push_back(ce);
-        int requested = cfg.split_layer;
-        if (requested < cs) requested = cs;
-        if (requested > ce) requested = ce;
-        split = bounds[0];
-        for (int b : bounds)
-            if (std::abs(b - requested) < std::abs(split - requested)) split = b;
+        if (!cfg.tensor_parallel) {
+            // Snap the split to the nearest core-segment boundary inside [core_start, core_end].
+            const int cs = cfg.loop.core_start;
+            const int ce = cfg.loop.core_end;
+            std::vector<int> bounds{cs};
+            auto offs = cfg.loop.mixer_core_offsets();
+            for (int o : offs) bounds.push_back(cs + o);
+            bounds.push_back(ce);
+            int requested = cfg.split_layer;
+            if (requested < cs) requested = cs;
+            if (requested > ce) requested = ce;
+            split = bounds[0];
+            for (int b : bounds)
+                if (std::abs(b - requested) < std::abs(split - requested)) split = b;
+        } else {
+            split = cfg.split_layer;
+        }
 
         ch.devices = devices;
         ch.hc_hidden = cfg.loop.hc_hidden();
@@ -293,28 +370,48 @@ struct LoopedQwen4Tp2Executor::Impl {
             ec.loop_cd_omega_override = cfg.loop_cd_omega_override;
             ec.device_id = devices[static_cast<std::size_t>(r)];
             const int rank = r;
-            ec.range_factory = [this, rank](int start, int count) -> std::unique_ptr<ILoopRange> {
-                const int owner = (start < split) ? 0 : 1;
-                if (owner == rank)
-                    return std::make_unique<Tp2LocalRange>(cfg.range_factory(rank, start, count), rank, &ch, devices);
-                return std::make_unique<Tp2RemoteRange>(rank, start, count, &ch, devices);
-            };
+            if (cfg.tensor_parallel) {
+                ec.range_factory = [this, rank](int start, int count) -> std::unique_ptr<ILoopRange> {
+                    return cfg.range_factory(rank, start, count);
+                };
+            } else {
+                ec.range_factory = [this, rank](int start, int count) -> std::unique_ptr<ILoopRange> {
+                    const int owner = (start < split) ? 0 : 1;
+                    if (owner == rank)
+                        return std::make_unique<Tp2LocalRange>(cfg.range_factory(rank, start, count), rank, &ch, devices);
+                    return std::make_unique<Tp2RemoteRange>(rank, start, count, &ch, devices);
+                };
+            }
             exec[static_cast<std::size_t>(r)] = std::make_unique<LoopedQwen4Executor>(ec, adapter);
         }
 
-        // Rendezvous slot count: prelude + passes * core_segments + coda, identical on both ranks.
-        const int passes = exec[0]->schedule().passes;
-        const int segs = exec[0]->core_segment_count();
-        ch.slots.resize(static_cast<std::size_t>(2 + passes * segs));
-        for (auto& s : ch.slots) {
-            s.push_done[0].store(false);
-            s.push_done[1].store(false);
-            s.pull_done[0].store(false);
-            s.pull_done[1].store(false);
+        if (!cfg.tensor_parallel) {
+            // Rendezvous slot count: prelude + passes * core_segments + coda, identical on both ranks.
+            const int passes = exec[0]->schedule().passes;
+            const int segs = exec[0]->core_segment_count();
+            ch.slots.resize(static_cast<std::size_t>(2 + passes * segs));
+            for (auto& s : ch.slots) {
+                s.push_done[0].store(false);
+                s.push_done[1].store(false);
+                s.pull_done[0].store(false);
+                s.pull_done[1].store(false);
+            }
         }
+        start_workers();
     }
 
     ~Impl() {
+        for (int r = 0; r < 2; ++r) {
+            auto& w = workers[static_cast<std::size_t>(r)];
+            if (w.thread.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(w.mu);
+                    w.stop = true;
+                }
+                w.cv_req.notify_one();
+                w.thread.join();
+            }
+        }
         for (int r = 0; r < 2; ++r) {
             if (streams[static_cast<std::size_t>(r)]) {
                 cudaSetDevice(devices[static_cast<std::size_t>(r)]);
@@ -331,27 +428,43 @@ struct LoopedQwen4Tp2Executor::Impl {
             cudaSetDevice(devices[1]);
             cudaFree(dev_in1);
             cudaFree(dev_out1);
-            if (ev_rank1_done) cudaEventDestroy(ev_rank1_done);
         }
+        cudaSetDevice(devices[1]);
+        if (ev_rank1_done) cudaEventDestroy(ev_rank1_done);
         if (dev_out0) {
             cudaSetDevice(devices[0]);
             cudaFree(dev_out0);
-            if (ev_in) cudaEventDestroy(ev_in);
         }
+        cudaSetDevice(devices[0]);
+        if (ev_in) cudaEventDestroy(ev_in);
     }
 
     void ensure_io(int batch, int seq) {
         const std::size_t tokens = static_cast<std::size_t>(batch) * static_cast<std::size_t>(seq);
         if (tokens <= io_capacity_tokens) return;
         const std::size_t bytes = tokens * static_cast<std::size_t>(ch.hc_hidden) * 2;
-        if (dev_in1) cudaFree(dev_in1);
-        if (dev_out0) cudaFree(dev_out0);
-        if (dev_out1) cudaFree(dev_out1);
+        if (dev_in1) {
+            cudaSetDevice(devices[1]);
+            cudaFree(dev_in1);
+            dev_in1 = nullptr;
+        }
+        if (dev_out1) {
+            cudaSetDevice(devices[1]);
+            cudaFree(dev_out1);
+            dev_out1 = nullptr;
+        }
+        if (dev_out0) {
+            cudaSetDevice(devices[0]);
+            cudaFree(dev_out0);
+            dev_out0 = nullptr;
+        }
         cuda_check(cudaSetDevice(devices[1]), "cudaSetDevice");
         cuda_check(cudaMalloc(&dev_in1, bytes), "dev_in1");
         cuda_check(cudaMalloc(&dev_out1, bytes), "dev_out1");
-        cuda_check(cudaSetDevice(devices[0]), "cudaSetDevice");
-        cuda_check(cudaMalloc(&dev_out0, bytes), "dev_out0");
+        if (!cfg.tensor_parallel) {
+            cuda_check(cudaSetDevice(devices[0]), "cudaSetDevice");
+            cuda_check(cudaMalloc(&dev_out0, bytes), "dev_out0");
+        }
         io_capacity_tokens = tokens;
     }
 };
@@ -389,7 +502,9 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
     const std::size_t bytes = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len) *
                               static_cast<std::size_t>(impl.ch.hc_hidden) * 2;
 
-    impl.ch.reset_calls();
+    if (!impl.cfg.tensor_parallel) {
+        impl.ch.reset_calls();
+    }
 
     cuda_check(cudaSetDevice(impl.devices[0]), "cudaSetDevice");
     // Replicate the input to rank 1; rank 1's stream waits on ev_in.
@@ -397,41 +512,54 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
                "input replicate");
     cuda_check(cudaEventRecord(impl.ev_in, impl.streams[0]), "record ev_in");
 
+    void* rank0_out = impl.cfg.tensor_parallel ? output_bf16 : impl.dev_out0;
+    impl.last_out0 = rank0_out;
+
+    auto dispatch = [&](int r, const Impl::WorkerTask& task) {
+        auto& w = impl.workers[static_cast<std::size_t>(r)];
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            w.work = task;
+            w.err = nullptr;
+            w.has_work = true;
+            w.busy = true;
+        }
+        w.cv_req.notify_one();
+    };
+    dispatch(0, Impl::WorkerTask{
+        input_bf16, rank0_out, batch_size, seq_len, &state.rank[0], false, false});
+    dispatch(1, Impl::WorkerTask{
+        impl.dev_in1, impl.dev_out1, batch_size, seq_len, &state.rank[1], true, !impl.cfg.tensor_parallel});
+
     std::exception_ptr err0, err1;
-    std::thread t0([&] {
-        try {
-            impl.exec[0]->forward(input_bf16, impl.dev_out0, batch_size, seq_len, state.rank[0], impl.streams[0]);
-        } catch (...) {
-            err0 = std::current_exception();
-            impl.ch.abort(err0);
-        }
-    });
-    std::thread t1([&] {
-        try {
-            cuda_check(cudaSetDevice(impl.devices[1]), "cudaSetDevice t1");
-            cuda_check(cudaStreamWaitEvent(impl.streams[1], impl.ev_in, 0), "wait ev_in");
-            impl.exec[1]->forward(impl.dev_in1, impl.dev_out1, batch_size, seq_len, state.rank[1], impl.streams[1]);
-            cuda_check(cudaEventRecord(impl.ev_rank1_done, impl.streams[1]), "record ev_rank1_done");
-        } catch (...) {
-            err1 = std::current_exception();
-            impl.ch.abort(err1);
-        }
-    });
-    t0.join();
-    t1.join();
-    impl.ch.rethrow_first_error();
+    for (int r = 0; r < 2; ++r) {
+        auto& w = impl.workers[static_cast<std::size_t>(r)];
+        std::unique_lock<std::mutex> lk(w.mu);
+        w.cv_done.wait(lk, [&] { return !w.busy; });
+        if (r == 0) err0 = w.err;
+        else err1 = w.err;
+    }
+    if (!impl.cfg.tensor_parallel) {
+        impl.ch.rethrow_first_error();
+    }
     if (err0) std::rethrow_exception(err0);
     if (err1) std::rethrow_exception(err1);
 
-    // Gather the coda output (always produced on rank 1: split <= core_end) back to devices[0].
-    cuda_check(cudaSetDevice(impl.devices[0]), "cudaSetDevice");
-    cuda_check(cudaStreamWaitEvent(impl.streams[0], impl.ev_rank1_done, 0), "wait rank1");
-    cuda_check(cudaMemcpyPeerAsync(output_bf16, impl.devices[0], impl.dev_out1, impl.devices[1], bytes, impl.streams[0]),
-               "output gather");
+    if (!impl.cfg.tensor_parallel) {
+        // Gather the coda output (always produced on rank 1: split <= core_end) back to devices[0].
+        cuda_check(cudaSetDevice(impl.devices[0]), "cudaSetDevice");
+        cuda_check(cudaStreamWaitEvent(impl.streams[0], impl.ev_rank1_done, 0), "wait rank1");
+        cuda_check(cudaMemcpyPeerAsync(output_bf16, impl.devices[0], impl.dev_out1, impl.devices[1], bytes, impl.streams[0]),
+                   "output gather");
+    }
 }
 
 cudaStream_t LoopedQwen4Tp2Executor::stream(int rank) const noexcept {
     return impl_->streams[static_cast<std::size_t>(rank)];
+}
+
+const void* LoopedQwen4Tp2Executor::rank_output_bf16(int rank) const noexcept {
+    return rank == 0 ? impl_->last_out0 : impl_->dev_out1;
 }
 
 const LoopedQwen4Schedule& LoopedQwen4Tp2Executor::schedule() const noexcept {
