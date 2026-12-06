@@ -198,6 +198,18 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
     stats_.cpu_pinned_workspace_bytes = workspace_->pinned_bytes();
 }
 
+HybridMoeExecutor::~HybridMoeExecutor() noexcept {
+    int previous_device = -1;
+    const bool have_previous = cudaGetDevice(&previous_device) == cudaSuccess;
+    const bool switched = have_previous && previous_device != device_ &&
+                          cudaSetDevice(device_) == cudaSuccess;
+    for (auto& entry : w8a8_moe_graphs_) {
+        if (entry.executable) (void)cudaGraphExecDestroy(entry.executable);
+    }
+    w8a8_moe_graphs_.clear();
+    if (switched) (void)cudaSetDevice(previous_device);
+}
+
 void HybridMoeExecutor::set_w4a16_expert(int expert_id, OwnedW4A16Expert expert) {
     if (expert_id < 0 || expert_id >= num_experts_) {
         throw std::out_of_range("set_w4a16_expert: expert_id out of range");
@@ -583,6 +595,105 @@ void HybridMoeExecutor::run_gpu_exl3_routed(const void* input_bf16,
         compute_stream);
 }
 
+void HybridMoeExecutor::run_gpu_w8a8_moe(const void* input_bf16,
+                                         const cuda::Exl3W8A8GpuExpertPtrs* experts,
+                                         const std::int32_t* topk_ids,
+                                         const float* topk_weights,
+                                         const cuda::Exl3W8A8MoeScratch& scratch,
+                                         void* output_bf16,
+                                         int num_tokens,
+                                         int topk,
+                                         int num_experts,
+                                         cudaStream_t compute_stream) {
+    auto execute = [&] {
+        cuda::exl3_w8a8_moe_forward(input_bf16, experts, topk_ids, topk_weights, scratch,
+                                    output_bf16, num_tokens, topk, num_experts,
+                                    hidden_dim_, inter_dim_, compute_stream);
+    };
+    if (num_tokens != 1) {
+        execute();
+        return;
+    }
+
+    const std::array<const void*, 16> pointers{
+        input_bf16,
+        experts,
+        topk_ids,
+        topk_weights,
+        output_bf16,
+        scratch.sorted_pairs,
+        scratch.tiles,
+        scratch.num_tiles,
+        scratch.activation_i8,
+        scratch.activation_scales,
+        scratch.gate_bf16,
+        scratch.up_bf16,
+        scratch.mid_bf16,
+        scratch.pair_out_bf16,
+        nullptr,
+        nullptr,
+    };
+
+    std::lock_guard lock(w8a8_moe_graph_mutex_);
+    for (const auto& entry : w8a8_moe_graphs_) {
+        if (entry.pointers == pointers && entry.stream == compute_stream &&
+            entry.topk == topk && entry.num_experts == num_experts &&
+            entry.hidden_dim == hidden_dim_ && entry.inter_dim == inter_dim_) {
+            cuda::cuda_check(cudaGraphLaunch(entry.executable, compute_stream),
+                             "cudaGraphLaunch(W8A8 MoE decode)");
+            return;
+        }
+    }
+
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(compute_stream, &capture_status) != cudaSuccess ||
+        capture_status != cudaStreamCaptureStatusNone ||
+        cudaStreamBeginCapture(compute_stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void)cudaGetLastError();
+        execute();
+        return;
+    }
+
+    cudaGraph_t graph = nullptr;
+    try {
+        execute();
+    } catch (...) {
+        (void)cudaStreamEndCapture(compute_stream, &graph);
+        if (graph) (void)cudaGraphDestroy(graph);
+        (void)cudaGetLastError();
+        execute();
+        return;
+    }
+
+    const cudaError_t capture_result = cudaStreamEndCapture(compute_stream, &graph);
+    if (capture_result != cudaSuccess || !graph) {
+        if (graph) (void)cudaGraphDestroy(graph);
+        (void)cudaGetLastError();
+        execute();
+        return;
+    }
+
+    cudaGraphExec_t executable = nullptr;
+    const cudaError_t instantiate_result = cudaGraphInstantiate(&executable, graph, 0);
+    (void)cudaGraphDestroy(graph);
+    if (instantiate_result != cudaSuccess || !executable) {
+        if (executable) (void)cudaGraphExecDestroy(executable);
+        (void)cudaGetLastError();
+        execute();
+        return;
+    }
+
+    constexpr std::size_t kMaxCachedGraphs = 8;
+    if (w8a8_moe_graphs_.size() == kMaxCachedGraphs) {
+        (void)cudaGraphExecDestroy(w8a8_moe_graphs_.front().executable);
+        w8a8_moe_graphs_.erase(w8a8_moe_graphs_.begin());
+    }
+    w8a8_moe_graphs_.push_back(W8A8MoeGraphEntry{
+        pointers, compute_stream, topk, num_experts, hidden_dim_, inter_dim_, executable});
+    cuda::cuda_check(cudaGraphLaunch(executable, compute_stream),
+                     "cudaGraphLaunch(W8A8 MoE decode capture)");
+}
+
 void HybridMoeExecutor::forward_routed_only(const void* input_bf16,
                                             const std::int32_t* d_local_topk_ids,
                                             const float* d_topk_weights_f32,
@@ -717,7 +828,7 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                 num_tokens,
                 compute_stream);
         } else if (has_gpu_w8a8_experts_) {
-            cuda::exl3_w8a8_moe_forward(
+            run_gpu_w8a8_moe(
                 input_bf16,
                 d_gpu_w8a8_table_.data_as<cuda::Exl3W8A8GpuExpertPtrs>(),
                 active_topk_ids,
@@ -727,8 +838,6 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                 num_tokens,
                 topk_,
                 num_experts_,
-                hidden_dim_,
-                inter_dim_,
                 compute_stream);
         } else {
             cuda::cuda_check(cudaMemsetAsync(d_routed_gpu_out_.data(), 0, hidden_bytes, compute_stream),
@@ -750,7 +859,7 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
             d_exl3_w8a8_shared_ids_i32_.data_as<std::int32_t>(),
             d_exl3_w8a8_shared_weights_f32_.data_as<float>(), num_tokens);
         cuda::cuda_check(cudaGetLastError(), "fill_shared_expert_routes_kernel");
-        cuda::exl3_w8a8_moe_forward(
+        run_gpu_w8a8_moe(
             input_bf16,
             d_shared_w8a8_table_.data_as<cuda::Exl3W8A8GpuExpertPtrs>(),
             d_exl3_w8a8_shared_ids_i32_.data_as<std::int32_t>(),
@@ -760,8 +869,6 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
             num_tokens,
             1,
             1,
-            hidden_dim_,
-            inter_dim_,
             compute_stream);
         run_shared_expert_gate(bf16_gemm, input_bf16, shared_params,
                                d_shared_gate_logit_, d_shared_in_f16_,

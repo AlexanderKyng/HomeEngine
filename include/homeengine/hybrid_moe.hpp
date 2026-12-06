@@ -10,8 +10,10 @@
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -263,6 +265,7 @@ public:
                       cuda::DeviceBufferPool& weight_pool,
                       cuda::DeviceBufferPool& scratch_pool,
                       std::shared_ptr<HybridMoeWorkspace> shared_workspace = {});
+    ~HybridMoeExecutor() noexcept;
 
     void set_w4a16_expert(int expert_id, OwnedW4A16Expert expert);
     void set_bf16_expert(int expert_id, OwnedBf16Expert expert);
@@ -364,6 +367,27 @@ public:
     [[nodiscard]] bool has_gpu_w8a8_experts() const noexcept { return has_gpu_w8a8_experts_; }
 
 private:
+    struct W8A8MoeGraphEntry {
+        std::array<const void*, 16> pointers{};
+        cudaStream_t stream = nullptr;
+        int topk = 0;
+        int num_experts = 0;
+        int hidden_dim = 0;
+        int inter_dim = 0;
+        cudaGraphExec_t executable = nullptr;
+    };
+
+    void run_gpu_w8a8_moe(const void* input_bf16,
+                          const cuda::Exl3W8A8GpuExpertPtrs* experts,
+                          const std::int32_t* topk_ids,
+                          const float* topk_weights,
+                          const cuda::Exl3W8A8MoeScratch& scratch,
+                          void* output_bf16,
+                          int num_tokens,
+                          int topk,
+                          int num_experts,
+                          cudaStream_t compute_stream);
+
     void run_gpu_exl3_routed(const void* input_bf16,
                              const std::int32_t* active_topk_ids,
                              const float* d_topk_weights_f32,
@@ -440,6 +464,9 @@ private:
     cuda::DeviceTensor d_exl3_lin_split_c_f32_;
     cuda::DeviceTensor d_shared_in_f16_;
     cuda::DeviceTensor d_shared_gate_logit_f16_;
+
+    std::mutex w8a8_moe_graph_mutex_;
+    std::vector<W8A8MoeGraphEntry> w8a8_moe_graphs_;
 
     // Pinned host buffers & transfer stream for CPU EXL3 coordination.
     cuda::CudaStream transfer_stream_;
