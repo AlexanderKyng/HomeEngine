@@ -36,10 +36,9 @@ constexpr int kQsaTcTargetCtas = 512;
 constexpr int kQsaTcHeadsPerKv = 8;
 constexpr int kQsaTcMmaRows = 16;
 constexpr std::size_t kQsaTcSharedBytes =
-    (16 * 256 + 2 * kQsaTcTileKeys * 256 + kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) *
+    (16 * 256 + kQsaTcTileKeys * 256 + kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) *
         sizeof(__nv_bfloat16) +
-    (4 * 16 * 16 + kQsaTcHeadsPerKv * kQsaTcTileKeys + kQsaTcHeadsPerKv * 256 +
-     6 * kQsaTcHeadsPerKv) *
+    (4 * 16 * 16 + kQsaTcHeadsPerKv * kQsaTcTileKeys + 6 * kQsaTcHeadsPerKv) *
         sizeof(float);
 #endif
 
@@ -1174,7 +1173,7 @@ __device__ void qsa_tc_process_tile_phase_a(__nv_bfloat16* q_shared,
 
 __device__ void qsa_tc_process_tile_phase_b(__nv_bfloat16* v_tile,
                                             __nv_bfloat16* probabilities,
-                                            float* output_state,
+                                            float (&out_reg)[4][4],
                                             float* tile_scratch,
                                             const float* state_mix,
                                             const float* tile_mix,
@@ -1188,31 +1187,35 @@ __device__ void qsa_tc_process_tile_phase_b(__nv_bfloat16* v_tile,
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> value_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> output_frag;
     wmma::load_matrix_sync(probability_frag, probabilities, 16);
-    for (int d0 = warp * 16; d0 < head_dim; d0 += 64) {
+    #pragma unroll
+    for (int d_it = 0; d_it < 4; ++d_it) {
+        const int d0 = warp * 16 + d_it * 64;
         wmma::fill_fragment(output_frag, 0.0f);
         wmma::load_matrix_sync(value_frag, v_tile + d0, head_dim);
         wmma::mma_sync(output_frag, probability_frag, value_frag, output_frag);
         wmma::store_matrix_sync(tile_scratch + warp * 256, output_frag, 16, wmma::mem_row_major);
         __syncwarp();
-        for (int i = lane; i < kQsaTcHeadsPerKv * 16; i += 32) {
-            const int head = i / 16;
-            const int d = d0 + (i & 15);
-            const int output_index = head * head_dim + d;
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int i = lane + sub * 32;
+            const int head = i >> 4;
             const float current = tile_scratch[warp * 256 + i];
-            output_state[output_index] = state_mix[head] * output_state[output_index] +
-                                         tile_mix[head] * current;
+            out_reg[d_it][sub] = state_mix[head] * out_reg[d_it][sub] +
+                                 tile_mix[head] * current;
         }
     }
     __syncthreads();
 }
 
-__global__ __launch_bounds__(128, 2)
+__global__ __launch_bounds__(128, 3)
 void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
+                                    const __nv_bfloat16* __restrict__ gate_states,
                                     const __nv_bfloat16* __restrict__ k_cache,
                                     const __nv_bfloat16* __restrict__ v_cache,
                                     const std::int32_t* __restrict__ selected_indices,
                                     const std::int32_t* __restrict__ selected_counts,
                                     float* __restrict__ partials,
+                                    __nv_bfloat16* __restrict__ attn_out,
                                     int seq_len,
                                     int max_seq_len,
                                     int max_selected,
@@ -1233,24 +1236,24 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     const int first_tile = split * tiles_per_split;
     const int split_start = first_tile * kQsaTcTileKeys;
     const int selected_count = selected_counts[row];
-    const int segment_tiles = max(0, min(tiles_per_split, total_key_tiles - first_tile));
+    const int selected_tiles = (selected_count + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
+    const int capped_tiles = min(total_key_tiles, selected_tiles);
+    const int segment_tiles = max(0, min(tiles_per_split, capped_tiles - first_tile));
 
     constexpr int q_elements = 16 * 256;
-    constexpr int k_buffer_elements = 2 * kQsaTcTileKeys * 256;
+    constexpr int k_buffer_elements = kQsaTcTileKeys * 256;
     constexpr int v_buffer_elements = kQsaTcTileKeys * 256;
     constexpr int tile_scratch_elements = 4 * 16 * 16;
     constexpr int logits_elements = kQsaTcHeadsPerKv * kQsaTcTileKeys;
     constexpr int probabilities_elements = 16 * kQsaTcTileKeys;
-    constexpr int output_state_elements = kQsaTcHeadsPerKv * 256;
 
     auto* q_shared = reinterpret_cast<__nv_bfloat16*>(storage);
-    auto* k_buffers = q_shared + q_elements;
-    auto* v_buffer = k_buffers + k_buffer_elements;
+    auto* k_buffer = q_shared + q_elements;
+    auto* v_buffer = k_buffer + k_buffer_elements;
     auto* tile_scratch = reinterpret_cast<float*>(v_buffer + v_buffer_elements);
     auto* logits = tile_scratch + tile_scratch_elements;
     auto* probabilities = reinterpret_cast<__nv_bfloat16*>(logits + logits_elements);
-    auto* output_state = reinterpret_cast<float*>(probabilities + probabilities_elements);
-    auto* state_max = output_state + output_state_elements;
+    auto* state_max = reinterpret_cast<float*>(probabilities + probabilities_elements);
     auto* state_sum = state_max + kQsaTcHeadsPerKv;
     auto* tile_max = state_sum + kQsaTcHeadsPerKv;
     auto* tile_sum = tile_max + kQsaTcHeadsPerKv;
@@ -1258,8 +1261,9 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     auto* tile_mix = state_mix + kQsaTcHeadsPerKv;
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     for (int i = tid; i < probabilities_elements; i += blockDim.x) probabilities[i] = __float2bfloat16(0.0f);
-    for (int i = tid; i < output_state_elements; i += blockDim.x) output_state[i] = 0.0f;
     if (tid < kQsaTcHeadsPerKv) {
         state_max[tid] = -INFINITY;
         state_sum[tid] = 0.0f;
@@ -1269,7 +1273,15 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
         tile_mix[tid] = 0.0f;
     }
 
-    int current_buffer = 0;
+    float out_reg[4][4];
+    #pragma unroll
+    for (int d_it = 0; d_it < 4; ++d_it) {
+        out_reg[d_it][0] = 0.0f;
+        out_reg[d_it][1] = 0.0f;
+        out_reg[d_it][2] = 0.0f;
+        out_reg[d_it][3] = 0.0f;
+    }
+
     const std::size_t q_base =
         (static_cast<std::size_t>(row) * num_q_heads + kv_head * kQsaTcHeadsPerKv) * head_dim;
     for (int i = tid; i < kQsaTcMmaRows * head_dim; i += blockDim.x) {
@@ -1280,7 +1292,7 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
             : __float2bfloat16(0.0f);
     }
     if (segment_tiles > 0) {
-        qsa_tc_stage_kv_matrix(selected_indices, k_cache, k_buffers,
+        qsa_tc_stage_kv_matrix(selected_indices, k_cache, k_buffer,
                                row, batch, kv_head, split_start,
                                selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
         qsa_cp_async_wait<0>();
@@ -1288,47 +1300,66 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     __syncthreads();
 
     for (int tile = 0; tile < segment_tiles; ++tile) {
-        const int next_tile = tile + 1;
-        const bool has_next = next_tile < segment_tiles;
-        const int next_buffer = current_buffer ^ 1;
+        const bool has_next = (tile + 1) < segment_tiles;
         qsa_tc_stage_kv_matrix(selected_indices, v_cache, v_buffer,
                                row, batch, kv_head, split_start + tile * kQsaTcTileKeys,
                                selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
-        if (has_next) {
-            qsa_tc_stage_kv_matrix(selected_indices, k_cache,
-                                   k_buffers + next_buffer * kQsaTcTileKeys * head_dim,
-                                   row, batch, kv_head, split_start + next_tile * kQsaTcTileKeys,
-                                   selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
-        }
         qsa_tc_process_tile_phase_a(q_shared,
-                                    k_buffers + current_buffer * kQsaTcTileKeys * head_dim,
+                                    k_buffer,
                                     tile_scratch, logits, probabilities,
                                     state_max, state_sum, tile_max, tile_sum, state_mix, tile_mix,
                                     split_start + tile * kQsaTcTileKeys,
                                     selected_count, head_dim);
-        if (has_next) {
-            qsa_cp_async_wait<1>();
-        } else {
-            qsa_cp_async_wait<0>();
-        }
+        qsa_cp_async_wait<0>();
         __syncthreads();
-        qsa_tc_process_tile_phase_b(v_buffer, probabilities, output_state, tile_scratch,
+        if (has_next) {
+            qsa_tc_stage_kv_matrix(selected_indices, k_cache, k_buffer,
+                                   row, batch, kv_head, split_start + (tile + 1) * kQsaTcTileKeys,
+                                   selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
+        }
+        qsa_tc_process_tile_phase_b(v_buffer, probabilities, out_reg, tile_scratch,
                                     state_mix, tile_mix, head_dim);
         if (has_next) {
             qsa_cp_async_wait<0>();
             __syncthreads();
-            current_buffer = next_buffer;
         }
     }
 
+    if (num_splits == 1) {
+        #pragma unroll
+        for (int d_it = 0; d_it < 4; ++d_it) {
+            const int d0 = warp * 16 + d_it * 64;
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int i = lane + sub * 32;
+                const int head = i >> 4;
+                const int d = d0 + (i & 15);
+                const int q_head = kv_head * kQsaTcHeadsPerKv + head;
+                const std::size_t q_off =
+                    (static_cast<std::size_t>(row) * num_q_heads + q_head) * head_dim + d;
+                const float out_bf = __bfloat162float(__float2bfloat16(out_reg[d_it][sub]));
+                const float gate_f = __bfloat162float(gate_states[q_off]);
+                const float sig_bf = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-gate_f))));
+                attn_out[q_off] = __float2bfloat16(out_bf * sig_bf);
+            }
+        }
+        return;
+    }
+
     const std::size_t partial_stride = static_cast<std::size_t>(head_dim) + 2;
-    for (int i = tid; i < output_state_elements; i += blockDim.x) {
-        const int head = i / head_dim;
-        const int d = i - head * head_dim;
-        const int q_head = kv_head * kQsaTcHeadsPerKv + head;
-        const std::size_t offset =
-            ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
-        partials[offset + 2 + d] = output_state[i];
+    #pragma unroll
+    for (int d_it = 0; d_it < 4; ++d_it) {
+        const int d0 = warp * 16 + d_it * 64;
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int i = lane + sub * 32;
+            const int head = i >> 4;
+            const int d = d0 + (i & 15);
+            const int q_head = kv_head * kQsaTcHeadsPerKv + head;
+            const std::size_t offset =
+                ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+            partials[offset + 2 + d] = out_reg[d_it][sub];
+        }
     }
     if (tid < kQsaTcHeadsPerKv) {
         const int q_head = kv_head * kQsaTcHeadsPerKv + tid;
@@ -2235,11 +2266,13 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                               static_cast<unsigned int>(batch_size * num_kv_heads));
         qsa_sparse_gqa_tc_split_kernel<<<split_grid, 128, kQsaTcSharedBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(q_bf16),
+            static_cast<const __nv_bfloat16*>(gate_bf16),
             static_cast<const __nv_bfloat16*>(k_cache_bf16),
             static_cast<const __nv_bfloat16*>(v_cache_bf16),
             selected_indices_i32,
             selected_counts_i32,
             static_cast<float*>(tc_partial_workspace),
+            static_cast<__nv_bfloat16*>(attn_out_bf16),
             seq_len,
             max_seq_len,
             max_selected,
@@ -2251,17 +2284,19 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
             head_dim);
         cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_tc_split_kernel");
 
-        const dim3 reduce_grid(static_cast<unsigned int>(num_q_heads),
-                               static_cast<unsigned int>(rows));
-        qsa_sparse_gqa_tc_reduce_kernel<<<reduce_grid, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(gate_bf16),
-            static_cast<const float*>(tc_partial_workspace),
-            static_cast<__nv_bfloat16*>(attn_out_bf16),
-            rows,
-            num_splits,
-            num_q_heads,
-            head_dim);
-        cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_tc_reduce_kernel");
+        if (num_splits > 1) {
+            const dim3 reduce_grid(static_cast<unsigned int>(num_q_heads),
+                                   static_cast<unsigned int>(rows));
+            qsa_sparse_gqa_tc_reduce_kernel<<<reduce_grid, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate_bf16),
+                static_cast<const float*>(tc_partial_workspace),
+                static_cast<__nv_bfloat16*>(attn_out_bf16),
+                rows,
+                num_splits,
+                num_q_heads,
+                head_dim);
+            cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_tc_reduce_kernel");
+        }
         used_tensor_cores = true;
     }
 #else

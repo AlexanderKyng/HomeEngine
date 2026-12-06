@@ -2806,42 +2806,50 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
     constexpr int kWarps = kThreads / 32;
     const int sorted_row = static_cast<int>(blockIdx.x);
     if (sorted_row >= total_pairs) return;
+    const int tid = static_cast<int>(threadIdx.x);
 
-    const int tile_count = *num_tiles;
-    Exl3MoeTile tile{};
-    bool found_tile = false;
-    int lo = 0;
-    int hi = tile_count;
-    while (lo < hi) {
-        const int mid_idx = (lo + hi) >> 1;
-        const Exl3MoeTile candidate = tiles[mid_idx];
-        if (sorted_row < candidate.sorted_start) {
-            hi = mid_idx;
-        } else if (sorted_row < candidate.sorted_start + candidate.len) {
-            tile = candidate;
-            found_tile = true;
-            break;
-        } else {
-            lo = mid_idx + 1;
+    __shared__ int sh_exp_id;
+    __shared__ int sh_pair;
+    if (tid == 0) {
+        const int tile_count = *num_tiles;
+        Exl3MoeTile tile{};
+        bool found_tile = false;
+        int lo = 0;
+        int hi = tile_count;
+        while (lo < hi) {
+            const int mid_idx = (lo + hi) >> 1;
+            const Exl3MoeTile candidate = tiles[mid_idx];
+            if (sorted_row < candidate.sorted_start) {
+                hi = mid_idx;
+            } else if (sorted_row < candidate.sorted_start + candidate.len) {
+                tile = candidate;
+                found_tile = true;
+                break;
+            } else {
+                lo = mid_idx + 1;
+            }
         }
+        sh_exp_id = found_tile ? tile.exp_id : -1;
+        sh_pair = found_tile ? sorted_pairs[sorted_row] : 0;
     }
-    if (!found_tile) return;
+    __syncthreads();
+    const int exp_id = sh_exp_id;
+    if (exp_id < 0) return;
 
-    const int pair = sorted_pairs[sorted_row];
-    const Exl3W8A8GpuPtrs* proj = projection == 2 ? &experts[tile.exp_id].down
-        : (projection == 1 ? &experts[tile.exp_id].up : &experts[tile.exp_id].gate);
+    const int pair = sh_pair;
+    const Exl3W8A8GpuPtrs* proj = projection == 2 ? &experts[exp_id].down
+        : (projection == 1 ? &experts[exp_id].up : &experts[exp_id].gate);
     const __nv_bfloat16* input = projection == 2
         ? mid_bf16 + static_cast<std::size_t>(pair) * k
         : input_bf16 + static_cast<std::size_t>(pair / topk) * k;
     const auto* suh = static_cast<const __half*>(proj->suh_f16);
-    const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
     const int n_blocks = k / 128;
     const std::size_t row_off = static_cast<std::size_t>(sorted_row) * k;
 
     __shared__ float warp_maxima[kWarps];
-    __shared__ float row_scale;
+    __shared__ float inv_row_scale;
     float4 cached[kMaxCachedBlocks > 0 ? kMaxCachedBlocks : 1];
     float local_max = 0.0f;
 
@@ -2887,14 +2895,16 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
             max_value = fmaxf(max_value, __shfl_down_sync(0xffffffffu, max_value, offset));
         }
         if (tid == 0) {
-            row_scale = max_value > 0.0f ? max_value / 127.0f : 1.0f;
-            activation_scales[sorted_row] = row_scale;
+            const float rs = max_value > 0.0f ? max_value / 127.0f : 1.0f;
+            activation_scales[sorted_row] = rs;
+            inv_row_scale = 1.0f / rs;
         }
     }
     __syncthreads();
 
+    const float inv_rs = inv_row_scale;
     auto quantize = [&](float value) {
-        const int q = __float2int_rn(value / row_scale);
+        const int q = __float2int_rn(value * inv_rs);
         return static_cast<std::int8_t>(max(-127, min(127, q)));
     };
     if constexpr (kMaxCachedBlocks > 0) {
@@ -2925,7 +2935,7 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
 }
 
 template <bool kFuseDownSvh, int kBn>
-__global__ __launch_bounds__(128, kFuseDownSvh ? 3 : 4)
+__global__ __launch_bounds__(128, 3)
 void exl3_w8a8_moe_imma_m16n8k32_kernel(
     const std::int8_t* __restrict__ activation_i8,
     const float* __restrict__ activation_scales,
@@ -2979,9 +2989,10 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
     const std::int8_t* a = activation_i8 + static_cast<std::size_t>(group_start) * k;
     const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_base) * k;
 
+    constexpr int kStages = (kBn == 64) ? 3 : 2;
     struct alignas(16) MoeImmaSmem {
-        std::int8_t a[2][kBm * kSaStride];
-        std::int8_t b[2][kBn * kSbStride];
+        std::int8_t a[kStages][kBm * kSaStride];
+        std::int8_t b[kStages][kBn * kSbStride];
     };
     struct alignas(16) MoeImmaEpilogueSmem {
         float warp_rows[4][8][132];
@@ -3038,15 +3049,30 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
         acc[nt][3] = 0;
     }
 
-    stage_k_block(0, 0);
-    asm volatile("cp.async.wait_group 0;");
+    const int preload = min(kStages - 1, num_k_blocks);
+    for (int p = 0; p < preload; ++p) {
+        stage_k_block(p, p * kBk);
+    }
+    if (preload > 1) {
+        if constexpr (kStages == 3) {
+            if (preload == 2) {
+                asm volatile("cp.async.wait_group 1;");
+            } else {
+                asm volatile("cp.async.wait_group 0;");
+            }
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
+    } else {
+        asm volatile("cp.async.wait_group 0;");
+    }
     __syncthreads();
 
     for (int kb = 0; kb < num_k_blocks; ++kb) {
-        const int cur = kb & 1;
-        const int nxt = cur ^ 1;
-        if (kb + 1 < num_k_blocks) {
-            stage_k_block(nxt, (kb + 1) * kBk);
+        const int cur = kb % kStages;
+        const int prefetch_kb = kb + preload;
+        if (prefetch_kb < num_k_blocks) {
+            stage_k_block(prefetch_kb % kStages, prefetch_kb * kBk);
         }
 
         if (warp_m < group_len) {
@@ -3077,7 +3103,15 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
         }
 
         if (kb + 1 < num_k_blocks) {
-            asm volatile("cp.async.wait_group 0;");
+            if constexpr (kStages == 3) {
+                if (kb + 2 < num_k_blocks && prefetch_kb < num_k_blocks) {
+                    asm volatile("cp.async.wait_group 1;");
+                } else {
+                    asm volatile("cp.async.wait_group 0;");
+                }
+            } else {
+                asm volatile("cp.async.wait_group 0;");
+            }
             __syncthreads();
         }
     }
@@ -3100,6 +3134,13 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
             const float s2 = __half2float(sv[2]);
             const float s3 = __half2float(sv[3]);
 
+            float2 ws_pair[kNt];
+            #pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+                const int col0 = n_base + nt * 8 + (lane_id & 3) * 2;
+                ws_pair[nt] = *reinterpret_cast<const float2*>(&proj->weight_scales_n_f32[col0]);
+            }
+
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const bool valid_h = (half == 0) ? valid0 : valid1;
@@ -3107,16 +3148,13 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
                 #pragma unroll
                 for (int nt = 0; nt < kNt; ++nt) {
                     const int local_col0 = nt * 8 + (lane_id & 3) * 2;
-                    const int col0 = n_base + local_col0;
-                    const float ws0 = proj->weight_scales_n_f32[col0];
-                    const float ws1 = proj->weight_scales_n_f32[col0 + 1];
                     if (valid_h) {
                         const int a0 = (half == 0) ? acc[nt][0] : acc[nt][2];
                         const int a1 = (half == 0) ? acc[nt][1] : acc[nt][3];
                         smem_u.epilogue.warp_rows[warp_id][group_id][local_col0] =
-                            exl3_round_bf16(static_cast<float>(a0) * act_h * ws0);
+                            exl3_round_bf16(static_cast<float>(a0) * act_h * ws_pair[nt].x);
                         smem_u.epilogue.warp_rows[warp_id][group_id][local_col0 + 1] =
-                            exl3_round_bf16(static_cast<float>(a1) * act_h * ws1);
+                            exl3_round_bf16(static_cast<float>(a1) * act_h * ws_pair[nt].y);
                     }
                 }
                 __syncwarp();

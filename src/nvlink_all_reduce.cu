@@ -329,6 +329,73 @@ __global__ void all_gather_kernel(const __nv_bfloat16* __restrict__ input,
     }
 }
 
+__global__ __launch_bounds__(256)
+void nvlink_bulk_push_kernel(const __nv_bfloat16* __restrict__ input,
+                             uint4* __restrict__ peer_mailbox,
+                             std::uint32_t* __restrict__ local_ctrl,
+                             std::uint32_t* __restrict__ peer_ctrl,
+                             std::size_t total_u4,
+                             std::size_t buf_stride_u4) {
+    const std::uint32_t seq = local_ctrl[1] + 1u;
+    uint4* dst = peer_mailbox + static_cast<std::size_t>(seq & 1u) * buf_stride_u4;
+    const auto* src = reinterpret_cast<const uint4*>(input);
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = tid; i < total_u4; i += stride) {
+        dst[i] = src[i];
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (threadIdx.x == 0) {
+        if (atomicAdd(&local_ctrl[0], 1u) == gridDim.x - 1u) {
+            local_ctrl[0] = 0u;
+            publish_sequence(&peer_ctrl[2u + (seq & 1u)], seq);
+        }
+    }
+}
+
+__global__ __launch_bounds__(32)
+void nvlink_bulk_wait_kernel(std::uint32_t* __restrict__ local_ctrl) {
+    if (threadIdx.x == 0) {
+        const std::uint32_t seq = local_ctrl[1] + 1u;
+        while (load_sequence(&local_ctrl[2u + (seq & 1u)]) != seq) {
+        }
+        local_ctrl[1] = seq;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void nvlink_bulk_sum_kernel(const __nv_bfloat16* __restrict__ input,
+                            __nv_bfloat16* __restrict__ output,
+                            const uint4* __restrict__ local_mailbox,
+                            const std::uint32_t* __restrict__ local_ctrl,
+                            std::size_t total_u4,
+                            std::size_t buf_stride_u4,
+                            int rank) {
+    const std::uint32_t seq = local_ctrl[1];
+    const uint4* peer = local_mailbox + static_cast<std::size_t>(seq & 1u) * buf_stride_u4;
+    const auto* own = reinterpret_cast<const uint4*>(input);
+    auto* out = reinterpret_cast<uint4*>(output);
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = tid; i < total_u4; i += stride) {
+        const uint4 a = own[i];
+        const uint4 b = peer[i];
+        uint4 r;
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+        const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+        auto* r2 = reinterpret_cast<__nv_bfloat162*>(&r);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 fa = __bfloat1622float2(a2[j]);
+            const float2 fb = __bfloat1622float2(b2[j]);
+            r2[j] = (rank == 0) ? __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y)
+                                : __floats2bfloat162_rn(fb.x + fa.x, fb.y + fa.y);
+        }
+        out[i] = r;
+    }
+}
+
 void enable_peer_access(int device, int peer) {
     DeviceGuard guard(device);
     const cudaError_t status = cudaDeviceEnablePeerAccess(peer, 0);
@@ -344,9 +411,11 @@ void enable_peer_access(int device, int peer) {
 struct NvlinkAllReduceBf16::Impl {
     std::array<int, 2> devices{};
     int max_concurrent_blocks = 64;
+    int sm_count = 64;
     std::array<std::unique_ptr<DeviceBufferPool>, 2> pools;
     std::array<BufferLease, 2> mailboxes;
     std::array<BufferLease, 2> sequences;
+    std::array<BufferLease, 2> bulk_ctrls;
     std::size_t sequence_bytes = 0;
 
     ~Impl() {
@@ -387,6 +456,7 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
     cuda_check(cudaDeviceGetAttribute(&sm1, cudaDevAttrMultiProcessorCount, config_.devices[1]),
                "query SM count for AllReduce rank 1");
     impl_->max_concurrent_blocks = std::max(1, std::min({sm0, sm1, 64}));
+    impl_->sm_count = std::max(1, std::min(sm0, sm1));
 
     const int max_payload = std::max(config_.hidden_size, config_.max_shard_elements);
     const std::size_t packets_per_token =
@@ -398,16 +468,22 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
         throw std::overflow_error("AllReduce mailbox size overflows size_t");
     const std::size_t mailbox_bytes = packets * sizeof(Packet);
     impl_->sequence_bytes = static_cast<std::size_t>(config_.max_tokens) * sizeof(std::uint32_t);
+    constexpr std::size_t kBulkCtrlBytes = 4 * sizeof(std::uint32_t);
     for (int rank = 0; rank < 2; ++rank) {
         impl_->pools[static_cast<std::size_t>(rank)] = std::make_unique<DeviceBufferPool>(
-            config_.devices[static_cast<std::size_t>(rank)], std::vector<std::size_t>{mailbox_bytes, impl_->sequence_bytes});
+            config_.devices[static_cast<std::size_t>(rank)],
+            std::vector<std::size_t>{mailbox_bytes, impl_->sequence_bytes, kBulkCtrlBytes});
         impl_->mailboxes[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(mailbox_bytes);
         impl_->sequences[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(impl_->sequence_bytes);
+        impl_->bulk_ctrls[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(kBulkCtrlBytes);
         DeviceGuard guard(config_.devices[static_cast<std::size_t>(rank)]);
         cuda_check(cudaMemset(impl_->sequences[static_cast<std::size_t>(rank)].data(), 0, impl_->sequence_bytes),
                    "initialize AllReduce graph sequence counters");
+        cuda_check(cudaMemset(impl_->bulk_ctrls[static_cast<std::size_t>(rank)].data(), 0, kBulkCtrlBytes),
+                   "initialize AllReduce bulk control counters");
     }
 }
 
@@ -441,6 +517,29 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
     DeviceGuard guard(device);
     auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
     auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
+    if (tokens > 16 && !residual && !norm_weight && !pre_norm_output) {
+        const std::size_t total_u4 =
+            static_cast<std::size_t>(tokens) * static_cast<std::size_t>(config_.hidden_size >> 3);
+        const std::size_t buf_stride_u4 =
+            static_cast<std::size_t>(config_.max_tokens) * static_cast<std::size_t>(slot_stride_u4);
+        const int max_grid = impl_->sm_count * 3;
+        const int grid_bulk = static_cast<int>(
+            std::min<std::size_t>(static_cast<std::size_t>(max_grid), (total_u4 + 255) / 256));
+        auto* local_ctrl = static_cast<std::uint32_t*>(impl_->bulk_ctrls[static_cast<std::size_t>(rank)].data());
+        auto* peer_ctrl = static_cast<std::uint32_t*>(impl_->bulk_ctrls[static_cast<std::size_t>(peer_rank)].data());
+        nvlink_bulk_push_kernel<<<grid_bulk, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(input),
+            peer_mailbox, local_ctrl, peer_ctrl, total_u4, buf_stride_u4);
+        cuda_check(cudaGetLastError(), "nvlink_bulk_push_kernel");
+        nvlink_bulk_wait_kernel<<<1, 32, 0, stream>>>(local_ctrl);
+        cuda_check(cudaGetLastError(), "nvlink_bulk_wait_kernel");
+        nvlink_bulk_sum_kernel<<<grid_bulk, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(input),
+            static_cast<__nv_bfloat16*>(output),
+            local_mailbox, local_ctrl, total_u4, buf_stride_u4, rank);
+        cuda_check(cudaGetLastError(), "nvlink_bulk_sum_kernel");
+        return;
+    }
     const int grid = std::min(tokens, impl_->max_concurrent_blocks);
     all_reduce_kernel<<<grid, config_.block_threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(input),
