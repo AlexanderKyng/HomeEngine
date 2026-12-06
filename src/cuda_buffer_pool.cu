@@ -197,7 +197,9 @@ void BufferLease::wait_for_uses_on(cudaStream_t stream) {
     std::lock_guard lock(state_->mutex);
     auto& block = state_->blocks[index_];
     for (const auto& use : block.stream_uses) {
-        if (use.recorded) {
+        // A stream is already ordered with itself. Waiting on its own most
+        // recently recorded event adds host overhead without adding a dependency.
+        if (use.recorded && use.stream != stream) {
             check_cuda(cudaStreamWaitEvent(stream, use.completion, 0),
                        "cudaStreamWaitEvent(buffer use)");
         }
