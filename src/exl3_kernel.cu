@@ -2693,24 +2693,35 @@ void exl3_w8a8_moe_imma_kernel(
     }
     __syncthreads();
     const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_tile * 16) * k;
+    constexpr int kWmmaTileElements = 16 * 16;
+    constexpr int kWarpsPerBlock = 4;
+    const int warp_id = static_cast<int>(threadIdx.x) / warpSize;
+    const int k_tiles = k / 16;
+    const int k_tiles_per_warp = (k_tiles + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const int warp_k_begin = warp_id * k_tiles_per_warp * 16;
+    const int warp_k_end = min(k, warp_k_begin + k_tiles_per_warp * 16);
     wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> a_frag;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag;
     wmma::fill_fragment(c_frag, 0);
-    for (int kk = 0; kk < k; kk += 16) {
+    for (int kk = warp_k_begin; kk < warp_k_end; kk += 16) {
         wmma::load_matrix_sync(a_frag, a_shared + kk, k);
         wmma::load_matrix_sync(b_frag, b + kk, k);
         wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
     }
-    __shared__ int accum[16 * 16];
-    wmma::store_matrix_sync(accum, c_frag, 16, wmma::mem_row_major);
+    __shared__ int accum[kWarpsPerBlock * kWmmaTileElements];
+    wmma::store_matrix_sync(accum + warp_id * kWmmaTileElements, c_frag, 16, wmma::mem_row_major);
     __syncthreads();
-    for (int idx = static_cast<int>(threadIdx.x); idx < 16 * 16; idx += 128) {
+    for (int idx = static_cast<int>(threadIdx.x); idx < kWmmaTileElements; idx += blockDim.x) {
         const int row = idx / 16;
         const int col = n_tile * 16 + idx % 16;
         if (row < tile.len && col < n) {
             const int pair = sorted_pairs[tile.sorted_start + row];
-            const float value = static_cast<float>(accum[idx]) * activation_scales[tile.sorted_start + row] *
+            int accum_i32 = 0;
+            for (int warp = 0; warp < kWarpsPerBlock; ++warp) {
+                accum_i32 += accum[warp * kWmmaTileElements + idx];
+            }
+            const float value = static_cast<float>(accum_i32) * activation_scales[tile.sorted_start + row] *
                                 proj->weight_scales_n_f32[col];
             output[static_cast<std::size_t>(pair) * n + col] = __float2bfloat16_rn(value);
         }
