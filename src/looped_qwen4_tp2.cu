@@ -24,6 +24,21 @@ void cuda_check(cudaError_t status, const char* op) {
                                  cudaGetErrorString(status));
 }
 
+class CudaDeviceRestore {
+public:
+    CudaDeviceRestore() {
+        cuda_check(cudaGetDevice(&previous_), "cudaGetDevice before slot allocation");
+    }
+    ~CudaDeviceRestore() {
+        if (previous_ >= 0) (void)cudaSetDevice(previous_);
+    }
+    CudaDeviceRestore(const CudaDeviceRestore&) = delete;
+    CudaDeviceRestore& operator=(const CudaDeviceRestore&) = delete;
+
+private:
+    int previous_ = -1;
+};
+
 void enable_peer_access(int from, int to) {
     int can = 0;
     cuda_check(cudaDeviceCanAccessPeer(&can, to, from), "cudaDeviceCanAccessPeer");
@@ -55,9 +70,17 @@ struct Tp2Channel {
     std::size_t max_tokens = 0;
     std::deque<Slot> slots;
     std::array<std::atomic<int>, 2> calls{0, 0};
+    std::atomic<bool> aborted{false};
     std::mutex mu;
+    std::mutex error_mu;
+    std::exception_ptr first_error;
 
     void reset_calls() {
+        aborted.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(error_mu);
+            first_error = nullptr;
+        }
         calls[0].store(0, std::memory_order_relaxed);
         calls[1].store(0, std::memory_order_relaxed);
         for (auto& s : slots) {
@@ -68,22 +91,45 @@ struct Tp2Channel {
         }
     }
 
+    void abort(std::exception_ptr error) noexcept {
+        const bool first = !aborted.exchange(true, std::memory_order_acq_rel);
+        if (first) {
+            std::lock_guard<std::mutex> lock(error_mu);
+            first_error = std::move(error);
+        }
+    }
+
+    void rethrow_first_error() {
+        std::exception_ptr error;
+        {
+            std::lock_guard<std::mutex> lock(error_mu);
+            error = first_error;
+        }
+        if (error) std::rethrow_exception(error);
+    }
+
     int next_call(int rank) { return calls[static_cast<std::size_t>(rank)].fetch_add(1, std::memory_order_relaxed); }
 
     // Lazily allocates both ranks' rendezvous buffers and events for slot k.
     void ensure(std::size_t k) {
+        if (aborted.load(std::memory_order_acquire))
+            throw std::runtime_error("looped_qwen4_tp2: peer rank aborted forward");
         std::lock_guard<std::mutex> lock(mu);
         if (k >= slots.size()) slots.resize(k + 1);
         Slot& s = slots[k];
         if (s.allocated) return;
+        CudaDeviceRestore restore_device;
         const std::size_t bytes = max_tokens * static_cast<std::size_t>(hc_hidden) * 2;
         for (int r = 0; r < 2; ++r) {
             cuda_check(cudaSetDevice(devices[static_cast<std::size_t>(r)]), "cudaSetDevice");
-            cuda_check(cudaMalloc(&s.buf[static_cast<std::size_t>(r)], bytes), "slot buffer");
-            cuda_check(cudaEventCreateWithFlags(&s.push_ev[static_cast<std::size_t>(r)], cudaEventDisableTiming),
-                       "push event");
-            cuda_check(cudaEventCreateWithFlags(&s.pull_ev[static_cast<std::size_t>(r)], cudaEventDisableTiming),
-                       "pull event");
+            if (!s.buf[static_cast<std::size_t>(r)])
+                cuda_check(cudaMalloc(&s.buf[static_cast<std::size_t>(r)], bytes), "slot buffer");
+            if (!s.push_ev[static_cast<std::size_t>(r)])
+                cuda_check(cudaEventCreateWithFlags(&s.push_ev[static_cast<std::size_t>(r)], cudaEventDisableTiming),
+                           "push event");
+            if (!s.pull_ev[static_cast<std::size_t>(r)])
+                cuda_check(cudaEventCreateWithFlags(&s.pull_ev[static_cast<std::size_t>(r)], cudaEventDisableTiming),
+                           "pull event");
         }
         s.allocated = true;
     }
@@ -116,8 +162,11 @@ public:
 
         // The peer's proxy has already enqueued (and flagged) the input copy into
         // our slot buffer; wait for it on this stream, then compute locally.
-        while (!slot.push_done[static_cast<std::size_t>(peer)].load(std::memory_order_acquire))
+        while (!slot.push_done[static_cast<std::size_t>(peer)].load(std::memory_order_acquire) &&
+               !ch_->aborted.load(std::memory_order_acquire))
             std::this_thread::yield();
+        if (ch_->aborted.load(std::memory_order_acquire))
+            throw std::runtime_error("looped_qwen4_tp2: peer rank aborted while waiting for input");
         cuda_check(cudaStreamWaitEvent(stream, slot.push_ev[static_cast<std::size_t>(peer)], 0), "wait push");
         local_->forward(state_id, slot.buf[static_cast<std::size_t>(rank_)], out, batch, seq, stream);
 
@@ -165,8 +214,11 @@ public:
         cuda_check(cudaEventRecord(slot.push_ev[static_cast<std::size_t>(rank_)], stream), "record push");
         slot.push_done[static_cast<std::size_t>(rank_)].store(true, std::memory_order_release);
 
-        while (!slot.pull_done[static_cast<std::size_t>(peer)].load(std::memory_order_acquire))
+        while (!slot.pull_done[static_cast<std::size_t>(peer)].load(std::memory_order_acquire) &&
+               !ch_->aborted.load(std::memory_order_acquire))
             std::this_thread::yield();
+        if (ch_->aborted.load(std::memory_order_acquire))
+            throw std::runtime_error("looped_qwen4_tp2: peer rank aborted while waiting for output");
         cuda_check(cudaStreamWaitEvent(stream, slot.pull_ev[static_cast<std::size_t>(peer)], 0), "wait pull");
         cuda_check(cudaMemcpyAsync(out, slot.buf[static_cast<std::size_t>(rank_)], bytes, cudaMemcpyDeviceToDevice, stream),
                    "gather output");
@@ -349,7 +401,10 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
     std::thread t0([&] {
         try {
             impl.exec[0]->forward(input_bf16, impl.dev_out0, batch_size, seq_len, state.rank[0], impl.streams[0]);
-        } catch (...) { err0 = std::current_exception(); }
+        } catch (...) {
+            err0 = std::current_exception();
+            impl.ch.abort(err0);
+        }
     });
     std::thread t1([&] {
         try {
@@ -357,10 +412,14 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
             cuda_check(cudaStreamWaitEvent(impl.streams[1], impl.ev_in, 0), "wait ev_in");
             impl.exec[1]->forward(impl.dev_in1, impl.dev_out1, batch_size, seq_len, state.rank[1], impl.streams[1]);
             cuda_check(cudaEventRecord(impl.ev_rank1_done, impl.streams[1]), "record ev_rank1_done");
-        } catch (...) { err1 = std::current_exception(); }
+        } catch (...) {
+            err1 = std::current_exception();
+            impl.ch.abort(err1);
+        }
     });
     t0.join();
     t1.join();
+    impl.ch.rethrow_first_error();
     if (err0) std::rethrow_exception(err0);
     if (err1) std::rethrow_exception(err1);
 
