@@ -245,8 +245,10 @@ int main() {
         }
         if (cuda::gdn_wy_v4_shape_supported(1, 1, 8, 24, 128) ||
             cuda::gdn_wy_v4_shape_supported(1, 63, 8, 24, 128) ||
-            cuda::gdn_wy_v4_shape_supported(1, 2048, 16, 48, 128) ||
+            cuda::gdn_wy_v4_shape_supported(1, 2048, 16, 24, 128) ||
             cuda::gdn_wy_v4_shape_supported(1, 2048, 8, 24, 64) ||
+            !cuda::gdn_wy_v4_shape_supported(1, 64, 8, 16, 128) ||
+            !cuda::gdn_wy_v4_shape_supported(1, 2048, 16, 32, 128) ||
             !cuda::gdn_wy_v4_shape_supported(1, 64, 8, 24, 128) ||
             !cuda::gdn_wy_v4_shape_supported(1, 2048, 8, 24, 128)) {
             throw std::runtime_error("shape eligibility check failed");
@@ -389,6 +391,46 @@ int main() {
         std::cout << "MULTI_CHUNK_8K_PLUS_DECODE16 O_cos=" << mo_dec.cos << " S_cos=" << ms_dec.cos << '\n';
         if (mo_dec.nonfinite != 0 || ms_dec.nonfinite != 0 || mo_dec.cos < 0.99999 || ms_dec.cos < 0.99999) {
             throw std::runtime_error("multi-chunk + decode fidelity check failed");
+        }
+
+        // 4. Qwen4 TP=2 geometry (Hk=8, Hv=16, D=128) parity across T=64 and T=255
+        for (int T_q4 : {64, 255}) {
+            constexpr int Hk4 = 8;
+            constexpr int Hv4 = 16;
+            const std::size_t s4_elems = static_cast<std::size_t>(Hv4) * D * D;
+            std::vector<std::uint16_t> q4, k4, v4;
+            std::vector<float> b4, g4;
+            fill_inputs(rng, T_q4, Hk4, Hv4, D, q4, k4, v4, b4, g4);
+            cuda_ok(cudaMemcpyAsync(d_q, q4.data(), q4.size() * 2, cudaMemcpyHostToDevice, stream), "h2d q4");
+            cuda_ok(cudaMemcpyAsync(d_k, k4.data(), k4.size() * 2, cudaMemcpyHostToDevice, stream), "h2d k4");
+            cuda_ok(cudaMemcpyAsync(d_v, v4.data(), v4.size() * 2, cudaMemcpyHostToDevice, stream), "h2d v4");
+            cuda_ok(cudaMemcpyAsync(d_beta, b4.data(), b4.size() * 4, cudaMemcpyHostToDevice, stream), "h2d b4");
+            cuda_ok(cudaMemcpyAsync(d_g, g4.data(), g4.size() * 4, cudaMemcpyHostToDevice, stream), "h2d g4");
+            cuda_ok(cudaMemsetAsync(d_s_ref, 0, s4_elems * 4, stream), "zero s4_ref");
+            cuda_ok(cudaMemsetAsync(d_s_wy, 0, s4_elems * 4, stream), "zero s4_wy");
+
+            runtime::qwen35_gdn_delta_rule(
+                d_q, d_k, d_v, d_beta, d_g, d_s_ref, d_o_ref, 1, T_q4, Hk4, Hv4, D, false, stream);
+            cuda::GdnWyWorkspaceV4 ws4;
+            ws4.bind_pointers(lease.data(), lease.capacity(), 1, T_q4, Hk4, Hv4);
+            cuda::launch_gdn_wy_v4_prefill(
+                d_q, d_k, d_v, d_beta, d_g, d_s_wy, d_o_wy, ws4, 1, T_q4, Hk4, Hv4, D, false, stream);
+
+            std::vector<std::uint16_t> o4_ref(static_cast<std::size_t>(T_q4) * Hv4 * D);
+            std::vector<std::uint16_t> o4_wy(o4_ref.size());
+            std::vector<float> s4_ref(s4_elems), s4_wy(s4_elems);
+            cuda_ok(cudaMemcpyAsync(o4_ref.data(), d_o_ref, o4_ref.size() * 2, cudaMemcpyDeviceToHost, stream), "d2h o4_ref");
+            cuda_ok(cudaMemcpyAsync(o4_wy.data(), d_o_wy, o4_wy.size() * 2, cudaMemcpyDeviceToHost, stream), "d2h o4_wy");
+            cuda_ok(cudaMemcpyAsync(s4_ref.data(), d_s_ref, s4_elems * 4, cudaMemcpyDeviceToHost, stream), "d2h s4_ref");
+            cuda_ok(cudaMemcpyAsync(s4_wy.data(), d_s_wy, s4_elems * 4, cudaMemcpyDeviceToHost, stream), "d2h s4_wy");
+            cuda_ok(cudaStreamSynchronize(stream), "sync qwen4");
+
+            const auto mo4 = compare_bf16(o4_ref, o4_wy);
+            const auto ms4 = compare_f32(s4_ref, s4_wy);
+            std::cout << "Qwen4(8,16) T=" << T_q4 << " O_cos=" << mo4.cos << " S_cos=" << ms4.cos << '\n';
+            if (mo4.nonfinite != 0 || ms4.nonfinite != 0 || mo4.cos < 0.99999 || ms4.cos < 0.99999) {
+                throw std::runtime_error("Qwen4 (8,16) WY fidelity check failed");
+            }
         }
 
         cudaStreamDestroy(stream);

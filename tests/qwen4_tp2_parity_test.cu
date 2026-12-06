@@ -119,7 +119,7 @@ homeengine::runtime::Layer0Config make_gdn_cfg(const std::filesystem::path& ckpt
     cfg.device_id = device;
     cfg.max_batch_size = 1;
     cfg.max_seq_len = 256;
-    cfg.max_forward_seq_len = 32;
+    cfg.max_forward_seq_len = 64;
     cfg.max_state_slots = 1;
     cfg.tp_rank = tp_rank;
     cfg.tp_size = tp_size;
@@ -157,7 +157,7 @@ homeengine::runtime::FullAttentionConfig make_qsa_cfg(const std::filesystem::pat
     cfg.device_id = device;
     cfg.max_batch_size = 1;
     cfg.max_seq_len = 256;
-    cfg.max_forward_seq_len = 32;
+    cfg.max_forward_seq_len = 64;
     cfg.max_state_slots = 1;
     cfg.tp_rank = tp_rank;
     cfg.tp_size = tp_size;
@@ -200,7 +200,7 @@ void verify_layer0_parity(const std::filesystem::path& ckpt,
                           const std::shared_ptr<homeengine::runtime::CheckpointStore>& store,
                           const homeengine::runtime::Qwen38CheckpointInfo& info,
                           const std::shared_ptr<homeengine::cuda::NvlinkAllReduceBf16>& ar) {
-    constexpr int prefill_seq = 8;
+    constexpr int prefill_seq = 64;
     constexpr int decode_seq = 1;
     const int hc_dim = info.hc_count * info.hidden_size;
     const auto prefill_in = make_test_inputs(static_cast<std::size_t>(prefill_seq) * hc_dim, 17);

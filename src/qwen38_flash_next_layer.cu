@@ -3,6 +3,7 @@
 
 #include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/exl3_kernel.hpp"
+#include "homeengine/gdn_wy_prefill.hpp"
 #include "homeengine/qwen35_hybrid_ops.hpp"
 #include "homeengine/w8a8_linear.hpp"
 
@@ -1471,6 +1472,7 @@ struct GdnScratch {
     cuda::DeviceTensor gdn_a_f16;
     cuda::DeviceTensor exl3_lin_a_had_f16;
     cuda::DeviceTensor exl3_lin_split_c_f32;
+    cuda::DeviceTensor gdn_wy_workspace;
 };
 
 struct QsaScratch {
@@ -1492,6 +1494,7 @@ struct QsaScratch {
     cuda::DeviceTensor total_vis;
     cuda::DeviceTensor exl3_lin_a_had_f16;
     cuda::DeviceTensor exl3_lin_split_c_f32;
+    cuda::DeviceTensor gdn_wy_workspace;
 };
 
 void append_w8a8_dense_scratch_capacities(std::vector<std::size_t>& caps,
@@ -1524,13 +1527,16 @@ void allocate_w8a8_dense_scratch(cuda::DeviceBufferPool& pool,
 }
 
 void append_gdn_only_scratch_capacities(std::vector<std::size_t>& caps,
-                                        std::size_t max_tokens,
+                                        int batch_size,
+                                        int max_forward_seq,
                                         int hidden_size,
+                                        int k_heads,
+                                        int v_heads,
                                         int key_dim,
                                         int value_dim,
-                                        int v_heads,
                                         bool use_exl3,
                                         bool enable_w8a8_dense) {
+    const std::size_t max_tokens = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(max_forward_seq);
     const std::size_t H = static_cast<std::size_t>(hidden_size);
     const std::size_t conv_dim = static_cast<std::size_t>(2) * key_dim + value_dim;
     caps.push_back(max_tokens * conv_dim * sizeof(std::uint16_t));
@@ -1558,17 +1564,28 @@ void append_gdn_only_scratch_capacities(std::vector<std::size_t>& caps,
             caps.push_back(split_c_elems * sizeof(float));
         }
     }
+    if (max_forward_seq >= cuda::kGdnWyMinPrefillTokens && k_heads > 0 && v_heads > 0 &&
+        (v_heads % k_heads) == 0) {
+        const std::size_t wy_bytes = cuda::GdnWyWorkspaceV4::required_bytes(
+            batch_size, max_forward_seq, k_heads, v_heads);
+        if (wy_bytes > 0) {
+            caps.push_back(wy_bytes);
+        }
+    }
 }
 
 void allocate_gdn_scratch(cuda::DeviceBufferPool& pool,
                           GdnScratch& gs,
-                          int max_tokens,
+                          int batch_size,
+                          int max_forward_seq,
                           int hidden_size,
+                          int k_heads,
+                          int v_heads,
                           int key_dim,
                           int value_dim,
-                          int v_heads,
                           bool use_exl3,
                           bool enable_w8a8_dense) {
+    const int max_tokens = batch_size * max_forward_seq;
     const int conv_dim = 2 * key_dim + value_dim;
     gs.gdn_mixed_qkv = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, conv_dim});
     gs.gdn_z = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, value_dim});
@@ -1591,6 +1608,15 @@ void allocate_gdn_scratch(cuda::DeviceBufferPool& pool,
                 pool, safetensors::DType::F16, {max_tokens, std::max(hidden_size, value_dim)});
             gs.exl3_lin_split_c_f32 = cuda::DeviceTensor::allocate(
                 pool, safetensors::DType::F32, {static_cast<std::int64_t>(split_c_elems)});
+        }
+    }
+    if (max_forward_seq >= cuda::kGdnWyMinPrefillTokens && k_heads > 0 && v_heads > 0 &&
+        (v_heads % k_heads) == 0) {
+        const std::size_t wy_bytes = cuda::GdnWyWorkspaceV4::required_bytes(
+            batch_size, max_forward_seq, k_heads, v_heads);
+        if (wy_bytes > 0) {
+            gs.gdn_wy_workspace = cuda::DeviceTensor::allocate(
+                pool, safetensors::DType::U8, {static_cast<std::int64_t>(wy_bytes)});
         }
     }
 }
@@ -2011,7 +2037,8 @@ struct SharedLayerExecutionContext::Impl {
                   caps, M, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
                   cfg.num_experts, cfg.num_experts_per_tok, use_exl3);
               append_gdn_only_scratch_capacities(
-                  caps, M, cfg.hidden_size, key_dim, val_dim, local_v_heads,
+                  caps, cfg.max_batch_size, cfg.effective_max_forward_seq_len(),
+                  cfg.hidden_size, local_k_heads, local_v_heads, key_dim, val_dim,
                   use_exl3, cfg.enable_exl3_w8a8_dense);
               append_qsa_only_scratch_capacities(
                   caps, B, S, M, cfg.hidden_size, local_attn,
@@ -2045,7 +2072,8 @@ struct SharedLayerExecutionContext::Impl {
             shared_pool, hc_s, moe_s, max_m, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
             cfg.num_experts, cfg.num_experts_per_tok, use_exl3);
         allocate_gdn_scratch(
-            shared_pool, gdn_s, max_m, cfg.hidden_size, key_dim, val_dim, local_v_heads,
+            shared_pool, gdn_s, cfg.max_batch_size, cfg.effective_max_forward_seq_len(),
+            cfg.hidden_size, local_k_heads, local_v_heads, key_dim, val_dim,
             use_exl3, cfg.enable_exl3_w8a8_dense);
         allocate_qsa_scratch(
             shared_pool, qsa_s, cfg.max_batch_size, cfg.max_seq_len, max_m, cfg.hidden_size, local_attn,
@@ -2331,10 +2359,11 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
     const std::size_t M = static_cast<std::size_t>(cfg.max_batch_size) *
                           static_cast<std::size_t>(cfg.effective_max_forward_seq_len());
     const std::size_t H = static_cast<std::size_t>(cfg.hidden_size);
-    const int key_dim = (cfg.linear_num_key_heads / tp_size) * cfg.linear_key_head_dim;
-    const int value_dim = (cfg.linear_num_value_heads / tp_size) * cfg.linear_value_head_dim;
-    const int conv_dim = 2 * key_dim + value_dim;
+    const int k_heads = cfg.linear_num_key_heads / tp_size;
     const int v_heads = cfg.linear_num_value_heads / tp_size;
+    const int key_dim = k_heads * cfg.linear_key_head_dim;
+    const int value_dim = v_heads * cfg.linear_value_head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
     const int local_inter = cfg.moe_intermediate_size / tp_size;
 
     std::vector<std::size_t> caps;
@@ -2351,7 +2380,8 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
         use_exl3, cfg.enable_exl3_w8a8_gdn_dense);
 
     append_gdn_only_scratch_capacities(
-        caps, M, cfg.hidden_size, key_dim, value_dim, v_heads,
+        caps, cfg.max_batch_size, cfg.effective_max_forward_seq_len(),
+        cfg.hidden_size, k_heads, v_heads, key_dim, value_dim,
         use_exl3, cfg.enable_exl3_w8a8_gdn_dense);
 
     if (!use_exl3 || cfg.enable_exl3_w8a8_gdn_dense) {
@@ -2633,8 +2663,9 @@ void Qwen38FlashNextLayer0::load() {
             M, H, config_.hc_count, config_.hc_lowrank,
             config_.num_experts, config_.num_experts_per_tok, use_exl3);
         allocate_gdn_scratch(
-            scratch_pool_, impl_->owned_gdn_s, M, H, key_dim, value_dim,
-            local_v_heads, use_exl3, config_.enable_exl3_w8a8_gdn_dense);
+            scratch_pool_, impl_->owned_gdn_s, config_.max_batch_size, config_.effective_max_forward_seq_len(),
+            H, local_k_heads, local_v_heads, key_dim, value_dim,
+            use_exl3, config_.enable_exl3_w8a8_gdn_dense);
         if (!use_exl3 || config_.enable_exl3_w8a8_gdn_dense) {
             allocate_w8a8_dense_scratch(
                 scratch_pool_, impl_->owned_w8a8_s, M, std::max(H, value_dim), conv_dim, use_exl3);
@@ -2776,21 +2807,53 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         m,
         local_v_heads,
         stream);
-    launch_gdn_delta_rule(
-        gs.gdn_q.data(),
-        gs.gdn_k.data(),
-        gs.gdn_v.data(),
-        gs.gdn_beta_f32.data_as<float>(),
-        gs.gdn_g_f32.data_as<float>(),
-        state.recurrent_state.data_as<float>(),
-        gs.gdn_core_out.data(),
-        batch_size,
-        seq_len,
-        local_k_heads,
-        local_v_heads,
-        config_.linear_value_head_dim,
-        state.has_previous_state,
-        stream);
+    static const bool wy_supported_0 = cuda::gdn_wy_v4_device_supported(0);
+    static const bool wy_supported_1 = cuda::gdn_wy_v4_device_supported(1);
+    const bool wy_device_ok = (config_.device_id == 0) ? wy_supported_0
+                             : ((config_.device_id == 1) ? wy_supported_1
+                                                         : cuda::gdn_wy_v4_device_supported(config_.device_id));
+    const std::size_t wy_req = cuda::GdnWyWorkspaceV4::required_bytes(
+        batch_size, seq_len, local_k_heads, local_v_heads);
+    if (wy_device_ok &&
+        cuda::gdn_wy_v4_shape_supported(batch_size, seq_len, local_k_heads, local_v_heads,
+                                        config_.linear_key_head_dim) &&
+        gs.gdn_wy_workspace && wy_req > 0 && gs.gdn_wy_workspace.byte_size() >= wy_req) {
+        cuda::GdnWyWorkspaceV4 wy_ws;
+        wy_ws.bind_pointers(gs.gdn_wy_workspace.data(), gs.gdn_wy_workspace.byte_size(),
+                           batch_size, seq_len, local_k_heads, local_v_heads);
+        cuda::launch_gdn_wy_v4_prefill(
+            gs.gdn_q.data(),
+            gs.gdn_k.data(),
+            gs.gdn_v.data(),
+            gs.gdn_beta_f32.data_as<float>(),
+            gs.gdn_g_f32.data_as<float>(),
+            state.recurrent_state.data_as<float>(),
+            gs.gdn_core_out.data(),
+            wy_ws,
+            batch_size,
+            seq_len,
+            local_k_heads,
+            local_v_heads,
+            config_.linear_key_head_dim,
+            state.has_previous_state,
+            stream);
+    } else {
+        launch_gdn_delta_rule(
+            gs.gdn_q.data(),
+            gs.gdn_k.data(),
+            gs.gdn_v.data(),
+            gs.gdn_beta_f32.data_as<float>(),
+            gs.gdn_g_f32.data_as<float>(),
+            state.recurrent_state.data_as<float>(),
+            gs.gdn_core_out.data(),
+            batch_size,
+            seq_len,
+            local_k_heads,
+            local_v_heads,
+            config_.linear_value_head_dim,
+            state.has_previous_state,
+            stream);
+    }
     state.has_previous_state = true;
 
     cuda::gated_rms_norm_sigmoid_bf16(
