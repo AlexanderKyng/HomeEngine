@@ -191,6 +191,24 @@ void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
                                  int hidden_size,
                                  cudaStream_t stream);
 
+// Fused INT8 HC pre-mix for m == 1 decode: replaces down+inject GEMM, hc_dequant_down_inject,
+// quantize_bf16_to_int8, up GEMM, and hc_dequant_mix_streams with one cooperative launch.
+// Returns false without launching if capture-safety fallback is needed (uncaptured shapes/unwarmed).
+bool hc_fused_down_up_mix_int8_m1(const signed char* norm_act_i8,
+                                   const float* norm_act_scale_f32,
+                                   const void* down_inject_w_i8,
+                                   const float* down_inject_scales_f32,
+                                   const void* up_w_i8,
+                                   const float* up_scales_f32,
+                                   const void* norm_h_bf16,
+                                   void* inject_bf16,
+                                   void* x_mixed_bf16,
+                                   int hc_lowrank,
+                                   int hc_count,
+                                   int hidden_size,
+                                   int down_inject_n_pad,
+                                   cudaStream_t stream);
+
 // Hyper-connection residual injection:
 // hyper_out[m, s, d] = bf16(hyper_in[m, s, d] + bf16(branch_out[m, d] * inject_w[m, s])).
 void hc_residual_inject_bf16(const void* hyper_in_bf16,

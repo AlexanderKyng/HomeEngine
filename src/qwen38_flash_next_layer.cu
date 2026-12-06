@@ -1268,6 +1268,23 @@ void run_hc_pre(cuda::CublasBf16Gemm& bf16_gemm,
         cuda::grouped_rms_norm_zero_centered_f16w_quant_i8(
             hyper_in_bf16, hc.hc_norm_weight.data(), s.hc_norm_out.data(),
             act_i8, act_scales, m, hc_dim, hidden_size, eps, stream);
+        if (m == 1 && cuda::hc_fused_down_up_mix_int8_m1(
+                act_i8,
+                act_scales,
+                hc.down_inject_w_i8.data(),
+                hc.down_inject_scale_f32.data_as<const float>(),
+                hc.up_w_i8.data(),
+                hc.up_scale_f32.data_as<const float>(),
+                s.hc_norm_out.data(),
+                s.hc_inject.data(),
+                s.branch_in.data(),
+                hc_lowrank,
+                hc_count,
+                hidden_size,
+                hc.down_inject_n_pad,
+                stream)) {
+            return;
+        }
         lin_scratch->w8a8_gemm->matmul_prepared_raw(
             act_i8, hc.down_inject_w_i8.data(), accum_i32,
             m, hc.down_inject_n_pad, hc_dim, stream);

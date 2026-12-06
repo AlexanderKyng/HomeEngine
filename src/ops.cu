@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -302,6 +304,7 @@ void hc_mix_streams_bf16_kernel(const __nv_bfloat16* __restrict__ up_logits,
         __float2bfloat16_rn(acc / static_cast<float>(hc_count));
 }
 
+__global__ __launch_bounds__(256)
 __global__ __launch_bounds__(256)
 void hc_dequant_down_inject_bf16_kernel(const std::int32_t* __restrict__ accum_i32,
                                         const float* __restrict__ act_scales_f32,
@@ -1232,6 +1235,331 @@ void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
         static_cast<__nv_bfloat16*>(x_mixed_bf16),
         m, hc_count, hidden_size);
     cuda_check(cudaGetLastError(), "hc_dequant_mix_streams_bf16_kernel");
+}
+
+namespace {
+
+constexpr int kHcFuseSplit = 16;
+constexpr int kHcFuseBn = 32;
+constexpr int kHcFuseBh = 32;
+constexpr int kHcFuseMaxTiles = 32;   // covers down_inject_n_pad up to 1024
+constexpr int kHcFuseDoneIdx = 32;
+constexpr int kHcFuseMaxU32Idx = 33;
+constexpr int kHcFuseDepartIdx = 34;
+constexpr int kHcFuseCountersCount = 40;
+
+struct HcFuseWorkspace {
+    std::int32_t* part_i32 = nullptr;
+    __nv_bfloat16* low_bf16 = nullptr;
+    std::uint32_t* counters = nullptr;
+};
+
+HcFuseWorkspace& get_hc_fuse_workspace(int device, bool allow_alloc) {
+    static std::mutex hc_ws_mutex;
+    static std::map<int, HcFuseWorkspace> hc_ws_map;
+    std::lock_guard<std::mutex> lock(hc_ws_mutex);
+    auto& entry = hc_ws_map[device];
+    if (!entry.counters && allow_alloc) {
+        cuda_check(cudaSetDevice(device), "hc fuse ws setDevice");
+        std::int32_t* part = nullptr;
+        __nv_bfloat16* low = nullptr;
+        std::uint32_t* cnt = nullptr;
+        cuda_check(cudaMalloc(&part, static_cast<std::size_t>(kHcFuseMaxTiles) * kHcFuseSplit *
+                                         kHcFuseBn * sizeof(std::int32_t)),
+                   "hc fuse ws part");
+        cuda_check(cudaMalloc(&low, 256 * sizeof(__nv_bfloat16)), "hc fuse ws low");
+        cuda_check(cudaMalloc(&cnt, kHcFuseCountersCount * sizeof(std::uint32_t)), "hc fuse ws cnt");
+        cuda_check(cudaMemset(cnt, 0, kHcFuseCountersCount * sizeof(std::uint32_t)), "hc fuse ws memset");
+        entry.part_i32 = part;
+        entry.low_bf16 = low;
+        entry.counters = cnt;
+    }
+    return entry;
+}
+
+__device__ __forceinline__ std::uint32_t hc_ld_acquire_gpu(const std::uint32_t* ptr) {
+    std::uint32_t v;
+    asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__global__ __launch_bounds__(128)
+void hc_fused_down_up_mix_int8_m1_kernel(const signed char* __restrict__ norm_act_i8,
+                                          const float* __restrict__ norm_act_scale_f32,
+                                          const signed char* __restrict__ down_w_i8,
+                                          const float* __restrict__ down_scales_f32,
+                                          const signed char* __restrict__ up_w_i8,
+                                          const float* __restrict__ up_scales_f32,
+                                          const __nv_bfloat16* __restrict__ norm_h_bf16,
+                                          __nv_bfloat16* __restrict__ inject_out_bf16,
+                                          __nv_bfloat16* __restrict__ x_mixed_bf16,
+                                          std::int32_t* __restrict__ part_i32,
+                                          __nv_bfloat16* __restrict__ low_bf16,
+                                          std::uint32_t* __restrict__ counters,
+                                          int hc_lowrank,
+                                          int hc_count,
+                                          int hidden_size,
+                                          int down_inject_n_pad,
+                                          int nt,
+                                          int g1,
+                                          int g2) {
+    const int pid = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int hc_dim = hc_count * hidden_size;
+
+    if (pid < g1) {
+        const int pid_n = pid / kHcFuseSplit;
+        const int pid_k = pid - pid_n * kHcFuseSplit;
+        const int k_slice = hc_dim / kHcFuseSplit;
+        const int k_slice_int4 = k_slice >> 4;
+        const int k_lo_int4 = (pid_k * k_slice) >> 4;
+        const int total_k_int4 = hc_dim >> 4;
+
+        const auto* act4 = reinterpret_cast<const int4*>(norm_act_i8);
+        const auto* down4 = reinterpret_cast<const int4*>(down_w_i8);
+
+        __shared__ int4 sh_act[64];
+        const int g = lane >> 3;   // 0..3
+        const int kl = lane & 7;   // 0..7
+        const int local_row0 = warp_id * 8 + g;
+        const int row0 = pid_n * kHcFuseBn + local_row0;
+
+        int acc0 = 0;
+        int acc1 = 0;
+        for (int tile_base = 0; tile_base < k_slice_int4; tile_base += 64) {
+            const int tile_len = min(64, k_slice_int4 - tile_base);
+            if (tid < tile_len) {
+                sh_act[tid] = act4[k_lo_int4 + tile_base + tid];
+            }
+            __syncthreads();
+
+            for (int k4 = kl; k4 < tile_len; k4 += 8) {
+                const int4 a = sh_act[k4];
+                const std::size_t k_idx = static_cast<std::size_t>(k_lo_int4 + tile_base + k4);
+                if (row0 < down_inject_n_pad) {
+                    const int4 w0 = __ldg(&down4[static_cast<std::size_t>(row0) * total_k_int4 + k_idx]);
+                    acc0 = __dp4a(a.x, w0.x, acc0);
+                    acc0 = __dp4a(a.y, w0.y, acc0);
+                    acc0 = __dp4a(a.z, w0.z, acc0);
+                    acc0 = __dp4a(a.w, w0.w, acc0);
+                }
+                if (row0 + 4 < down_inject_n_pad) {
+                    const int4 w1 = __ldg(&down4[static_cast<std::size_t>(row0 + 4) * total_k_int4 + k_idx]);
+                    acc1 = __dp4a(a.x, w1.x, acc1);
+                    acc1 = __dp4a(a.y, w1.y, acc1);
+                    acc1 = __dp4a(a.z, w1.z, acc1);
+                    acc1 = __dp4a(a.w, w1.w, acc1);
+                }
+            }
+            if (tile_base + 64 < k_slice_int4) {
+                __syncthreads();
+            }
+        }
+
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+            acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
+        }
+
+        const std::size_t tile_base = static_cast<std::size_t>(pid_n) * kHcFuseSplit * kHcFuseBn;
+        if (kl == 0) {
+            part_i32[tile_base + static_cast<std::size_t>(pid_k) * kHcFuseBn + local_row0] = acc0;
+            part_i32[tile_base + static_cast<std::size_t>(pid_k) * kHcFuseBn + local_row0 + 4] = acc1;
+        }
+        __threadfence();
+        __syncthreads();
+
+        __shared__ int sh_arrived;
+        if (tid == 0) {
+            sh_arrived = static_cast<int>(atomicAdd(&counters[pid_n], 1u));
+        }
+        __syncthreads();
+
+        if (sh_arrived == kHcFuseSplit - 1) {
+            if (tid == 0) {
+                atomicExch(&counters[pid_n], 0u);
+            }
+            if (warp_id == 0) {
+                const int c = pid_n * kHcFuseBn + lane;
+                float tmax = 0.0f;
+                if (c < hc_lowrank + hc_count) {
+                    std::int32_t sum = 0;
+                    #pragma unroll
+                    for (int s = 0; s < kHcFuseSplit; ++s) {
+                        sum += __ldcg(&part_i32[tile_base + static_cast<std::size_t>(s) * kHcFuseBn + lane]);
+                    }
+                    const float raw = __int2float_rn(sum) * (*norm_act_scale_f32) * down_scales_f32[c];
+                    const float v = __bfloat162float(__float2bfloat16_rn(raw));
+                    const float x = v / static_cast<float>(hc_count);
+                    if (c < hc_lowrank) {
+                        const __nv_bfloat16 yb = __float2bfloat16_rn(x / (1.0f + expf(-x)));
+                        low_bf16[c] = yb;
+                        tmax = fabsf(__bfloat162float(yb));
+                    } else {
+                        inject_out_bf16[c - hc_lowrank] = __float2bfloat16_rn(2.0f / (1.0f + expf(-x)));
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+                }
+                if (lane == 0 && (pid_n * kHcFuseBn) < hc_lowrank) {
+                    atomicMax(&counters[kHcFuseMaxU32Idx], __float_as_uint(tmax));
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                atomicAdd(&counters[kHcFuseDoneIdx], 1u);
+            }
+        }
+        return;
+    }
+
+    // Up Role: CTAs g1 .. g1 + g2 - 1 (64 CTAs x 128 threads, warp_id = stream 0..3)
+    const int up_id = pid - g1;
+    const int col_base = up_id * kHcFuseBh;
+    const std::size_t stream_col = static_cast<std::size_t>(warp_id) * hidden_size + col_base + lane;
+
+    // Issue independent norm_h and scale loads before polling down role.
+    const float norm_val = __bfloat162float(norm_h_bf16[stream_col]);
+    const float ws = up_scales_f32[stream_col];
+
+    if (tid == 0) {
+        while (hc_ld_acquire_gpu(&counters[kHcFuseDoneIdx]) < static_cast<std::uint32_t>(nt)) {
+        }
+    }
+    __syncthreads();
+
+    const float max_val = __uint_as_float(__ldcg(&counters[kHcFuseMaxU32Idx]));
+    const float low_scale = (max_val > 0.0f) ? (max_val / 127.0f) : 1.0f;
+    const float inv_low_scale = 1.0f / low_scale;
+
+    __shared__ int4 sh_low_i8[16];
+    if (tid < 64) {
+        const uint2 l2 = __ldcg(reinterpret_cast<const uint2*>(low_bf16 + tid * 4));
+        const auto* lb2 = reinterpret_cast<const __nv_bfloat162*>(&l2);
+        const float2 f0 = __bfloat1622float2(lb2[0]);
+        const float2 f1 = __bfloat1622float2(lb2[1]);
+        auto q1 = [&](float v) -> std::uint32_t {
+            const int q = max(-127, min(127, __float2int_rn(v * inv_low_scale)));
+            return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+        };
+        const std::uint32_t packed =
+            q1(f0.x) | (q1(f0.y) << 8) | (q1(f1.x) << 16) | (q1(f1.y) << 24);
+        reinterpret_cast<std::uint32_t*>(sh_low_i8)[tid] = packed;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int dep = static_cast<int>(atomicAdd(&counters[kHcFuseDepartIdx], 1u));
+        if (dep == g2 - 1) {
+            atomicExch(&counters[kHcFuseDoneIdx], 0u);
+            atomicExch(&counters[kHcFuseMaxU32Idx], 0u);
+            atomicExch(&counters[kHcFuseDepartIdx], 0u);
+        }
+    }
+
+    __shared__ std::int32_t sh_up_i32[4][32];
+    __shared__ float sh_mix[4][32];
+
+    const int g = lane >> 4;   // 0..1 (2 rows in parallel per warp)
+    const int kl = lane & 15;  // 0..15 (16 int4s = 256 elements)
+    const int4 a = sh_low_i8[kl];
+    const auto* up4 = reinterpret_cast<const int4*>(up_w_i8);
+    const std::size_t row_off_base = static_cast<std::size_t>(warp_id) * hidden_size + col_base;
+
+    #pragma unroll
+    for (int it = 0; it < 16; ++it) {
+        const int row_local = g + it * 2;
+        const int4 w = __ldg(&up4[(row_off_base + row_local) * 16 + kl]);
+        int acc = __dp4a(a.x, w.x, __dp4a(a.y, w.y, __dp4a(a.z, w.z, __dp4a(a.w, w.w, 0))));
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        }
+        if (kl == 0) {
+            sh_up_i32[warp_id][row_local] = acc;
+        }
+    }
+    __syncwarp();
+
+    const float u = __bfloat162float(
+        __float2bfloat16_rn(__int2float_rn(sh_up_i32[warp_id][lane]) * low_scale * ws));
+    const __nv_bfloat16 mw = __float2bfloat16_rn(1.0f / (1.0f + expf(-u)));
+    const __nv_bfloat16 prod = __float2bfloat16_rn(__bfloat162float(mw) * norm_val);
+    sh_mix[warp_id][lane] = __bfloat162float(prod);
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float mixed =
+            (sh_mix[0][lane] + sh_mix[1][lane] + sh_mix[2][lane] + sh_mix[3][lane]) * 0.25f;
+        x_mixed_bf16[col_base + lane] = __float2bfloat16_rn(mixed);
+    }
+}
+
+}  // namespace
+
+bool hc_fused_down_up_mix_int8_m1(const signed char* norm_act_i8,
+                                   const float* norm_act_scale_f32,
+                                   const void* down_inject_w_i8,
+                                   const float* down_inject_scales_f32,
+                                   const void* up_w_i8,
+                                   const float* up_scales_f32,
+                                   const void* norm_h_bf16,
+                                   void* inject_bf16,
+                                   void* x_mixed_bf16,
+                                   int hc_lowrank,
+                                   int hc_count,
+                                   int hidden_size,
+                                   int down_inject_n_pad,
+                                   cudaStream_t stream) {
+    const int hc_dim = hc_count * hidden_size;
+    if (hc_count != 4 || hc_lowrank != 256 || (hidden_size % kHcFuseBh) != 0 ||
+        (hc_dim % (kHcFuseSplit * 16)) != 0 || down_inject_n_pad < hc_lowrank + hc_count) {
+        return false;
+    }
+    const int nt = (down_inject_n_pad + kHcFuseBn - 1) / kHcFuseBn;
+    if (nt <= 0 || nt > kHcFuseMaxTiles) {
+        return false;
+    }
+    int dev = 0;
+    cuda_check(cudaGetDevice(&dev), "hc fuse getDevice");
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone;
+    auto& ws = get_hc_fuse_workspace(dev, !is_capturing);
+    if (!ws.counters || !ws.part_i32 || !ws.low_bf16) {
+        return false;
+    }
+    const int g1 = nt * kHcFuseSplit;
+    const int g2 = hidden_size / kHcFuseBh;
+    hc_fused_down_up_mix_int8_m1_kernel<<<g1 + g2, 128, 0, stream>>>(
+        norm_act_i8,
+        norm_act_scale_f32,
+        static_cast<const signed char*>(down_inject_w_i8),
+        down_inject_scales_f32,
+        static_cast<const signed char*>(up_w_i8),
+        up_scales_f32,
+        static_cast<const __nv_bfloat16*>(norm_h_bf16),
+        static_cast<__nv_bfloat16*>(inject_bf16),
+        static_cast<__nv_bfloat16*>(x_mixed_bf16),
+        ws.part_i32,
+        ws.low_bf16,
+        ws.counters,
+        hc_lowrank,
+        hc_count,
+        hidden_size,
+        down_inject_n_pad,
+        nt,
+        g1,
+        g2);
+    cuda_check(cudaGetLastError(), "hc_fused_down_up_mix_int8_m1_kernel");
+    return true;
 }
 
 void hc_residual_inject_bf16(const void* hyper_in_bf16,
