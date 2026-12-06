@@ -171,6 +171,17 @@ void exl3_w8a8_input_transform_quant_i8_bf16(const void* input_bf16,
                                               int m,
                                               int k,
                                               cudaStream_t stream);
+// M=1 paired transform for gate/up: reads the BF16 input once per transform
+// pass while preserving independent suh, quantization maxima, INT8 rows, and scales.
+void exl3_w8a8_input_transform_quant_i8_pair_m1_bf16(const void* input_bf16,
+                                                      const void* suh_a_f16,
+                                                      const void* suh_b_f16,
+                                                      std::int8_t* out_a_i8,
+                                                      float* scale_a_f32,
+                                                      std::int8_t* out_b_i8,
+                                                      float* scale_b_f32,
+                                                      int k,
+                                                      cudaStream_t stream);
 // Fused small-M (m == 1) INT8 DP4A split-K GEMV with deterministic split reduction
 // and fused in-register H128 + svh output epilogue. Requires N and K multiples of 128.
 void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
@@ -184,6 +195,26 @@ void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
                                      int n,
                                      int k,
                                      cudaStream_t stream);
+// Gate/up variant using independently transformed INT8 rows from the paired
+// input transform above; both projections retain the existing skinny GEMV path.
+void exl3_w8a8_skinny_gate_up_m1_bf16(const void* input_bf16,
+                                      const void* gate_suh_f16,
+                                      const void* gate_svh_f16,
+                                      const std::int8_t* gate_weights_nk_i8,
+                                      const float* gate_w_scales_f32,
+                                      const void* up_suh_f16,
+                                      const void* up_svh_f16,
+                                      const std::int8_t* up_weights_nk_i8,
+                                      const float* up_w_scales_f32,
+                                      std::int8_t* scratch_gate_i8,
+                                      float* scratch_gate_scale_f32,
+                                      std::int8_t* scratch_up_i8,
+                                      float* scratch_up_scale_f32,
+                                      void* gate_output_bf16,
+                                      void* up_output_bf16,
+                                      int n,
+                                      int k,
+                                      cudaStream_t stream);
 void exl3_w8a8_output_transform_bf16(const void* transformed_bf16,
                                      const void* svh_f16,
                                      void* output_bf16,

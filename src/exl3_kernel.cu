@@ -429,6 +429,36 @@ __device__ __forceinline__ void had128_bf16_suh_to_f4(const __nv_bfloat16* __res
     had128_warp_4elem(v0, v1, v2, v3, lane_id);
 }
 
+__device__ __forceinline__ void had128_bf16_dual_suh_to_f4(
+    const __nv_bfloat16* __restrict__ in_bf16,
+    const __half* __restrict__ suh_a_f16,
+    const __half* __restrict__ suh_b_f16,
+    int lane_id,
+    float& a0, float& a1, float& a2, float& a3,
+    float& b0, float& b1, float& b2, float& b3) {
+    const uint2 x_u2 = *reinterpret_cast<const uint2*>(in_bf16 + lane_id * 4);
+    const uint2 sa_u2 = *reinterpret_cast<const uint2*>(suh_a_f16 + lane_id * 4);
+    const uint2 sb_u2 = *reinterpret_cast<const uint2*>(suh_b_f16 + lane_id * 4);
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(&x_u2);
+    const auto* sa = reinterpret_cast<const __half*>(&sa_u2);
+    const auto* sb = reinterpret_cast<const __half*>(&sb_u2);
+
+    const float x0 = __bfloat162float(xb[0]);
+    const float x1 = __bfloat162float(xb[1]);
+    const float x2 = __bfloat162float(xb[2]);
+    const float x3 = __bfloat162float(xb[3]);
+    a0 = x0 * __half2float(sa[0]);
+    a1 = x1 * __half2float(sa[1]);
+    a2 = x2 * __half2float(sa[2]);
+    a3 = x3 * __half2float(sa[3]);
+    b0 = x0 * __half2float(sb[0]);
+    b1 = x1 * __half2float(sb[1]);
+    b2 = x2 * __half2float(sb[2]);
+    b3 = x3 * __half2float(sb[3]);
+    had128_warp_4elem(a0, a1, a2, a3, lane_id);
+    had128_warp_4elem(b0, b1, b2, b3, lane_id);
+}
+
 __device__ __forceinline__ void had128_bf16_to_f16_row(const __nv_bfloat16* __restrict__ in_bf16,
                                                       const __half* __restrict__ suh_f16,
                                                       __half* __restrict__ out_f16,
@@ -3923,6 +3953,116 @@ void exl3_w8a8_input_transform_quant_i8_kernel(const __nv_bfloat16* __restrict__
     }
 }
 
+template <int kThreads, int kMaxCachedBlocks>
+__global__ __launch_bounds__(kThreads)
+void exl3_w8a8_input_transform_quant_i8_pair_m1_kernel(
+    const __nv_bfloat16* __restrict__ input_bf16,
+    const __half* __restrict__ suh_a_f16,
+    const __half* __restrict__ suh_b_f16,
+    std::int8_t* __restrict__ out_a_i8,
+    float* __restrict__ scale_a_f32,
+    std::int8_t* __restrict__ out_b_i8,
+    float* __restrict__ scale_b_f32,
+    int k) {
+    constexpr int kWarps = kThreads / 32;
+    __shared__ float maxima_a[kWarps];
+    __shared__ float maxima_b[kWarps];
+    __shared__ float inv_scale_a;
+    __shared__ float inv_scale_b;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int n_blocks = k / 128;
+    float4 cached_a[kMaxCachedBlocks > 0 ? kMaxCachedBlocks : 1];
+    float4 cached_b[kMaxCachedBlocks > 0 ? kMaxCachedBlocks : 1];
+    float local_max_a = 0.0f;
+    float local_max_b = 0.0f;
+
+    if constexpr (kMaxCachedBlocks > 0) {
+        #pragma unroll
+        for (int idx = 0; idx < kMaxCachedBlocks; ++idx) {
+            const int blk = warp_id + idx * kWarps;
+            if (blk < n_blocks) {
+                const int off = blk * 128;
+                float4 a, b;
+                had128_bf16_dual_suh_to_f4(input_bf16 + off, suh_a_f16 + off, suh_b_f16 + off,
+                                           lane_id, a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+                cached_a[idx] = a;
+                cached_b[idx] = b;
+                local_max_a = fmaxf(local_max_a, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)),
+                                                       fmaxf(fabsf(a.z), fabsf(a.w))));
+                local_max_b = fmaxf(local_max_b, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)),
+                                                       fmaxf(fabsf(b.z), fabsf(b.w))));
+            }
+        }
+    } else {
+        for (int blk = warp_id; blk < n_blocks; blk += kWarps) {
+            const int off = blk * 128;
+            float a0, a1, a2, a3, b0, b1, b2, b3;
+            had128_bf16_dual_suh_to_f4(input_bf16 + off, suh_a_f16 + off, suh_b_f16 + off,
+                                       lane_id, a0, a1, a2, a3, b0, b1, b2, b3);
+            local_max_a = fmaxf(local_max_a, fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))));
+            local_max_b = fmaxf(local_max_b, fmaxf(fmaxf(fabsf(b0), fabsf(b1)), fmaxf(fabsf(b2), fabsf(b3))));
+        }
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max_a = fmaxf(local_max_a, __shfl_down_sync(0xffffffffu, local_max_a, offset));
+        local_max_b = fmaxf(local_max_b, __shfl_down_sync(0xffffffffu, local_max_b, offset));
+    }
+    if (lane_id == 0) {
+        maxima_a[warp_id] = local_max_a;
+        maxima_b[warp_id] = local_max_b;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float max_a = (threadIdx.x < kWarps) ? maxima_a[threadIdx.x] : 0.0f;
+        float max_b = (threadIdx.x < kWarps) ? maxima_b[threadIdx.x] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            max_a = fmaxf(max_a, __shfl_down_sync(0xffffffffu, max_a, offset));
+            max_b = fmaxf(max_b, __shfl_down_sync(0xffffffffu, max_b, offset));
+        }
+        if (threadIdx.x == 0) {
+            const float sa = (max_a == 0.0f) ? 1.0f : max_a / 127.0f;
+            const float sb = (max_b == 0.0f) ? 1.0f : max_b / 127.0f;
+            scale_a_f32[0] = sa;
+            scale_b_f32[0] = sb;
+            inv_scale_a = 1.0f / sa;
+            inv_scale_b = 1.0f / sb;
+        }
+    }
+    __syncthreads();
+    const float inv_a = inv_scale_a;
+    const float inv_b = inv_scale_b;
+    auto quant4 = [](float4 v, float inv) -> std::uint32_t {
+        auto q = [inv](float x) -> std::int8_t {
+            const int value = __float2int_rn(x * inv);
+            return static_cast<std::int8_t>(max(-127, min(127, value)));
+        };
+        return pack_i8x4(q(v.x), q(v.y), q(v.z), q(v.w));
+    };
+    if constexpr (kMaxCachedBlocks > 0) {
+        #pragma unroll
+        for (int idx = 0; idx < kMaxCachedBlocks; ++idx) {
+            const int blk = warp_id + idx * kWarps;
+            if (blk < n_blocks) {
+                const int off = blk * 128 + lane_id * 4;
+                *reinterpret_cast<std::uint32_t*>(out_a_i8 + off) = quant4(cached_a[idx], inv_a);
+                *reinterpret_cast<std::uint32_t*>(out_b_i8 + off) = quant4(cached_b[idx], inv_b);
+            }
+        }
+    } else {
+        for (int blk = warp_id; blk < n_blocks; blk += kWarps) {
+            const int off = blk * 128;
+            float4 a, b;
+            had128_bf16_dual_suh_to_f4(input_bf16 + off, suh_a_f16 + off, suh_b_f16 + off,
+                                       lane_id, a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+            const int out_off = off + lane_id * 4;
+            *reinterpret_cast<std::uint32_t*>(out_a_i8 + out_off) = quant4(a, inv_a);
+            *reinterpret_cast<std::uint32_t*>(out_b_i8 + out_off) = quant4(b, inv_b);
+        }
+    }
+}
+
 void exl3_w8a8_input_transform_quant_i8_bf16(const void* input_bf16,
                                               const void* suh_f16,
                                               std::int8_t* out_i8,
@@ -3957,6 +4097,46 @@ void exl3_w8a8_input_transform_quant_i8_bf16(const void* input_bf16,
             in_ptr, suh_ptr, out_i8, row_scales, k);
     }
     cuda_check(cudaGetLastError(), "exl3_w8a8_input_transform_quant_i8_kernel");
+}
+
+void exl3_w8a8_input_transform_quant_i8_pair_m1_bf16(const void* input_bf16,
+                                                      const void* suh_a_f16,
+                                                      const void* suh_b_f16,
+                                                      std::int8_t* out_a_i8,
+                                                      float* scale_a_f32,
+                                                      std::int8_t* out_b_i8,
+                                                      float* scale_b_f32,
+                                                      int k,
+                                                      cudaStream_t stream) {
+    if (k <= 0 || (k % 128) != 0 || !input_bf16 || !suh_a_f16 || !suh_b_f16 ||
+        !out_a_i8 || !scale_a_f32 || !out_b_i8 || !scale_b_f32 || out_a_i8 == out_b_i8 ||
+        scale_a_f32 == scale_b_f32) {
+        throw std::invalid_argument("exl3_w8a8_input_transform_quant_i8_pair_m1_bf16: invalid input or dimensions");
+    }
+    const auto* in = static_cast<const __nv_bfloat16*>(input_bf16);
+    const auto* suh_a = static_cast<const __half*>(suh_a_f16);
+    const auto* suh_b = static_cast<const __half*>(suh_b_f16);
+    const int blocks = k / 128;
+    if (blocks <= 16) {
+        exl3_w8a8_input_transform_quant_i8_pair_m1_kernel<128, 4><<<1, 128, 0, stream>>>(
+            in, suh_a, suh_b, out_a_i8, scale_a_f32, out_b_i8, scale_b_f32, k);
+    } else if (blocks <= 32) {
+        exl3_w8a8_input_transform_quant_i8_pair_m1_kernel<256, 4><<<1, 256, 0, stream>>>(
+            in, suh_a, suh_b, out_a_i8, scale_a_f32, out_b_i8, scale_b_f32, k);
+    } else if (blocks <= 48) {
+        exl3_w8a8_input_transform_quant_i8_pair_m1_kernel<512, 3><<<1, 512, 0, stream>>>(
+            in, suh_a, suh_b, out_a_i8, scale_a_f32, out_b_i8, scale_b_f32, k);
+    } else if (blocks <= 80) {
+        exl3_w8a8_input_transform_quant_i8_pair_m1_kernel<512, 5><<<1, 512, 0, stream>>>(
+            in, suh_a, suh_b, out_a_i8, scale_a_f32, out_b_i8, scale_b_f32, k);
+    } else if (blocks <= 144) {
+        exl3_w8a8_input_transform_quant_i8_pair_m1_kernel<512, 9><<<1, 512, 0, stream>>>(
+            in, suh_a, suh_b, out_a_i8, scale_a_f32, out_b_i8, scale_b_f32, k);
+    } else {
+        exl3_w8a8_input_transform_quant_i8_pair_m1_kernel<256, 0><<<1, 256, 0, stream>>>(
+            in, suh_a, suh_b, out_a_i8, scale_a_f32, out_b_i8, scale_b_f32, k);
+    }
+    cuda_check(cudaGetLastError(), "exl3_w8a8_input_transform_quant_i8_pair_m1_kernel");
 }
 
 void exl3_w8a8_input_transform_bf16(const void* input_bf16,
@@ -5358,6 +5538,70 @@ void exl3_w8a8_skinny_dp4a_svh_m1_kernel(const std::int8_t* __restrict__ act_i8,
 
 }  // namespace
 
+namespace {
+
+void exl3_w8a8_skinny_gemv_m1_from_i8(const void* svh_f16,
+                                      const std::int8_t* weights_nk_i8,
+                                      const float* w_scales_f32,
+                                      const std::int8_t* act_i8,
+                                      const float* act_scale_f32,
+                                      void* output_bf16,
+                                      int n,
+                                      int k,
+                                      cudaStream_t stream) {
+    const int nb = n / 128;
+    int split_k = 1;
+    if (nb < 64 && nb <= kSkinnyMaxNb) {
+        for (int candidate : {16, 8, 4, 2}) {
+            if ((k % (candidate * 64)) == 0 && nb * candidate <= 164 && nb * candidate <= kSkinnyMaxSplitTiles) {
+                split_k = candidate;
+                break;
+            }
+        }
+    }
+
+    SkinnySplitWorkspace ws{};
+    if (split_k > 1) {
+        int dev = 0;
+        cuda_check(cudaGetDevice(&dev), "skinny getDevice");
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool is_capturing =
+            cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone;
+        ws = get_skinny_workspace(dev, !is_capturing);
+        if (!ws.accum || !ws.counters) split_k = 1;
+    }
+
+    const dim3 grid(static_cast<unsigned int>(nb), static_cast<unsigned int>(split_k));
+    const auto* svh = static_cast<const __half*>(svh_f16);
+    auto* out = static_cast<__nv_bfloat16*>(output_bf16);
+    switch (split_k) {
+        case 16:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<16><<<grid, 128, 0, stream>>>(
+                act_i8, act_scale_f32, weights_nk_i8, w_scales_f32, svh, ws.accum, ws.counters, out, n, k);
+            break;
+        case 8:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<8><<<grid, 128, 0, stream>>>(
+                act_i8, act_scale_f32, weights_nk_i8, w_scales_f32, svh, ws.accum, ws.counters, out, n, k);
+            break;
+        case 4:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<4><<<grid, 128, 0, stream>>>(
+                act_i8, act_scale_f32, weights_nk_i8, w_scales_f32, svh, ws.accum, ws.counters, out, n, k);
+            break;
+        case 2:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<2><<<grid, 128, 0, stream>>>(
+                act_i8, act_scale_f32, weights_nk_i8, w_scales_f32, svh, ws.accum, ws.counters, out, n, k);
+            break;
+        default:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<1><<<grid, 128, 0, stream>>>(
+                act_i8, act_scale_f32, weights_nk_i8, w_scales_f32, svh, nullptr, nullptr, out, n, k);
+            break;
+    }
+    cuda_check(cudaGetLastError(), "exl3_w8a8_skinny_dp4a_svh_m1_kernel");
+}
+
+}  // namespace
+
 void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
                                      const void* suh_f16,
                                      const void* svh_f16,
@@ -5379,63 +5623,49 @@ void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
 
     exl3_w8a8_input_transform_quant_i8_bf16(
         input_bf16, suh_f16, scratch_act_i8, scratch_act_scale_f32, 1, k, stream);
+    exl3_w8a8_skinny_gemv_m1_from_i8(svh_f16, weights_nk_i8, w_scales_f32,
+                                     scratch_act_i8, scratch_act_scale_f32,
+                                     output_bf16, n, k, stream);
+}
 
-    const int nb = n / 128;
-    int split_k = 1;
-    if (nb < 64 && nb <= kSkinnyMaxNb) {
-        for (int candidate : {16, 8, 4, 2}) {
-            if ((k % (candidate * 64)) == 0 && nb * candidate <= 164 && nb * candidate <= kSkinnyMaxSplitTiles) {
-                split_k = candidate;
-                break;
-            }
-        }
+void exl3_w8a8_skinny_gate_up_m1_bf16(const void* input_bf16,
+                                      const void* gate_suh_f16,
+                                      const void* gate_svh_f16,
+                                      const std::int8_t* gate_weights_nk_i8,
+                                      const float* gate_w_scales_f32,
+                                      const void* up_suh_f16,
+                                      const void* up_svh_f16,
+                                      const std::int8_t* up_weights_nk_i8,
+                                      const float* up_w_scales_f32,
+                                      std::int8_t* scratch_gate_i8,
+                                      float* scratch_gate_scale_f32,
+                                      std::int8_t* scratch_up_i8,
+                                      float* scratch_up_scale_f32,
+                                      void* gate_output_bf16,
+                                      void* up_output_bf16,
+                                      int n,
+                                      int k,
+                                      cudaStream_t stream) {
+    if (n <= 0 || k <= 0 || (n % 128) != 0 || (k % 128) != 0) {
+        throw std::invalid_argument("exl3_w8a8_skinny_gate_up_m1_bf16: invalid dimensions");
     }
-
-    SkinnySplitWorkspace ws{};
-    if (split_k > 1) {
-        int dev = 0;
-        cuda_check(cudaGetDevice(&dev), "skinny getDevice");
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        const bool is_capturing =
-            cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone;
-        ws = get_skinny_workspace(dev, !is_capturing);
-        if (!ws.accum || !ws.counters) {
-            split_k = 1;
-        }
+    if (!input_bf16 || !gate_suh_f16 || !gate_svh_f16 || !gate_weights_nk_i8 || !gate_w_scales_f32 ||
+        !up_suh_f16 || !up_svh_f16 || !up_weights_nk_i8 || !up_w_scales_f32 ||
+        !scratch_gate_i8 || !scratch_gate_scale_f32 || !scratch_up_i8 || !scratch_up_scale_f32 ||
+        !gate_output_bf16 || !up_output_bf16 || scratch_gate_i8 == scratch_up_i8 ||
+        scratch_gate_scale_f32 == scratch_up_scale_f32) {
+        throw std::invalid_argument("exl3_w8a8_skinny_gate_up_m1_bf16: null or aliased scratch pointer");
     }
-
-    const dim3 grid(static_cast<unsigned int>(nb), static_cast<unsigned int>(split_k));
-    const auto* svh_ptr = static_cast<const __half*>(svh_f16);
-    auto* out_ptr = static_cast<__nv_bfloat16*>(output_bf16);
-    switch (split_k) {
-        case 16:
-            exl3_w8a8_skinny_dp4a_svh_m1_kernel<16><<<grid, 128, 0, stream>>>(
-                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
-                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
-            break;
-        case 8:
-            exl3_w8a8_skinny_dp4a_svh_m1_kernel<8><<<grid, 128, 0, stream>>>(
-                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
-                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
-            break;
-        case 4:
-            exl3_w8a8_skinny_dp4a_svh_m1_kernel<4><<<grid, 128, 0, stream>>>(
-                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
-                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
-            break;
-        case 2:
-            exl3_w8a8_skinny_dp4a_svh_m1_kernel<2><<<grid, 128, 0, stream>>>(
-                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
-                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
-            break;
-        default:
-            exl3_w8a8_skinny_dp4a_svh_m1_kernel<1><<<grid, 128, 0, stream>>>(
-                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
-                svh_ptr, nullptr, nullptr, out_ptr, n, k);
-            break;
-    }
-    cuda_check(cudaGetLastError(), "exl3_w8a8_skinny_dp4a_svh_m1_kernel");
+    exl3_w8a8_input_transform_quant_i8_pair_m1_bf16(
+        input_bf16, gate_suh_f16, up_suh_f16,
+        scratch_gate_i8, scratch_gate_scale_f32,
+        scratch_up_i8, scratch_up_scale_f32, k, stream);
+    exl3_w8a8_skinny_gemv_m1_from_i8(
+        gate_svh_f16, gate_weights_nk_i8, gate_w_scales_f32,
+        scratch_gate_i8, scratch_gate_scale_f32, gate_output_bf16, n, k, stream);
+    exl3_w8a8_skinny_gemv_m1_from_i8(
+        up_svh_f16, up_weights_nk_i8, up_w_scales_f32,
+        scratch_up_i8, scratch_up_scale_f32, up_output_bf16, n, k, stream);
 }
 
 void Exl3W6A8TempI8Context::epilogue_only(const std::int32_t* accum_i32,

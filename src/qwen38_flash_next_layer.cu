@@ -1442,6 +1442,8 @@ struct LinearScratchRefs {
     cuda::W8A8Gemm* w8a8_gemm = nullptr;
     cuda::DeviceTensor* w8a8_act_i8 = nullptr;
     cuda::DeviceTensor* w8a8_act_scales_f32 = nullptr;
+    cuda::DeviceTensor* w8a8_act_i8_pair = nullptr;
+    cuda::DeviceTensor* w8a8_act_scales_pair_f32 = nullptr;
     cuda::DeviceTensor* w8a8_accum_i32 = nullptr;
     cuda::DeviceTensor* exl3_lin_a_had_f16 = nullptr;
     cuda::DeviceTensor* exl3_lin_split_c_f32 = nullptr;
@@ -1672,6 +1674,12 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         shared_params.w8a8_gemm = lin_scratch->w8a8_gemm;
         shared_params.w8a8_act_i8 = lin_scratch->w8a8_act_i8->data_as<std::int8_t>();
         shared_params.w8a8_act_scales_f32 = lin_scratch->w8a8_act_scales_f32->data_as<float>();
+        if (lin_scratch->w8a8_act_i8_pair && lin_scratch->w8a8_act_scales_pair_f32 &&
+            *lin_scratch->w8a8_act_i8_pair && *lin_scratch->w8a8_act_scales_pair_f32) {
+            shared_params.w8a8_act_i8_pair = lin_scratch->w8a8_act_i8_pair->data_as<std::int8_t>();
+            shared_params.w8a8_act_scales_pair_f32 =
+                lin_scratch->w8a8_act_scales_pair_f32->data_as<float>();
+        }
         shared_params.w8a8_accum_i32 = lin_scratch->w8a8_accum_i32->data_as<std::int32_t>();
         shared_params.w8a8_max_k = static_cast<int>(lin_scratch->w8a8_act_i8->shape()[1]);
         shared_params.w8a8_max_n = static_cast<int>(lin_scratch->w8a8_accum_i32->shape()[1]);
@@ -1954,6 +1962,8 @@ struct LinearWeight {
 struct W8A8DenseScratch {
     cuda::DeviceTensor w8a8_act_i8;
     cuda::DeviceTensor w8a8_act_scales_f32;
+    cuda::DeviceTensor w8a8_act_i8_pair;
+    cuda::DeviceTensor w8a8_act_scales_pair_f32;
     cuda::DeviceTensor w8a8_accum_i32;
     cuda::DeviceTensor exl3_w8a8_in_bf16;
     cuda::DeviceTensor exl3_w8a8_out_bf16;
@@ -2009,6 +2019,8 @@ void append_w8a8_dense_scratch_capacities(std::vector<std::size_t>& caps,
                                           bool use_exl3) {
     caps.push_back(max_tokens * static_cast<std::size_t>(w8a8_max_k));
     caps.push_back(max_tokens * sizeof(float));
+    caps.push_back(static_cast<std::size_t>(w8a8_max_k));
+    caps.push_back(sizeof(float));
     caps.push_back(max_tokens * static_cast<std::size_t>(w8a8_max_n) * sizeof(std::int32_t));
     if (use_exl3) {
         caps.push_back(max_tokens * static_cast<std::size_t>(exl3_max_k) * sizeof(std::uint16_t));
@@ -2026,6 +2038,8 @@ void allocate_w8a8_dense_scratch(cuda::DeviceBufferPool& pool,
                                  bool use_exl3) {
     ws.w8a8_act_i8 = cuda::DeviceTensor::allocate(pool, safetensors::DType::I8, {max_tokens, w8a8_max_k});
     ws.w8a8_act_scales_f32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_tokens});
+    ws.w8a8_act_i8_pair = cuda::DeviceTensor::allocate(pool, safetensors::DType::I8, {w8a8_max_k});
+    ws.w8a8_act_scales_pair_f32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {1});
     ws.w8a8_accum_i32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {max_tokens, w8a8_max_n});
     if (use_exl3) {
         ws.exl3_w8a8_in_bf16 = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, exl3_max_k});
@@ -2806,6 +2820,8 @@ struct Qwen38FlashNextLayer0::Impl {
             active_w8a8_gemm(),
             &w.w8a8_act_i8,
             &w.w8a8_act_scales_f32,
+            &w.w8a8_act_i8_pair,
+            &w.w8a8_act_scales_pair_f32,
             &w.w8a8_accum_i32,
             &g.exl3_lin_a_had_f16,
             &g.exl3_lin_split_c_f32,
@@ -3623,6 +3639,8 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
             active_w8a8_gemm(),
             &w.w8a8_act_i8,
             &w.w8a8_act_scales_f32,
+            &w.w8a8_act_i8_pair,
+            &w.w8a8_act_scales_pair_f32,
             &w.w8a8_accum_i32,
             &qs.exl3_lin_a_had_f16,
             &qs.exl3_lin_split_c_f32,

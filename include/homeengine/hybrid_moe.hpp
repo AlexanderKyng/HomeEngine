@@ -174,6 +174,8 @@ struct SharedExpertExecParams {
     cuda::W8A8Gemm* w8a8_gemm = nullptr;
     std::int8_t* w8a8_act_i8 = nullptr;
     float* w8a8_act_scales_f32 = nullptr;
+    std::int8_t* w8a8_act_i8_pair = nullptr;
+    float* w8a8_act_scales_pair_f32 = nullptr;
     std::int32_t* w8a8_accum_i32 = nullptr;
     int w8a8_max_k = 0;
     int w8a8_max_n = 0;

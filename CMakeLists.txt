@@ -663,6 +663,16 @@ if(BUILD_TESTING)
         TIMEOUT 120
     )
 
+    add_executable(exl3_w8a8_dual_transform_cuda_test
+        tests/exl3_w8a8_dual_transform_cuda_test.cu
+    )
+    target_link_libraries(exl3_w8a8_dual_transform_cuda_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME exl3_w8a8_dual_transform_cuda COMMAND exl3_w8a8_dual_transform_cuda_test)
+    set_tests_properties(exl3_w8a8_dual_transform_cuda PROPERTIES
+        PASS_REGULAR_EXPRESSION "EXL3_W8A8_DUAL_TRANSFORM_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_executable(qwen4_tp2_parity_test
         tests/qwen4_tp2_parity_test.cu
     )

@@ -1188,8 +1188,30 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                     proj.weight_scales_n_f32.data_as<const float>(), proj.svh_f16.data(),
                     out_bf16, num_tokens, proj.n, compute_stream);
             };
-            run_dense_proj(input_bf16, shared_w8a8_expert_.gate, s.d_shared_gate.data());
-            run_dense_proj(input_bf16, shared_w8a8_expert_.up, s.d_shared_up.data());
+            const auto& gate_proj = shared_w8a8_expert_.gate;
+            const auto& up_proj = shared_w8a8_expert_.up;
+            const bool paired_skinny = num_tokens == 1 &&
+                gate_proj.n % 128 == 0 && gate_proj.k % 128 == 0 &&
+                up_proj.n == gate_proj.n && up_proj.k == gate_proj.k &&
+                shared_params.w8a8_act_i8_pair != nullptr &&
+                shared_params.w8a8_act_scales_pair_f32 != nullptr;
+            if (paired_skinny) {
+                cuda::exl3_w8a8_skinny_gate_up_m1_bf16(
+                    input_bf16,
+                    gate_proj.suh_f16.data(), gate_proj.svh_f16.data(),
+                    gate_proj.weights_nk_i8.data_as<const std::int8_t>(),
+                    gate_proj.weight_scales_n_f32.data_as<const float>(),
+                    up_proj.suh_f16.data(), up_proj.svh_f16.data(),
+                    up_proj.weights_nk_i8.data_as<const std::int8_t>(),
+                    up_proj.weight_scales_n_f32.data_as<const float>(),
+                    shared_params.w8a8_act_i8, shared_params.w8a8_act_scales_f32,
+                    shared_params.w8a8_act_i8_pair, shared_params.w8a8_act_scales_pair_f32,
+                    s.d_shared_gate.data(), s.d_shared_up.data(), gate_proj.n, gate_proj.k,
+                    compute_stream);
+            } else {
+                run_dense_proj(input_bf16, gate_proj, s.d_shared_gate.data());
+                run_dense_proj(input_bf16, up_proj, s.d_shared_up.data());
+            }
             cuda::swiglu_bf16_raw(s.d_shared_gate.data(), s.d_shared_up.data(), s.d_shared_mid.data(),
                                   num_tokens * inter_dim_, compute_stream);
             run_dense_proj(s.d_shared_mid.data(), shared_w8a8_expert_.down, s.d_shared_out.data());
