@@ -1048,11 +1048,9 @@ public:
         base.max_batch_size = 1;
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
-        // Each session owns (max_passes+1) pass-state slots in every per-layer
-        // state pool; the pools must hold that times the number of concurrent
-        // sessions, otherwise acquire() fails with "no free preallocated CUDA
-        // buffer" once sessions overlap.
-        base.max_state_slots = (loop.max_passes + 1) * std::max(1, cfg_.max_sessions);
+        // Each session owns at most max_passes core states per layer. Match the
+        // preallocated pools to that bound instead of reserving an unused slot.
+        base.max_state_slots = loop.max_passes * std::max(1, cfg_.max_sessions);
         base.hidden_size = info.hidden_size;
         base.hc_count = info.hc_count;
         base.hc_lowrank = info.hc_lowrank;
