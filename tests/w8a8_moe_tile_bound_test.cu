@@ -33,7 +33,10 @@ public:
     std::size_t size() const noexcept { return count_; }
 
     void upload(const std::vector<T>& values) {
-        if (values.size() != count_) throw std::invalid_argument("upload size mismatch");
+        if (values.size() != count_) {
+            throw std::invalid_argument("upload size mismatch: expected " + std::to_string(count_) +
+                                        ", got " + std::to_string(values.size()));
+        }
         check(cudaMemcpy(data_, values.data(), count_ * sizeof(T), cudaMemcpyHostToDevice), "cudaMemcpy H2D");
     }
 
@@ -49,13 +52,18 @@ private:
 };
 
 struct ProjectionStorage {
-    DeviceArray<std::int8_t> weights{128 * 128};
-    DeviceArray<float> scales{128};
-    DeviceArray<__half> suh{128};
-    DeviceArray<__half> svh{128};
+    ProjectionStorage(int k, int n)
+        : weights(static_cast<std::size_t>(k) * n), scales(n), suh(k), svh(n), k(k), n(n) {}
+
+    DeviceArray<std::int8_t> weights;
+    DeviceArray<float> scales;
+    DeviceArray<__half> suh;
+    DeviceArray<__half> svh;
+    int k;
+    int n;
 
     homeengine::cuda::Exl3W8A8GpuPtrs ptrs() const {
-        return {weights.data(), scales.data(), suh.data(), svh.data(), 128, 128};
+        return {weights.data(), scales.data(), suh.data(), svh.data(), k, n};
     }
 };
 
@@ -66,23 +74,24 @@ int main() {
         constexpr int kNumTokens = 33;
         constexpr int kTopK = 1;
         constexpr int kNumExperts = 1;
-        constexpr int kHidden = 128;
+        constexpr int kHidden = 2048;
         constexpr int kInter = 128;
         constexpr int kPairs = kNumTokens * kTopK;
         constexpr std::uint16_t kPoisonBf16 = 0x4228;  // 42.0
 
         check(cudaSetDevice(0), "cudaSetDevice");
 
-        ProjectionStorage gate;
-        ProjectionStorage up;
-        ProjectionStorage down;
+        ProjectionStorage gate(kHidden, kInter);
+        ProjectionStorage up(kHidden, kInter);
+        ProjectionStorage down(kInter, kHidden);
         for (ProjectionStorage* proj : {&gate, &up, &down}) {
-            check(cudaMemset(proj->weights.data(), 0, proj->weights.size() * sizeof(std::int8_t)), "zero weights");
-            const std::vector<float> scales(kHidden, 1.0F);
-            const std::vector<__half> had_scales(kHidden, __float2half(1.0F));
+            proj->weights.upload(std::vector<std::int8_t>(proj->weights.size(), 1));
+            const std::vector<float> scales(proj->n, 1.0F);
+            const std::vector<__half> suh(proj->k, __float2half(1.0F));
+            const std::vector<__half> svh(proj->n, __float2half(1.0F));
             proj->scales.upload(scales);
-            proj->suh.upload(had_scales);
-            proj->svh.upload(had_scales);
+            proj->suh.upload(suh);
+            proj->svh.upload(svh);
         }
 
         DeviceArray<homeengine::cuda::Exl3W8A8GpuExpertPtrs> expert_table(1);
@@ -104,10 +113,11 @@ int main() {
         input.upload(std::vector<std::uint16_t>(kNumTokens * kHidden, 0x3f80));  // BF16 1.0
 
         const std::vector<std::uint16_t> poison(kPairs * kHidden, kPoisonBf16);
+        const std::vector<std::uint16_t> poison_inter(kPairs * kInter, kPoisonBf16);
         transformed.upload(poison);
-        gate_out.upload(poison);
-        up_out.upload(poison);
-        mid.upload(poison);
+        gate_out.upload(poison_inter);
+        up_out.upload(poison_inter);
+        mid.upload(poison_inter);
         pair_out.upload(poison);
         output.upload(std::vector<std::uint16_t>(kNumTokens * kHidden, kPoisonBf16));
 
@@ -124,12 +134,15 @@ int main() {
         if (actual_tiles[0] != 3) throw std::runtime_error("expected 3 route tiles for 33 pairs");
         const auto result = output.download();
         for (int token = 0; token < kNumTokens; ++token) {
+            bool wrote_nonzero = false;
             for (int col = 0; col < kHidden; ++col) {
                 const auto index = static_cast<std::size_t>(token) * kHidden + col;
-                if (result[index] != 0) {
-                    throw std::runtime_error("zero expert output was not written for token " + std::to_string(token));
+                if (result[index] == kPoisonBf16) {
+                    throw std::runtime_error("expert output was not written for token " + std::to_string(token));
                 }
+                wrote_nonzero = wrote_nonzero || result[index] != 0;
             }
+            if (!wrote_nonzero) throw std::runtime_error("expert output is zero for token " + std::to_string(token));
         }
 
         std::cout << "W8A8_MOE_TILE_BOUND_TEST_STATUS: PASS (pairs=" << kPairs
