@@ -2687,7 +2687,8 @@ void exl3_w8a8_moe_imma_kernel(
         : (projection == 0 ? &experts[tile.exp_id].gate : &experts[tile.exp_id].up);
     extern __shared__ std::int8_t a_shared[];
     const std::int8_t* a = activation_i8 + static_cast<std::size_t>(tile.sorted_start) * k;
-    const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_tile * 16) * k;
+    constexpr int kWmmaNTilesPerBlock = 2;
+    const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_tile * 32) * k;
     constexpr int kWmmaTileElements = 16 * 16;
     constexpr int kWarpsPerBlock = 4;
     constexpr int kSharedKChunk = 64;
@@ -2699,9 +2700,12 @@ void exl3_w8a8_moe_imma_kernel(
     const int warp_k_begin = warp_id * k_tiles_per_warp * 16;
     const int warp_k_end = min(k, warp_k_begin + k_tiles_per_warp * 16);
     wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> a_frag;
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag;
-    wmma::fill_fragment(c_frag, 0);
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag0;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag0;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int> c_frag1;
+    wmma::fill_fragment(c_frag0, 0);
+    wmma::fill_fragment(c_frag1, 0);
     for (int chunk_begin = warp_k_begin; chunk_begin < warp_k_end; chunk_begin += kSharedKChunk) {
         std::int8_t* warp_a = a_shared + warp_id * kSharedATileElements;
         for (int idx = lane_id; idx < kSharedATileElements; idx += warpSize) {
@@ -2715,26 +2719,42 @@ void exl3_w8a8_moe_imma_kernel(
         const int chunk_end = min(warp_k_end, chunk_begin + kSharedKChunk);
         for (int kk = 0; chunk_begin + kk < chunk_end; kk += 16) {
             wmma::load_matrix_sync(a_frag, warp_a + kk, kSharedKChunk);
-            wmma::load_matrix_sync(b_frag, b + chunk_begin + kk, k);
-            wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+            wmma::load_matrix_sync(b_frag0, b + chunk_begin + kk, k);
+            wmma::load_matrix_sync(b_frag1, b + 16 * k + chunk_begin + kk, k);
+            wmma::mma_sync(c_frag0, a_frag, b_frag0, c_frag0);
+            wmma::mma_sync(c_frag1, a_frag, b_frag1, c_frag1);
         }
         __syncwarp();
     }
-    __shared__ int accum[kWarpsPerBlock * kWmmaTileElements];
-    wmma::store_matrix_sync(accum + warp_id * kWmmaTileElements, c_frag, 16, wmma::mem_row_major);
+    __shared__ int accum[kWarpsPerBlock * kWmmaNTilesPerBlock * kWmmaTileElements];
+    int* warp_accum = accum + warp_id * kWmmaNTilesPerBlock * kWmmaTileElements;
+    wmma::store_matrix_sync(warp_accum, c_frag0, 16, wmma::mem_row_major);
+    wmma::store_matrix_sync(warp_accum + kWmmaTileElements, c_frag1, 16, wmma::mem_row_major);
     __syncthreads();
     for (int idx = static_cast<int>(threadIdx.x); idx < kWmmaTileElements; idx += blockDim.x) {
         const int row = idx / 16;
-        const int col = n_tile * 16 + idx % 16;
-        if (row < tile.len && col < n) {
+        const int col0 = n_tile * 32 + idx % 16;
+        const int col1 = col0 + 16;
+        if (row < tile.len) {
             const int pair = sorted_pairs[tile.sorted_start + row];
-            int accum_i32 = 0;
+            int accum_i32_0 = 0;
+            int accum_i32_1 = 0;
             for (int warp = 0; warp < kWarpsPerBlock; ++warp) {
-                accum_i32 += accum[warp * kWmmaTileElements + idx];
+                const int* warp_accum = accum + warp * kWmmaNTilesPerBlock * kWmmaTileElements;
+                accum_i32_0 += warp_accum[idx];
+                accum_i32_1 += warp_accum[kWmmaTileElements + idx];
             }
-            const float value = static_cast<float>(accum_i32) * activation_scales[tile.sorted_start + row] *
-                                proj->weight_scales_n_f32[col];
-            output[static_cast<std::size_t>(pair) * n + col] = __float2bfloat16_rn(value);
+            const float activation_scale = activation_scales[tile.sorted_start + row];
+            if (col0 < n) {
+                const float value0 = static_cast<float>(accum_i32_0) * activation_scale *
+                                     proj->weight_scales_n_f32[col0];
+                output[static_cast<std::size_t>(pair) * n + col0] = __float2bfloat16_rn(value0);
+            }
+            if (col1 < n) {
+                const float value1 = static_cast<float>(accum_i32_1) * activation_scale *
+                                     proj->weight_scales_n_f32[col1];
+                output[static_cast<std::size_t>(pair) * n + col1] = __float2bfloat16_rn(value1);
+            }
         }
     }
 }
@@ -3617,7 +3637,7 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
             transformed, activation_i8, activation_scales, total_pairs, k);
         cuda_check(cudaGetLastError(), "exl3_w8a8_quantize_rows_kernel");
 
-        const dim3 gemm_grid(static_cast<unsigned int>(n / 16),
+        const dim3 gemm_grid(static_cast<unsigned int>(n / 32),
                              static_cast<unsigned int>(max_tiles));
         constexpr int kSharedKChunk = 64;
         constexpr int kWarpsPerBlock = 4;
