@@ -171,6 +171,19 @@ void exl3_w8a8_input_transform_quant_i8_bf16(const void* input_bf16,
                                               int m,
                                               int k,
                                               cudaStream_t stream);
+// Fused small-M (m == 1) INT8 DP4A split-K GEMV with deterministic split reduction
+// and fused in-register H128 + svh output epilogue. Requires N and K multiples of 128.
+void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
+                                     const void* suh_f16,
+                                     const void* svh_f16,
+                                     const std::int8_t* weights_nk_i8,
+                                     const float* w_scales_f32,
+                                     std::int8_t* scratch_act_i8,
+                                     float* scratch_act_scale_f32,
+                                     void* output_bf16,
+                                     int n,
+                                     int k,
+                                     cudaStream_t stream);
 void exl3_w8a8_output_transform_bf16(const void* transformed_bf16,
                                      const void* svh_f16,
                                      void* output_bf16,

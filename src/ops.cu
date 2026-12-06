@@ -694,6 +694,56 @@ void bf16_gemv_n1_kernel(const __nv_bfloat16* __restrict__ a,
     }
 }
 
+template <typename OutT>
+__global__ __launch_bounds__(256)
+void bf16_gemv_small_n_m1_kernel(const __nv_bfloat16* __restrict__ a,
+                                 const __nv_bfloat16* __restrict__ w_nk,
+                                 OutT* __restrict__ out,
+                                 int n,
+                                 int k) {
+    const int col = static_cast<int>(blockIdx.x);
+    if (col >= n) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int k8 = k >> 3;
+    const auto* a8 = reinterpret_cast<const uint4*>(a);
+    const auto* w8 = reinterpret_cast<const uint4*>(w_nk + static_cast<std::size_t>(col) * k);
+    float sum = 0.0f;
+    for (int i = tid; i < k8; i += 256) {
+        const uint4 av = a8[i];
+        const uint4 wv = __ldg(&w8[i]);
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 af = __bfloat1622float2(a2[j]);
+            const float2 wf = __bfloat1622float2(w2[j]);
+            sum = fmaf(af.x, wf.x, sum);
+            sum = fmaf(af.y, wf.y, sum);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    }
+    __shared__ float warp_sums[8];
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    if (lane_id == 0) warp_sums[warp_id] = sum;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane_id < 8) ? warp_sums[lane_id] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane_id == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                out[col] = total;
+            } else {
+                out[col] = __float2bfloat16_rn(total);
+            }
+        }
+    }
+}
+
 void run_cublaslt_gemm(cublasLtHandle_t handle,
                        void* workspace,
                        std::size_t workspace_size,
@@ -712,6 +762,26 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
         throw std::invalid_argument("CublasBf16Gemm dimensions must be positive");
     }
     DeviceGuard guard(device);
+    if (m == 1 && n <= 256 && (k & 7) == 0 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
+        if (out_type == CUDA_R_16BF) {
+            bf16_gemv_small_n_m1_kernel<__nv_bfloat16><<<n, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<__nv_bfloat16*>(out_ptr),
+                n, k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_m1_kernel(bf16)");
+            return;
+        }
+        if (out_type == CUDA_R_32F) {
+            bf16_gemv_small_n_m1_kernel<float><<<n, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<float*>(out_ptr),
+                n, k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_m1_kernel(f32)");
+            return;
+        }
+    }
     if (n == 1 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
         if (out_type == CUDA_R_16BF) {
             bf16_gemv_n1_kernel<__nv_bfloat16><<<m, 256, 0, stream>>>(

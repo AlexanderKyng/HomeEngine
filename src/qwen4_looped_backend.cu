@@ -1563,22 +1563,31 @@ private:
         hr.gemm->linear(hr.down_act.data(), hr.final_up.data(), hr.up_out.data(), 1, hc_dim, hc_lowrank, stream);
         cuda::hc_mix_streams_bf16(
             hr.up_out.data(), hr.final_normed.data(), hr.collapsed.data(), 1, hc, hidden, stream);
-        cuda::exl3_w8a8_input_transform_quant_i8_bf16(
-            hr.collapsed.data(), hr.lm_head.suh.data(),
-            hr.head_act_i8.data_as<std::int8_t>(), hr.head_scales.data_as<float>(),
-            1, hidden, stream);
-        hr.head_gemm->matmul_prepared_raw(
-            hr.head_act_i8.data(),
-            hr.lm_head.w8a8_prepared_i8.data(),
-            hr.head_accum.data(),
-            1, hr.vocab_count, hidden, stream);
-        cuda::exl3_w8a8_dequant_output_transform_bf16(
-            hr.head_accum.data_as<const std::int32_t>(),
-            hr.head_scales.data_as<const float>(),
-            hr.lm_head.w8a8_scale_f32.data_as<const float>(),
-            hr.lm_head.svh.data(),
-            hr.logits.data(),
-            1, hr.vocab_count, stream);
+        if ((hr.vocab_count % 128) == 0 && (hidden % 128) == 0) {
+            cuda::exl3_w8a8_skinny_linear_m1_bf16(
+                hr.collapsed.data(), hr.lm_head.suh.data(), hr.lm_head.svh.data(),
+                hr.lm_head.w8a8_prepared_i8.data_as<const std::int8_t>(),
+                hr.lm_head.w8a8_scale_f32.data_as<const float>(),
+                hr.head_act_i8.data_as<std::int8_t>(), hr.head_scales.data_as<float>(),
+                hr.logits.data(), hr.vocab_count, hidden, stream);
+        } else {
+            cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                hr.collapsed.data(), hr.lm_head.suh.data(),
+                hr.head_act_i8.data_as<std::int8_t>(), hr.head_scales.data_as<float>(),
+                1, hidden, stream);
+            hr.head_gemm->matmul_prepared_raw(
+                hr.head_act_i8.data(),
+                hr.lm_head.w8a8_prepared_i8.data(),
+                hr.head_accum.data(),
+                1, hr.vocab_count, hidden, stream);
+            cuda::exl3_w8a8_dequant_output_transform_bf16(
+                hr.head_accum.data_as<const std::int32_t>(),
+                hr.head_scales.data_as<const float>(),
+                hr.lm_head.w8a8_scale_f32.data_as<const float>(),
+                hr.lm_head.svh.data(),
+                hr.logits.data(),
+                1, hr.vocab_count, stream);
+        }
         const std::size_t logits_bytes = static_cast<std::size_t>(hr.vocab_count) * sizeof(std::uint16_t);
         cuda_check(cudaMemcpyAsync(host_dst, hr.logits.data(), logits_bytes, cudaMemcpyDeviceToHost, stream),
                    "d2h sharded logits");

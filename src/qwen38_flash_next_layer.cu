@@ -2189,6 +2189,21 @@ void run_linear_weight(LinearWeight& w,
             throw std::logic_error("EXL3 W8A8 projection scratch was not initialized");
         }
         const auto exl3 = w.exl3_w.ptrs();
+        if (m == 1 && (w.n % 128) == 0 && (w.k % 128) == 0) {
+            cuda::exl3_w8a8_skinny_linear_m1_bf16(
+                input.data(),
+                exl3.suh_f16,
+                exl3.svh_f16,
+                w.w8a8_prepared_i8.data_as<const std::int8_t>(),
+                w.w8a8_scale_f32.data_as<const float>(),
+                s.w8a8_act_i8->data_as<std::int8_t>(),
+                s.w8a8_act_scales_f32->data_as<float>(),
+                output.data(),
+                w.n,
+                w.k,
+                stream);
+            return;
+        }
         cuda::exl3_w8a8_input_transform_quant_i8_bf16(
             input.data(),
             exl3.suh_f16,

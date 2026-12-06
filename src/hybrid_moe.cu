@@ -1164,6 +1164,15 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
             shared_params.w8a8_act_scales_f32 != nullptr && shared_params.w8a8_accum_i32 != nullptr &&
             shared_params.w8a8_max_k >= req_k && shared_params.w8a8_max_n >= req_n) {
             auto run_dense_proj = [&](const void* in_bf16, const OwnedGpuW8A8Projection& proj, void* out_bf16) {
+                if (num_tokens == 1 && (proj.n % 128) == 0 && (proj.k % 128) == 0) {
+                    cuda::exl3_w8a8_skinny_linear_m1_bf16(
+                        in_bf16, proj.suh_f16.data(), proj.svh_f16.data(),
+                        proj.weights_nk_i8.data_as<const std::int8_t>(),
+                        proj.weight_scales_n_f32.data_as<const float>(),
+                        shared_params.w8a8_act_i8, shared_params.w8a8_act_scales_f32,
+                        out_bf16, proj.n, proj.k, compute_stream);
+                    return;
+                }
                 cuda::exl3_w8a8_input_transform_quant_i8_bf16(
                     in_bf16, proj.suh_f16.data(), shared_params.w8a8_act_i8,
                     shared_params.w8a8_act_scales_f32, num_tokens, proj.k, compute_stream);

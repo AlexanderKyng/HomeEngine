@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -4711,6 +4712,254 @@ void exl3_w8a8_dequant_output_transform_bf16(const std::int32_t* accum_i32,
         static_cast<const __half*>(svh_f16),
         static_cast<__nv_bfloat16*>(output_bf16), m, n);
     cuda_check(cudaGetLastError(), "exl3_i32_to_had128_bf16_epilogue_kernel");
+}
+
+namespace {
+
+constexpr int kSkinnyMaxSplitTiles = 256;  // max (n / 128) * SPLIT_K for split_accum (128 KB)
+constexpr int kSkinnyMaxNb = 256;          // max (n / 128) for arrival counters (1 KB)
+
+struct SkinnySplitWorkspace {
+    std::int32_t* accum = nullptr;
+    std::uint32_t* counters = nullptr;
+};
+
+SkinnySplitWorkspace& get_skinny_workspace(int device, bool allow_alloc) {
+    static std::mutex ws_mutex;
+    static std::map<int, SkinnySplitWorkspace> ws_map;
+    std::lock_guard<std::mutex> lock(ws_mutex);
+    auto& entry = ws_map[device];
+    if (!entry.accum && allow_alloc) {
+        cuda_check(cudaSetDevice(device), "skinny ws setDevice");
+        std::int32_t* acc = nullptr;
+        std::uint32_t* cnt = nullptr;
+        cuda_check(cudaMalloc(&acc, static_cast<std::size_t>(kSkinnyMaxSplitTiles) * 128 * sizeof(std::int32_t)),
+                   "skinny ws accum");
+        cuda_check(cudaMalloc(&cnt, static_cast<std::size_t>(kSkinnyMaxNb) * sizeof(std::uint32_t)),
+                   "skinny ws counters");
+        cuda_check(cudaMemset(cnt, 0, static_cast<std::size_t>(kSkinnyMaxNb) * sizeof(std::uint32_t)),
+                   "skinny ws memset counters");
+        entry.accum = acc;
+        entry.counters = cnt;
+    }
+    return entry;
+}
+
+template <int kSplitK>
+__global__ __launch_bounds__(128)
+void exl3_w8a8_skinny_dp4a_svh_m1_kernel(const std::int8_t* __restrict__ act_i8,
+                                         const float* __restrict__ act_scales_f32,
+                                         const std::int8_t* __restrict__ weights_nk_i8,
+                                         const float* __restrict__ w_scales_f32,
+                                         const __half* __restrict__ svh_f16,
+                                         std::int32_t* __restrict__ split_accum,
+                                         std::uint32_t* __restrict__ counters,
+                                         __nv_bfloat16* __restrict__ out_bf16,
+                                         int n,
+                                         int k) {
+    const int nb = static_cast<int>(blockIdx.x);
+    const int split = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;   // 0..7 (8 rows in parallel per warp)
+    const int kl = lane & 3;   // 0..3 (4 int4 loads along K)
+    const int row_base = warp_id * 32 + g;
+
+    const int k_slice = k / kSplitK;
+    const int k_lo = split * k_slice;
+    const int k_slice_int4 = k_slice >> 4;
+    const int total_k_int4 = k >> 4;
+    const auto* w4 = reinterpret_cast<const int4*>(weights_nk_i8);
+
+    __shared__ int4 sh_act[128];
+    int acc[4] = {0, 0, 0, 0};
+
+    for (int tile_base = 0; tile_base < k_slice_int4; tile_base += 128) {
+        const int tile_len = min(128, k_slice_int4 - tile_base);
+        const auto* act4 = reinterpret_cast<const int4*>(act_i8 + k_lo + (tile_base << 4));
+        if (tid < tile_len) {
+            sh_act[tid] = act4[tid];
+        }
+        __syncthreads();
+
+        for (int k4 = kl; k4 < tile_len; k4 += 4) {
+            const int4 a = sh_act[k4];
+            const std::size_t k_idx = static_cast<std::size_t>(k_lo >> 4) + tile_base + k4;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int row = nb * 128 + row_base + it * 8;
+                const int4 w = __ldg(&w4[static_cast<std::size_t>(row) * total_k_int4 + k_idx]);
+                acc[it] = __dp4a(a.x, w.x, acc[it]);
+                acc[it] = __dp4a(a.y, w.y, acc[it]);
+                acc[it] = __dp4a(a.z, w.z, acc[it]);
+                acc[it] = __dp4a(a.w, w.w, acc[it]);
+            }
+        }
+        if (tile_base + 128 < k_slice_int4) {
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        acc[it] += __shfl_xor_sync(0xffffffffu, acc[it], 2);
+        acc[it] += __shfl_xor_sync(0xffffffffu, acc[it], 1);
+    }
+
+    auto apply_had_svh_store = [&](int4 raw4) {
+        const std::size_t col_base = static_cast<std::size_t>(nb) * 128 + static_cast<std::size_t>(lane) * 4;
+        const float sa = *act_scales_f32;
+        const float4 ws = *reinterpret_cast<const float4*>(w_scales_f32 + col_base);
+        const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
+        float v0 = __fmul_rn(static_cast<float>(raw4.x) * sa, ws.x);
+        float v1 = __fmul_rn(static_cast<float>(raw4.y) * sa, ws.y);
+        float v2 = __fmul_rn(static_cast<float>(raw4.z) * sa, ws.z);
+        float v3 = __fmul_rn(static_cast<float>(raw4.w) * sa, ws.w);
+        had128_warp_4elem(v0, v1, v2, v3, lane);
+        const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+        uint2 out_u2;
+        auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+        ob[0] = __floats2bfloat162_rn(v0 * __half2float(sv[0]), v1 * __half2float(sv[1]));
+        ob[1] = __floats2bfloat162_rn(v2 * __half2float(sv[2]), v3 * __half2float(sv[3]));
+        *reinterpret_cast<uint2*>(out_bf16 + col_base) = out_u2;
+    };
+
+    if constexpr (kSplitK == 1) {
+        auto* sh_red = reinterpret_cast<std::int32_t*>(sh_act);
+        __syncthreads();
+        if (kl == 0) {
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                sh_red[row_base + it * 8] = acc[it];
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            const int4 raw4 = *reinterpret_cast<const int4*>(&sh_red[lane * 4]);
+            apply_had_svh_store(raw4);
+        }
+        return;
+    }
+
+    const std::size_t tile_base = static_cast<std::size_t>(nb) * kSplitK * 128;
+    const std::size_t split_base = tile_base + static_cast<std::size_t>(split) * 128;
+    if (kl == 0) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            split_accum[split_base + row_base + it * 8] = acc[it];
+        }
+    }
+    __threadfence();
+    __syncthreads();
+
+    __shared__ int sh_arrived;
+    if (tid == 0) {
+        sh_arrived = static_cast<int>(atomicAdd(&counters[nb], 1u));
+    }
+    __syncthreads();
+
+    if (sh_arrived == kSplitK - 1) {
+        if (warp_id == 0) {
+            int4 sum4{0, 0, 0, 0};
+            #pragma unroll
+            for (int s = 0; s < kSplitK; ++s) {
+                const int4 p = __ldcg(reinterpret_cast<const int4*>(
+                    split_accum + tile_base + static_cast<std::size_t>(s) * 128 + lane * 4));
+                sum4.x += p.x;
+                sum4.y += p.y;
+                sum4.z += p.z;
+                sum4.w += p.w;
+            }
+            apply_had_svh_store(sum4);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            atomicExch(&counters[nb], 0u);
+        }
+    }
+}
+
+}  // namespace
+
+void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
+                                     const void* suh_f16,
+                                     const void* svh_f16,
+                                     const std::int8_t* weights_nk_i8,
+                                     const float* w_scales_f32,
+                                     std::int8_t* scratch_act_i8,
+                                     float* scratch_act_scale_f32,
+                                     void* output_bf16,
+                                     int n,
+                                     int k,
+                                     cudaStream_t stream) {
+    if (n <= 0 || k <= 0 || (n % 128) != 0 || (k % 128) != 0) {
+        throw std::invalid_argument("exl3_w8a8_skinny_linear_m1_bf16: invalid dimensions");
+    }
+    if (!input_bf16 || !suh_f16 || !svh_f16 || !weights_nk_i8 || !w_scales_f32 ||
+        !scratch_act_i8 || !scratch_act_scale_f32 || !output_bf16) {
+        throw std::invalid_argument("exl3_w8a8_skinny_linear_m1_bf16: null pointer");
+    }
+
+    exl3_w8a8_input_transform_quant_i8_bf16(
+        input_bf16, suh_f16, scratch_act_i8, scratch_act_scale_f32, 1, k, stream);
+
+    const int nb = n / 128;
+    int split_k = 1;
+    if (nb < 64 && nb <= kSkinnyMaxNb) {
+        for (int candidate : {16, 8, 4, 2}) {
+            if ((k % (candidate * 64)) == 0 && nb * candidate <= 164 && nb * candidate <= kSkinnyMaxSplitTiles) {
+                split_k = candidate;
+                break;
+            }
+        }
+    }
+
+    SkinnySplitWorkspace ws{};
+    if (split_k > 1) {
+        int dev = 0;
+        cuda_check(cudaGetDevice(&dev), "skinny getDevice");
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool is_capturing =
+            cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone;
+        ws = get_skinny_workspace(dev, !is_capturing);
+        if (!ws.accum || !ws.counters) {
+            split_k = 1;
+        }
+    }
+
+    const dim3 grid(static_cast<unsigned int>(nb), static_cast<unsigned int>(split_k));
+    const auto* svh_ptr = static_cast<const __half*>(svh_f16);
+    auto* out_ptr = static_cast<__nv_bfloat16*>(output_bf16);
+    switch (split_k) {
+        case 16:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<16><<<grid, 128, 0, stream>>>(
+                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
+                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
+            break;
+        case 8:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<8><<<grid, 128, 0, stream>>>(
+                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
+                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
+            break;
+        case 4:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<4><<<grid, 128, 0, stream>>>(
+                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
+                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
+            break;
+        case 2:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<2><<<grid, 128, 0, stream>>>(
+                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
+                svh_ptr, ws.accum, ws.counters, out_ptr, n, k);
+            break;
+        default:
+            exl3_w8a8_skinny_dp4a_svh_m1_kernel<1><<<grid, 128, 0, stream>>>(
+                scratch_act_i8, scratch_act_scale_f32, weights_nk_i8, w_scales_f32,
+                svh_ptr, nullptr, nullptr, out_ptr, n, k);
+            break;
+    }
+    cuda_check(cudaGetLastError(), "exl3_w8a8_skinny_dp4a_svh_m1_kernel");
 }
 
 void Exl3W6A8TempI8Context::epilogue_only(const std::int32_t* accum_i32,
