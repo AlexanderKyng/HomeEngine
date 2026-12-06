@@ -3581,6 +3581,7 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
     auto* up = static_cast<__nv_bfloat16*>(scratch.up_bf16);
     auto* mid = static_cast<__nv_bfloat16*>(scratch.mid_bf16);
     auto* pair_out = static_cast<__nv_bfloat16*>(scratch.pair_out_bf16);
+    const int max_tiles = std::min(total_pairs, num_experts);
 
     exl3_moe_build_tiles_kernel<<<1, 512, 0, stream>>>(
         d_topk_ids, total_pairs, num_experts, scratch.exp_counts, scratch.exp_offsets,
@@ -3589,7 +3590,7 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
 
     const auto run_projection = [&](int projection, int k, int n, __nv_bfloat16* dst) {
         const dim3 transform_grid(static_cast<unsigned int>(k / 128),
-                                  static_cast<unsigned int>(total_pairs));
+                                  static_cast<unsigned int>(max_tiles));
         exl3_w8a8_moe_transform_input_kernel<<<transform_grid, 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
             scratch.num_tiles, scratch.sorted_pairs, transformed, topk, k, projection);
@@ -3600,14 +3601,14 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
         cuda_check(cudaGetLastError(), "exl3_w8a8_quantize_rows_kernel");
 
         const dim3 gemm_grid(static_cast<unsigned int>(n / 16),
-                             static_cast<unsigned int>(total_pairs));
+                             static_cast<unsigned int>(max_tiles));
         exl3_w8a8_moe_imma_kernel<<<gemm_grid, 128, static_cast<std::size_t>(16 * k), stream>>>(
             activation_i8, activation_scales, d_experts, scratch.tiles, scratch.num_tiles,
             scratch.sorted_pairs, dst, n, k, projection);
         cuda_check(cudaGetLastError(), "exl3_w8a8_moe_imma_kernel");
 
         const dim3 output_grid(static_cast<unsigned int>(n / 128),
-                               static_cast<unsigned int>(total_pairs));
+                               static_cast<unsigned int>(max_tiles));
         exl3_w8a8_moe_output_transform_kernel<<<output_grid, 32, 0, stream>>>(
             d_experts, scratch.tiles, scratch.num_tiles, scratch.sorted_pairs,
             dst, n, projection);
