@@ -1624,8 +1624,10 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(M * max_blocks * sizeof(std::uint32_t));
     caps.push_back(M * max_selected * sizeof(std::int32_t));
     caps.push_back(M * sizeof(std::int32_t));
+#if HOMEENGINE_ENABLE_QSA_BF16_TC
     caps.push_back(qsa_sparse_gqa_tc_workspace_bytes(
         static_cast<int>(M), attn.max_selected_tokens(), attn.num_attention_heads, attn.head_dim));
+#endif
     caps.push_back(B * S * sizeof(std::int32_t));
     caps.push_back(B * S * sizeof(std::int32_t));
     caps.push_back(B * sizeof(std::int32_t));
@@ -1672,11 +1674,13 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
     qs.block_scores_u32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_blocks});
     qs.selected_indices = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_selected});
     qs.selected_counts = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M});
+#if HOMEENGINE_ENABLE_QSA_BF16_TC
     const std::size_t qsa_tc_workspace_bytes = qsa_sparse_gqa_tc_workspace_bytes(
         M, max_selected, attn.num_attention_heads, attn.head_dim);
     qs.qsa_tc_partial_f32 = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::F32,
         {static_cast<std::int64_t>(qsa_tc_workspace_bytes / sizeof(float))});
+#endif
     qs.vis_pos = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {B, S});
     qs.vis_prefix = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {B, S});
     qs.total_vis = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {B});
@@ -3926,8 +3930,13 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         past_len,
         config_.layer_idx,
         stream,
+#if HOMEENGINE_ENABLE_QSA_BF16_TC
         qs.qsa_tc_partial_f32.data(),
         qs.qsa_tc_partial_f32.byte_size());
+#else
+        nullptr,
+        0);
+#endif
 
     state.current_seq_len = total_kv_len;
 

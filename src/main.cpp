@@ -67,8 +67,8 @@ void print_usage(std::ostream& out) {
         << "      OpenAI-compatible HTTP server (GET /v1/models, GET /healthz,\n"
         << "      POST /v1/chat/completions with streaming SSE). Default port: 8645.\n"
         << "      (8=H, 6=O, 4=M, 5=E -> HOME). Override with --port N.\n"
-        << "      --backend qwen4: --checkpoint EXL3_DIR --adapter A.safetensors --tokenizer DIR\n"
-        << "      --loop-passes T (T=1 vanilla, T=3 looped; clamped to adapter max_trained_passes)\n"
+        << "      --backend qwen4: --checkpoint EXL3_DIR --tokenizer DIR [--adapter A.safetensors]\n"
+        << "      --loop-passes T (defaults to T=1 without an adapter; recurrent passes require one)\n"
         << "      --loop-cd-omega W (override LoopCD omega, e.g. 0.15; default from adapter JSON)\n"
         << "      --ple / --no-ple (enable/disable INT8 PLE/Engram layer; default enabled)\n"
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
@@ -1595,13 +1595,17 @@ int run_serve(int argc, char** argv) {
         if (!tokenizer.empty()) mock.tokenizer_dir = tokenizer;
         cfg.backend = homeengine::server::create_mock_backend(mock);
     } else if (backend == "qwen4") {
-        if (checkpoint.empty() || adapter.empty() || tokenizer.empty())
-            throw std::invalid_argument("serve --backend qwen4 requires --checkpoint, --adapter and --tokenizer");
+        if (checkpoint.empty() || tokenizer.empty())
+            throw std::invalid_argument("serve --backend qwen4 requires --checkpoint and --tokenizer");
+        if (adapter.empty() && !adapter_json.empty())
+            throw std::invalid_argument("serve --backend qwen4 --adapter-json requires --adapter");
         q4.checkpoint_dir = checkpoint;
         q4.adapter_path = adapter;
         q4.adapter_json = adapter_json;
         q4.tokenizer_dir = tokenizer;
-        q4.model_id = model_id.empty() ? "Qwen4-35B-A3B-looped" : model_id;
+        q4.model_id = model_id.empty()
+            ? (adapter.empty() ? "Qwen4-35B-A3B" : "Qwen4-35B-A3B-looped")
+            : model_id;
         cfg.backend = homeengine::server::create_qwen4_looped_backend(q4);
     } else {
         throw std::invalid_argument("unknown --backend: " + backend + " (expected mock|qwen4)");

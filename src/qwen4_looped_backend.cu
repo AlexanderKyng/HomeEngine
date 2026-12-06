@@ -40,6 +40,7 @@ namespace {
 using namespace homeengine;
 using looped::ILoopRange;
 using looped::LoopedQwen4Adapter;
+using looped::LoopedQwen4LoopConfig;
 using looped::LoopedQwen4Tp2Config;
 using looped::LoopedQwen4Tp2Executor;
 using runtime::CheckpointStore;
@@ -1127,12 +1128,31 @@ public:
         probe_hc_lowrank_ = info.hc_lowrank;
         eos_ = read_eos_ids(probe.resolved_dir);
 
-        // ---- adapter ----
-        adapter_ = std::make_shared<LoopedQwen4Adapter>(
-            LoopedQwen4Adapter::load(cfg_.adapter_path, cfg_.adapter_json));
-        const auto& loop = adapter_->loop_config();
+        // A missing adapter selects the stock single-pass layer schedule. The
+        // extra workspace-entry and cross-pass weights are only used for T > 1.
+        if (cfg_.adapter_path.empty()) {
+            if (!cfg_.adapter_json.empty())
+                throw std::invalid_argument("qwen4_looped_backend: adapter_json requires adapter_path");
+            if (cfg_.loop_passes > 1)
+                throw std::invalid_argument("qwen4_looped_backend: recurrent passes require an adapter");
+            loop_config_.num_hidden_layers = info.num_hidden_layers;
+            loop_config_.hidden_size = info.hidden_size;
+            loop_config_.hc_count = info.hc_count;
+            loop_config_.num_passes = 1;
+            loop_config_.max_passes = 1;
+            loop_config_.max_trained_passes = 1;
+            loop_config_.per_pass_conditioning = false;
+            loop_config_.loop_cd_omega = 0.0;
+        } else {
+            adapter_ = std::make_shared<LoopedQwen4Adapter>(
+                LoopedQwen4Adapter::load(cfg_.adapter_path, cfg_.adapter_json));
+            loop_config_ = adapter_->loop_config();
+        }
+        const auto& loop = loop_config_;
         if (loop.hidden_size != info.hidden_size || loop.hc_count != info.hc_count)
-            throw std::runtime_error("qwen4_looped_backend: adapter/checkpoint HC geometry mismatch");
+            throw std::runtime_error("qwen4_looped_backend: loop/checkpoint HC geometry mismatch");
+        if (cfg_.model_id.empty())
+            cfg_.model_id = adapter_ ? "Qwen4-35B-A3B-looped" : "Qwen4-35B-A3B";
 
         // ---- model-level weights & per-rank sharded lm_head ----
         const int hidden = info.hidden_size;
@@ -1264,8 +1284,10 @@ public:
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
         const int max_sessions = std::max(1, cfg_.max_sessions);
-        const int effective_passes = std::clamp(
-            (cfg_.loop_passes > 0) ? cfg_.loop_passes : loop.num_passes, 1, loop.max_passes);
+        const int requested_passes = cfg_.loop_passes > 0 ? cfg_.loop_passes : loop.num_passes;
+        if (!adapter_ && requested_passes != 1)
+            throw std::invalid_argument("qwen4_looped_backend: recurrent passes require an adapter");
+        const int effective_passes = std::clamp(requested_passes, 1, loop.max_passes);
         base.max_state_slots = effective_passes * max_sessions;
         base.tp_size = 2;
         base.hidden_size = info.hidden_size;
@@ -1364,7 +1386,8 @@ public:
 
     [[nodiscard]] std::string model_id() const override { return cfg_.model_id; }
     [[nodiscard]] std::string backend_name() const override {
-        return "qwen4-moe-loop37-tp2-nvlink-T" + std::to_string(passes_);
+        return adapter_ ? "qwen4-moe-loop37-tp2-nvlink-T" + std::to_string(passes_)
+                        : "qwen4-moe-tp2-nvlink-vanilla-T1";
     }
     [[nodiscard]] int vocab_size() const override { return vocab_; }
     [[nodiscard]] std::vector<std::int32_t> eos_token_ids() const override { return eos_; }
@@ -1411,9 +1434,9 @@ public:
 
     std::vector<float> forward_last_logits(Session& session, const std::vector<std::int32_t>& tokens) override {
         auto& qs = static_cast<Qwen4Session&>(session);
-        const int hidden = adapter_->loop_config().hidden_size;
-        const int hc_dim = adapter_->loop_config().hc_hidden();
-        const int hc = adapter_->loop_config().hc_count;
+        const int hidden = loop_config_.hidden_size;
+        const int hc_dim = loop_config_.hc_hidden();
+        const int hc = loop_config_.hc_count;
         const int hc_lowrank = probe_hc_lowrank_;
         const int chunk = cfg_.prefill_chunk;
         cudaStream_t stream = executor_->stream(0);
@@ -1527,6 +1550,7 @@ private:
     Qwen4LoopedBackendConfig cfg_;
     ChatWorker worker_;
     std::shared_ptr<LoopedQwen4Adapter> adapter_;
+    LoopedQwen4LoopConfig loop_config_;
     std::shared_ptr<CheckpointStore> store_;
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
     std::shared_ptr<PlePeerSync> ple_sync_;

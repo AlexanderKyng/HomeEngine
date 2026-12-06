@@ -23,11 +23,11 @@ namespace homeengine::server {
 
 struct Qwen4LoopedBackendConfig {
     std::filesystem::path checkpoint_dir;  // EXL3 qwen4_moe checkpoint directory
-    std::filesystem::path adapter_path;    // ckpt_best_alesha_v3.safetensors
-    std::filesystem::path adapter_json;    // optional sidecar JSON
+    std::filesystem::path adapter_path;    // optional; required for recurrent passes
+    std::filesystem::path adapter_json;    // optional sidecar JSON when adapter_path is set
     std::filesystem::path tokenizer_dir;   // Qwen4 checkpoint (tokenizer-compat)
-    std::string model_id = "Qwen4-35B-A3B-looped";
-    int loop_passes = 3;                   // serving T; clamped to max_trained_passes
+    std::string model_id;
+    int loop_passes = 0;                   // 0 uses adapter default or vanilla T=1
     int max_context = 16384;               // server-side context cap (model: 1M); sizes QSA state pools
     int prefill_chunk = 256;               // tokens per executor forward; per-layer scratch pools
                                            // scale with this (~0.85 GiB/layer at 2048), and resident

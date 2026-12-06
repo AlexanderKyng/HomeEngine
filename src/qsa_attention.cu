@@ -25,15 +25,21 @@
 namespace homeengine::runtime {
 namespace {
 
+#ifndef HOMEENGINE_ENABLE_QSA_BF16_TC
+#define HOMEENGINE_ENABLE_QSA_BF16_TC 1
+#endif
+
 constexpr int kMaxQsaSelected = 2051;
 constexpr int kQsaTcTileKeys = 32;
 constexpr int kQsaTcTargetCtas = 512;
+#if HOMEENGINE_ENABLE_QSA_BF16_TC
 constexpr int kQsaTcHeadsPerKv = 8;
 constexpr int kQsaTcMmaRows = 16;
 constexpr std::size_t kQsaTcSharedBytes =
     (16 * 256 + 4 * kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) * sizeof(__nv_bfloat16) +
     (2 * 16 * kQsaTcTileKeys + kQsaTcHeadsPerKv * kQsaTcTileKeys +
      kQsaTcHeadsPerKv * 256 + 4 * 16 * 16 + 6 * kQsaTcHeadsPerKv) * sizeof(float);
+#endif
 
 #if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
 thread_local int g_qsa_phase0_pass = -1;
@@ -1007,6 +1013,7 @@ void qsa_sparse_gqa_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
     }
 }
 
+#if HOMEENGINE_ENABLE_QSA_BF16_TC
 __device__ __forceinline__ void qsa_cp_async_16(void* shared_dst,
                                                 const void* global_src,
                                                 bool valid) {
@@ -1390,6 +1397,7 @@ void qsa_sparse_gqa_tc_reduce_kernel(const __nv_bfloat16* __restrict__ gate_stat
             __float2bfloat16(__bfloat162float(attention_bf16) * __bfloat162float(sigmoid_bf16));
     }
 }
+#endif
 
 __global__ __launch_bounds__(256)
 void dense_causal_gqa_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
@@ -2178,6 +2186,7 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
         throw std::invalid_argument("num_q_heads must be divisible by num_kv_heads");
     }
     bool used_tensor_cores = false;
+#if HOMEENGINE_ENABLE_QSA_BF16_TC
     const int rows = batch_size * seq_len;
     const int active_key_bound = std::min(max_selected, past_len + seq_len);
     if (tc_partial_workspace != nullptr && active_key_bound >= 128 &&
@@ -2243,6 +2252,10 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
         cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_tc_reduce_kernel");
         used_tensor_cores = true;
     }
+#else
+    (void)tc_partial_workspace;
+    (void)tc_partial_workspace_bytes;
+#endif
 
     if (!used_tensor_cores) {
         const dim3 grid(static_cast<unsigned int>(num_q_heads),

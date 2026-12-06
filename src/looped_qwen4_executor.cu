@@ -23,11 +23,18 @@ LoopedQwen4Executor::LoopedQwen4Executor(LoopedQwen4ExecutorConfig config,
                                          std::shared_ptr<LoopedQwen4Adapter> adapter)
     : config_(std::move(config)), adapter_(std::move(adapter)) {
     if (!config_.range_factory) throw std::runtime_error("looped_qwen4: range_factory required");
-    if (!adapter_) throw std::runtime_error("looped_qwen4: adapter required");
-    if (adapter_->loop_config().hc_count != config_.loop.hc_count ||
-        adapter_->loop_config().hidden_size != config_.loop.hidden_size)
-        throw std::runtime_error("looped_qwen4: adapter/config dimension mismatch");
-    config_.loop = adapter_->loop_config();
+    if (adapter_) {
+        if (adapter_->loop_config().hc_count != config_.loop.hc_count ||
+            adapter_->loop_config().hidden_size != config_.loop.hidden_size)
+            throw std::runtime_error("looped_qwen4: adapter/config dimension mismatch");
+        config_.loop = adapter_->loop_config();
+    } else {
+        const int requested = config_.requested_passes > 0
+            ? config_.requested_passes
+            : config_.loop.num_passes;
+        if (requested != 1)
+            throw std::invalid_argument("looped_qwen4: recurrent passes require an adapter");
+    }
     if (config_.loop_cd_omega_override >= 0.0) {
         config_.loop.loop_cd_omega = config_.loop_cd_omega_override;
     }
@@ -55,7 +62,7 @@ LoopedQwen4Executor::LoopedQwen4Executor(LoopedQwen4ExecutorConfig config,
     prelude_ = config_.range_factory(0, cs);
     coda_ = config_.range_factory(ce, config_.loop.num_hidden_layers - ce);
 
-    device_weights_ = adapter_->upload_weights(config_.device_id);
+    if (adapter_) device_weights_ = adapter_->upload_weights(config_.device_id);
     kernel_ws_ = std::make_unique<kernels::KernelWorkspace>(config_.device_id);
 
     // HUAM registry: per-pass core state bytes estimated from the segment states is

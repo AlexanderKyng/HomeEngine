@@ -322,10 +322,15 @@ struct LoopedQwen4Tp2Executor::Impl {
 
     Impl(LoopedQwen4Tp2Config config, std::shared_ptr<LoopedQwen4Adapter> a) : cfg(std::move(config)), adapter(std::move(a)) {
         if (!cfg.range_factory) throw std::runtime_error("looped_qwen4_tp2: range_factory required");
-        if (!adapter) throw std::runtime_error("looped_qwen4_tp2: adapter required");
         if (cfg.devices[0] == cfg.devices[1]) throw std::runtime_error("looped_qwen4_tp2: devices must differ");
         devices = cfg.devices;
-        cfg.loop = adapter->loop_config();
+        if (adapter) {
+            cfg.loop = adapter->loop_config();
+        } else {
+            const int requested = cfg.requested_passes > 0 ? cfg.requested_passes : cfg.loop.num_passes;
+            if (requested != 1)
+                throw std::invalid_argument("looped_qwen4_tp2: recurrent passes require an adapter");
+        }
 
         if (!cfg.tensor_parallel) {
             // Snap the split to the nearest core-segment boundary inside [core_start, core_end].

@@ -20,6 +20,8 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
+option(HOMEENGINE_ENABLE_QSA_BF16_TC "Enable the native BF16 QSA Tensor Core path" ON)
+
 add_executable(homeengine
     src/main.cpp
     src/probe.cu
@@ -256,6 +258,11 @@ target_include_directories(homeengine_runtime PUBLIC include)
 target_compile_definitions(homeengine_runtime PUBLIC
     HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
+if(HOMEENGINE_ENABLE_QSA_BF16_TC)
+    target_compile_definitions(homeengine_runtime PUBLIC HOMEENGINE_ENABLE_QSA_BF16_TC=1)
+else()
+    target_compile_definitions(homeengine_runtime PUBLIC HOMEENGINE_ENABLE_QSA_BF16_TC=0)
+endif()
 if(HOMEENGINE_NVTX3_INCLUDE_DIR)
     target_include_directories(homeengine_runtime PUBLIC ${HOMEENGINE_NVTX3_INCLUDE_DIR})
 endif()
