@@ -30,15 +30,17 @@ namespace {
 #endif
 
 constexpr int kMaxQsaSelected = 2051;
-constexpr int kQsaTcTileKeys = 32;
+constexpr int kQsaTcTileKeys = 16;
 constexpr int kQsaTcTargetCtas = 512;
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
 constexpr int kQsaTcHeadsPerKv = 8;
 constexpr int kQsaTcMmaRows = 16;
 constexpr std::size_t kQsaTcSharedBytes =
-    (16 * 256 + 4 * kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) * sizeof(__nv_bfloat16) +
-    (2 * 16 * kQsaTcTileKeys + kQsaTcHeadsPerKv * kQsaTcTileKeys +
-     kQsaTcHeadsPerKv * 256 + 4 * 16 * 16 + 6 * kQsaTcHeadsPerKv) * sizeof(float);
+    (16 * 256 + 2 * kQsaTcTileKeys * 256 + kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) *
+        sizeof(__nv_bfloat16) +
+    (4 * 16 * 16 + kQsaTcHeadsPerKv * kQsaTcTileKeys + kQsaTcHeadsPerKv * 256 +
+     6 * kQsaTcHeadsPerKv) *
+        sizeof(float);
 #endif
 
 #if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
@@ -551,29 +553,34 @@ void qsa_pool_blocks_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
                             const std::int32_t* __restrict__ vis_pos,
                             const std::int32_t* __restrict__ total_vis_per_batch,
                             __nv_bfloat16* __restrict__ block_keys,
+                            int total_kv_len,
+                            int start_block,
                             int max_seq_len,
                             int max_blocks,
                             int idx_head_dim,
                             int rotary_dim,
                             int block_size,
                             float eps) {
-    const int blk = static_cast<int>(blockIdx.x);
+    const int blk = start_block + static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(threadIdx.x);
     if (d >= idx_head_dim) return;
 
-    const int total_blocks = total_vis_per_batch[b] / block_size;
+    const int total_vis = (total_vis_per_batch != nullptr) ? total_vis_per_batch[b] : total_kv_len;
+    const int total_blocks = total_vis / block_size;
     if (blk >= total_blocks) return;
 
     __shared__ float sh_norm[128];
     __shared__ float sh_reduce[4];
 
     const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
-    const std::int32_t* blk_vis = vis_pos + cache_row_base + static_cast<std::size_t>(blk) * block_size;
+    const std::int32_t* blk_vis = (vis_pos != nullptr)
+        ? (vis_pos + cache_row_base + static_cast<std::size_t>(blk) * block_size)
+        : nullptr;
 
     float sum = 0.0f;
     for (int r = 0; r < block_size; ++r) {
-        const std::int32_t pos = blk_vis[r];
+        const std::int32_t pos = blk_vis ? blk_vis[r] : (blk * block_size + r);
         sum += __bfloat162float(
             indexer_k_cache[(cache_row_base + pos) * idx_head_dim + d]);
     }
@@ -589,7 +596,7 @@ void qsa_pool_blocks_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
     if (d < rotary_dim) {
         const int half_rot = rotary_dim / 2;
         const int j = (d < half_rot) ? d : (d - half_rot);
-        const std::int32_t p0 = blk_vis[0];
+        const std::int32_t p0 = blk_vis ? blk_vis[0] : (blk * block_size);
         const std::size_t pos_off = (cache_row_base + p0) * half_rot + j;
         const float c = __bfloat162float(pos_cos[pos_off]);
         const float s = __bfloat162float(pos_sin[pos_off]);
@@ -624,8 +631,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     const int row = b * seq_len + t;
 
     const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
-    const std::int32_t* vis_pos_b = vis_pos + cache_row_base;
-    const int num_vis = vis_prefix[cache_row_base + (past_len + t)];
+    const std::int32_t* vis_pos_b = (vis_pos != nullptr) ? (vis_pos + cache_row_base) : nullptr;
+    const int num_vis = (vis_prefix != nullptr) ? vis_prefix[cache_row_base + (past_len + t)] : (past_len + t + 1);
     const int nb = num_vis / block_size;
     const int rem = num_vis % block_size;
     std::int32_t* sel_out = selected_indices + static_cast<std::size_t>(row) * max_selected;
@@ -633,7 +640,7 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     // Exact fast path when visible blocks fit within topk_blocks budget.
     if (nb <= topk_blocks) {
         for (int i = tid; i < num_vis; i += 256) {
-            sel_out[i] = vis_pos_b[i];
+            sel_out[i] = vis_pos_b ? vis_pos_b[i] : i;
         }
         if (tid == 0) {
             selected_counts[row] = num_vis;
@@ -792,10 +799,17 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
 
         if (is_sel) {
             const int out_blk = sh_running_sel + sel_excl;
-            const std::int32_t* src_blk = vis_pos_b + static_cast<std::size_t>(blk) * block_size;
             std::int32_t* dst_blk = sel_out + static_cast<std::size_t>(out_blk) * block_size;
-            for (int r = 0; r < block_size; ++r) {
-                dst_blk[r] = src_blk[r];
+            if (vis_pos_b != nullptr) {
+                const std::int32_t* src_blk = vis_pos_b + static_cast<std::size_t>(blk) * block_size;
+                for (int r = 0; r < block_size; ++r) {
+                    dst_blk[r] = src_blk[r];
+                }
+            } else {
+                const int pos_base = blk * block_size;
+                for (int r = 0; r < block_size; ++r) {
+                    dst_blk[r] = pos_base + r;
+                }
             }
         }
         __syncthreads();
@@ -808,7 +822,7 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
 
     const int block_tokens = sh_running_sel * block_size;
     if (tid < rem) {
-        sel_out[block_tokens + tid] = vis_pos_b[nb * block_size + tid];
+        sel_out[block_tokens + tid] = vis_pos_b ? vis_pos_b[nb * block_size + tid] : (nb * block_size + tid);
     }
     if (tid == 0) {
         selected_counts[row] = block_tokens + rem;
@@ -1028,38 +1042,27 @@ __device__ __forceinline__ void qsa_cp_async_commit() {
     asm volatile("cp.async.commit_group;");
 }
 
+template <int kPendingGroups>
 __device__ __forceinline__ void qsa_cp_async_wait() {
-    asm volatile("cp.async.wait_group 0;");
-}
-
-__device__ __forceinline__ float qsa_warp_max(float value) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    if constexpr (kPendingGroups == 0) {
+        asm volatile("cp.async.wait_group 0;");
+    } else {
+        asm volatile("cp.async.wait_group 1;");
     }
-    return value;
 }
 
-__device__ __forceinline__ float qsa_warp_sum(float value) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
-}
-
-__device__ void qsa_tc_stage_kv_tile(const std::int32_t* __restrict__ selected_indices,
-                                     const __nv_bfloat16* __restrict__ k_cache,
-                                     const __nv_bfloat16* __restrict__ v_cache,
-                                     __nv_bfloat16* k_tile,
-                                     __nv_bfloat16* v_tile,
-                                     int row,
-                                     int batch,
-                                     int kv_head,
-                                     int tile_start,
-                                     int selected_count,
-                                     int max_selected,
-                                     int max_seq_len,
-                                     int num_kv_heads,
-                                     int head_dim) {
+__device__ void qsa_tc_stage_kv_matrix(const std::int32_t* __restrict__ selected_indices,
+                                        const __nv_bfloat16* __restrict__ cache,
+                                        __nv_bfloat16* tile_dst,
+                                        int row,
+                                        int batch,
+                                        int kv_head,
+                                        int tile_start,
+                                        int selected_count,
+                                        int max_selected,
+                                        int max_seq_len,
+                                        int num_kv_heads,
+                                        int head_dim) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const std::int32_t* row_selected =
@@ -1068,7 +1071,6 @@ __device__ void qsa_tc_stage_kv_tile(const std::int32_t* __restrict__ selected_i
     const std::size_t batch_head_base =
         (static_cast<std::size_t>(batch) * max_seq_len * num_kv_heads + kv_head) * head_dim;
 
-    // Each warp stages four sparse token rows at a time; its lanes copy contiguous 16-byte vectors.
     for (int token_base = 0; token_base < kQsaTcTileKeys; token_base += 4) {
         const int tile_token = token_base + warp;
         const int selected_slot = tile_start + tile_token;
@@ -1078,133 +1080,125 @@ __device__ void qsa_tc_stage_kv_tile(const std::int32_t* __restrict__ selected_i
         cache_position = __shfl_sync(0xffffffffu, cache_position, 0);
 
         const std::size_t d_offset = static_cast<std::size_t>(lane) * 8;
-        const __nv_bfloat16* source_k = k_cache;
-        const __nv_bfloat16* source_v = v_cache;
+        const __nv_bfloat16* source = cache;
         if (valid) {
-            const std::size_t cache_offset =
-                batch_head_base + static_cast<std::size_t>(cache_position) * kv_step_stride + d_offset;
-            source_k = k_cache + cache_offset;
-            source_v = v_cache + cache_offset;
+            source = cache + batch_head_base + static_cast<std::size_t>(cache_position) * kv_step_stride + d_offset;
         }
-        qsa_cp_async_16(k_tile + static_cast<std::size_t>(tile_token) * head_dim + d_offset,
-                        source_k, valid);
-        qsa_cp_async_16(v_tile + static_cast<std::size_t>(tile_token) * head_dim + d_offset,
-                        source_v, valid);
+        qsa_cp_async_16(tile_dst + static_cast<std::size_t>(tile_token) * head_dim + d_offset,
+                        source, valid);
     }
     qsa_cp_async_commit();
 }
 
-__device__ void qsa_tc_process_tile(__nv_bfloat16* q_shared,
-                                   __nv_bfloat16* k_tile,
-                                   __nv_bfloat16* v_tile,
-                                   float* qk_partial,
-                                   float* logits,
-                                   __nv_bfloat16* probabilities,
-                                   float* output_state,
-                                   float* tile_output,
-                                   float* state_max,
-                                   float* state_sum,
-                                   float* tile_max,
-                                   float* tile_sum,
-                                   float* state_mix,
-                                   float* tile_mix,
-                                   int tile_start,
-                                   int selected_count,
-                                   int head_dim) {
+__device__ void qsa_tc_process_tile_phase_a(__nv_bfloat16* q_shared,
+                                            __nv_bfloat16* k_tile,
+                                            float* tile_scratch,
+                                            float* logits,
+                                            __nv_bfloat16* probabilities,
+                                            float* state_max,
+                                            float* state_sum,
+                                            float* tile_max,
+                                            float* tile_sum,
+                                            float* state_mix,
+                                            float* tile_mix,
+                                            int tile_start,
+                                            int selected_count,
+                                            int head_dim) {
     namespace wmma = nvcuda::wmma;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int token_block = warp >> 1;
-    const int k_half = warp & 1;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> q_frag;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> k_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> score_frag;
     wmma::fill_fragment(score_frag, 0.0f);
-    for (int d = k_half * 128; d < (k_half + 1) * 128; d += 16) {
+    for (int d = warp * 64; d < (warp + 1) * 64; d += 16) {
         wmma::load_matrix_sync(q_frag, q_shared + d, head_dim);
-        wmma::load_matrix_sync(k_frag,
-                               k_tile + static_cast<std::size_t>(token_block * 16) * head_dim + d,
-                               head_dim);
+        wmma::load_matrix_sync(k_frag, k_tile + d, head_dim);
         wmma::mma_sync(score_frag, q_frag, k_frag, score_frag);
     }
-    wmma::store_matrix_sync(qk_partial + static_cast<std::size_t>(k_half) * 16 * kQsaTcTileKeys + token_block * 16,
-                            score_frag, kQsaTcTileKeys, wmma::mem_row_major);
+    wmma::store_matrix_sync(tile_scratch + warp * 256, score_frag, 16, wmma::mem_row_major);
     __syncthreads();
 
     const float scale = rsqrtf(static_cast<float>(head_dim));
-    for (int i = tid; i < kQsaTcHeadsPerKv * kQsaTcTileKeys; i += blockDim.x) {
-        const int head = i / kQsaTcTileKeys;
-        const int token = i - head * kQsaTcTileKeys;
-        const int slot = tile_start + token;
-        const bool valid = slot < selected_count;
-        const int score_index = head * kQsaTcTileKeys + token;
-        const float dot = qk_partial[score_index] + qk_partial[16 * kQsaTcTileKeys + score_index];
-        const float score = __bfloat162float(__float2bfloat16(dot * scale));
-        logits[i] = valid ? score : -INFINITY;
+    // tid = 0..127 -> 8 heads x 16 keys (one element per thread).
+    const int head = tid >> 4;
+    const int token = tid & 15;
+    const int slot = tile_start + token;
+    const bool valid = slot < selected_count;
+    const float dot = tile_scratch[tid] + tile_scratch[256 + tid] +
+                      tile_scratch[512 + tid] + tile_scratch[768 + tid];
+    const float score = valid ? __bfloat162float(__float2bfloat16(dot * scale)) : -INFINITY;
+
+    float max_value = score;
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        max_value = fmaxf(max_value, __shfl_xor_sync(0xffffffffu, max_value, offset));
     }
+    const float unnormalized =
+        (isinf(max_value) && max_value < 0.0f) ? 0.0f : expf(score - max_value);
+    float local_sum = unnormalized;
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+    }
+    if (token == 0) {
+        tile_max[head] = max_value;
+        tile_sum[head] = local_sum;
+    }
+    const float probability = local_sum > 0.0f ? unnormalized / local_sum : 0.0f;
+    probabilities[tid] = __float2bfloat16(probability);
     __syncthreads();
 
-    for (int head = warp; head < kQsaTcHeadsPerKv; head += 4) {
-        float local_max = logits[head * kQsaTcTileKeys + lane];
-        const float max_value = qsa_warp_max(local_max);
-        const float unnormalized = isinf(max_value) && max_value < 0.0f
-            ? 0.0f
-            : expf(local_max - max_value);
-        const float local_sum = qsa_warp_sum(unnormalized);
-        if (lane == 0) {
-            tile_max[head] = max_value;
-            tile_sum[head] = local_sum;
-        }
-        const float probability = local_sum > 0.0f ? unnormalized / local_sum : 0.0f;
-        probabilities[head * kQsaTcTileKeys + lane] = __float2bfloat16(probability);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        for (int head = 0; head < kQsaTcHeadsPerKv; ++head) {
-            const float previous_sum = state_sum[head];
-            const float current_sum = tile_sum[head];
-            if (current_sum == 0.0f) {
-                state_mix[head] = 1.0f;
-                tile_mix[head] = 0.0f;
-                continue;
-            }
+    if (tid < kQsaTcHeadsPerKv) {
+        const float previous_sum = state_sum[tid];
+        const float current_sum = tile_sum[tid];
+        if (current_sum == 0.0f) {
+            state_mix[tid] = 1.0f;
+            tile_mix[tid] = 0.0f;
+        } else {
             const float next_max = previous_sum == 0.0f
-                ? tile_max[head]
-                : fmaxf(state_max[head], tile_max[head]);
+                ? tile_max[tid]
+                : fmaxf(state_max[tid], tile_max[tid]);
             const float previous_weight = previous_sum == 0.0f
                 ? 0.0f
-                : previous_sum * expf(state_max[head] - next_max);
-            const float current_weight = current_sum * expf(tile_max[head] - next_max);
+                : previous_sum * expf(state_max[tid] - next_max);
+            const float current_weight = current_sum * expf(tile_max[tid] - next_max);
             const float next_sum = previous_weight + current_weight;
-            state_mix[head] = previous_weight / next_sum;
-            tile_mix[head] = current_weight / next_sum;
-            state_max[head] = next_max;
-            state_sum[head] = next_sum;
+            state_mix[tid] = previous_weight / next_sum;
+            tile_mix[tid] = current_weight / next_sum;
+            state_max[tid] = next_max;
+            state_sum[tid] = next_sum;
         }
     }
-    __syncthreads();
+}
+
+__device__ void qsa_tc_process_tile_phase_b(__nv_bfloat16* v_tile,
+                                            __nv_bfloat16* probabilities,
+                                            float* output_state,
+                                            float* tile_scratch,
+                                            const float* state_mix,
+                                            const float* tile_mix,
+                                            int head_dim) {
+    namespace wmma = nvcuda::wmma;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> probability_frag;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> value_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> output_frag;
+    wmma::load_matrix_sync(probability_frag, probabilities, 16);
     for (int d0 = warp * 16; d0 < head_dim; d0 += 64) {
         wmma::fill_fragment(output_frag, 0.0f);
-        for (int k0 = 0; k0 < kQsaTcTileKeys; k0 += 16) {
-            wmma::load_matrix_sync(probability_frag, probabilities + k0, kQsaTcTileKeys);
-            wmma::load_matrix_sync(value_frag,
-                                   v_tile + static_cast<std::size_t>(k0) * head_dim + d0,
-                                   head_dim);
-            wmma::mma_sync(output_frag, probability_frag, value_frag, output_frag);
-        }
-        wmma::store_matrix_sync(tile_output + warp * 16 * 16, output_frag, 16, wmma::mem_row_major);
+        wmma::load_matrix_sync(value_frag, v_tile + d0, head_dim);
+        wmma::mma_sync(output_frag, probability_frag, value_frag, output_frag);
+        wmma::store_matrix_sync(tile_scratch + warp * 256, output_frag, 16, wmma::mem_row_major);
         __syncwarp();
         for (int i = lane; i < kQsaTcHeadsPerKv * 16; i += 32) {
             const int head = i / 16;
             const int d = d0 + (i & 15);
             const int output_index = head * head_dim + d;
-            const float current = tile_output[warp * 16 * 16 + head * 16 + (i & 15)];
+            const float current = tile_scratch[warp * 256 + i];
             output_state[output_index] = state_mix[head] * output_state[output_index] +
                                          tile_mix[head] * current;
         }
@@ -1212,7 +1206,7 @@ __device__ void qsa_tc_process_tile(__nv_bfloat16* q_shared,
     __syncthreads();
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128, 2)
 void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
                                     const __nv_bfloat16* __restrict__ k_cache,
                                     const __nv_bfloat16* __restrict__ v_cache,
@@ -1242,22 +1236,21 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     const int segment_tiles = max(0, min(tiles_per_split, total_key_tiles - first_tile));
 
     constexpr int q_elements = 16 * 256;
-    constexpr int kv_buffer_elements = 2 * kQsaTcTileKeys * 256;
-    constexpr int partial_score_elements = 2 * 16 * kQsaTcTileKeys;
+    constexpr int k_buffer_elements = 2 * kQsaTcTileKeys * 256;
+    constexpr int v_buffer_elements = kQsaTcTileKeys * 256;
+    constexpr int tile_scratch_elements = 4 * 16 * 16;
     constexpr int logits_elements = kQsaTcHeadsPerKv * kQsaTcTileKeys;
     constexpr int probabilities_elements = 16 * kQsaTcTileKeys;
     constexpr int output_state_elements = kQsaTcHeadsPerKv * 256;
-    constexpr int tile_output_elements = 4 * 16 * 16;
 
     auto* q_shared = reinterpret_cast<__nv_bfloat16*>(storage);
     auto* k_buffers = q_shared + q_elements;
-    auto* v_buffers = k_buffers + kv_buffer_elements;
-    auto* qk_partial = reinterpret_cast<float*>(v_buffers + kv_buffer_elements);
-    auto* logits = qk_partial + partial_score_elements;
+    auto* v_buffer = k_buffers + k_buffer_elements;
+    auto* tile_scratch = reinterpret_cast<float*>(v_buffer + v_buffer_elements);
+    auto* logits = tile_scratch + tile_scratch_elements;
     auto* probabilities = reinterpret_cast<__nv_bfloat16*>(logits + logits_elements);
     auto* output_state = reinterpret_cast<float*>(probabilities + probabilities_elements);
-    auto* tile_output = output_state + output_state_elements;
-    auto* state_max = tile_output + tile_output_elements;
+    auto* state_max = output_state + output_state_elements;
     auto* state_sum = state_max + kQsaTcHeadsPerKv;
     auto* tile_max = state_sum + kQsaTcHeadsPerKv;
     auto* tile_sum = tile_max + kQsaTcHeadsPerKv;
@@ -1265,7 +1258,6 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     auto* tile_mix = state_mix + kQsaTcHeadsPerKv;
 
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < logits_elements; i += blockDim.x) logits[i] = 0.0f;
     for (int i = tid; i < probabilities_elements; i += blockDim.x) probabilities[i] = __float2bfloat16(0.0f);
     for (int i = tid; i < output_state_elements; i += blockDim.x) output_state[i] = 0.0f;
     if (tid < kQsaTcHeadsPerKv) {
@@ -1276,7 +1268,6 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
         state_mix[tid] = 1.0f;
         tile_mix[tid] = 0.0f;
     }
-    __syncthreads();
 
     int current_buffer = 0;
     const std::size_t q_base =
@@ -1288,34 +1279,43 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
             ? q_states[q_base + static_cast<std::size_t>(head) * head_dim + d]
             : __float2bfloat16(0.0f);
     }
-    __syncthreads();
-    qsa_tc_stage_kv_tile(selected_indices, k_cache, v_cache,
-                         k_buffers, v_buffers, row, batch, kv_head, split_start,
-                         selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
-    qsa_cp_async_wait();
+    if (segment_tiles > 0) {
+        qsa_tc_stage_kv_matrix(selected_indices, k_cache, k_buffers,
+                               row, batch, kv_head, split_start,
+                               selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
+        qsa_cp_async_wait<0>();
+    }
     __syncthreads();
 
     for (int tile = 0; tile < segment_tiles; ++tile) {
         const int next_tile = tile + 1;
         const bool has_next = next_tile < segment_tiles;
         const int next_buffer = current_buffer ^ 1;
+        qsa_tc_stage_kv_matrix(selected_indices, v_cache, v_buffer,
+                               row, batch, kv_head, split_start + tile * kQsaTcTileKeys,
+                               selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
         if (has_next) {
-            qsa_tc_stage_kv_tile(selected_indices, k_cache, v_cache,
-                                 k_buffers + next_buffer * kQsaTcTileKeys * head_dim,
-                                 v_buffers + next_buffer * kQsaTcTileKeys * head_dim,
-                                 row, batch, kv_head,
-                                 split_start + next_tile * kQsaTcTileKeys,
-                                 selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
+            qsa_tc_stage_kv_matrix(selected_indices, k_cache,
+                                   k_buffers + next_buffer * kQsaTcTileKeys * head_dim,
+                                   row, batch, kv_head, split_start + next_tile * kQsaTcTileKeys,
+                                   selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
         }
-        qsa_tc_process_tile(q_shared,
-                            k_buffers + current_buffer * kQsaTcTileKeys * head_dim,
-                            v_buffers + current_buffer * kQsaTcTileKeys * head_dim,
-                            qk_partial, logits, probabilities, output_state, tile_output,
-                            state_max, state_sum, tile_max, tile_sum, state_mix, tile_mix,
-                            split_start + tile * kQsaTcTileKeys,
-                            selected_count, head_dim);
+        qsa_tc_process_tile_phase_a(q_shared,
+                                    k_buffers + current_buffer * kQsaTcTileKeys * head_dim,
+                                    tile_scratch, logits, probabilities,
+                                    state_max, state_sum, tile_max, tile_sum, state_mix, tile_mix,
+                                    split_start + tile * kQsaTcTileKeys,
+                                    selected_count, head_dim);
         if (has_next) {
-            qsa_cp_async_wait();
+            qsa_cp_async_wait<1>();
+        } else {
+            qsa_cp_async_wait<0>();
+        }
+        __syncthreads();
+        qsa_tc_process_tile_phase_b(v_buffer, probabilities, output_state, tile_scratch,
+                                    state_mix, tile_mix, head_dim);
+        if (has_next) {
+            qsa_cp_async_wait<0>();
             __syncthreads();
             current_buffer = next_buffer;
         }
@@ -1723,6 +1723,10 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
     indexer_k_cache = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::BF16,
         {batch, max_seq, cfg.indexer_head_dim});
+    const int max_blocks = std::max(1, max_seq / cfg.indexer_block_size);
+    block_keys = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::BF16,
+        {batch, max_blocks, cfg.indexer_head_dim});
     pos_cos = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::BF16,
         {batch, max_seq, cfg.half_rotary_dim()});
@@ -1735,7 +1739,7 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
 }
 
 void QsaLayerState::reset(cudaStream_t stream) {
-    if (!k_cache || !v_cache || !indexer_k_cache || !pos_cos || !pos_sin || !valid_mask) {
+    if (!k_cache || !v_cache || !indexer_k_cache || !block_keys || !pos_cos || !pos_sin || !valid_mask) {
         throw std::logic_error("QsaLayerState::reset called on unallocated state");
     }
     cuda::DeviceGuard guard(k_cache.device());
@@ -1749,10 +1753,13 @@ void QsaLayerState::reset(cudaStream_t stream) {
     zero_buf(k_cache, "reset qsa k_cache");
     zero_buf(v_cache, "reset qsa v_cache");
     zero_buf(indexer_k_cache, "reset qsa indexer_k_cache");
+    zero_buf(block_keys, "reset qsa block_keys");
     zero_buf(pos_cos, "reset qsa pos_cos");
     zero_buf(pos_sin, "reset qsa pos_sin");
     zero_buf(valid_mask, "reset qsa valid_mask");
     current_seq_len = 0;
+    pooled_blocks_count = 0;
+    all_valid_history = true;
 }
 
 void compute_rope_inv_freq_and_scale(int rotary_dim,
@@ -1956,15 +1963,18 @@ void launch_qsa_pool_blocks(const void* indexer_k_cache_bf16,
                             int rotary_dim,
                             int block_size,
                             float eps,
-                            cudaStream_t stream) {
+                            cudaStream_t stream,
+                            int start_block) {
     if (idx_head_dim != 128) {
         throw std::invalid_argument("qsa_pool_blocks requires idx_head_dim == 128");
     }
     const int upper_blocks = total_kv_len / block_size;
-    if (upper_blocks <= 0) {
+    const int safe_start = std::max(0, start_block);
+    const int num_new_blocks = upper_blocks - safe_start;
+    if (num_new_blocks <= 0) {
         return;
     }
-    const dim3 grid(static_cast<unsigned int>(upper_blocks), static_cast<unsigned int>(batch_size));
+    const dim3 grid(static_cast<unsigned int>(num_new_blocks), static_cast<unsigned int>(batch_size));
     qsa_pool_blocks_kernel<<<grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(indexer_k_cache_bf16),
         static_cast<const __nv_bfloat16*>(k_layernorm_w_bf16),
@@ -1973,6 +1983,8 @@ void launch_qsa_pool_blocks(const void* indexer_k_cache_bf16,
         vis_pos_i32,
         total_vis_per_batch_i32,
         static_cast<__nv_bfloat16*>(block_keys_bf16),
+        total_kv_len,
+        safe_start,
         max_seq_len,
         max_blocks,
         idx_head_dim,
@@ -2189,7 +2201,7 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
     const int rows = batch_size * seq_len;
     const int active_key_bound = std::min(max_selected, past_len + seq_len);
-    if (tc_partial_workspace != nullptr && active_key_bound >= 128 &&
+    if (tc_partial_workspace != nullptr && active_key_bound >= kQsaTcTileKeys &&
         num_q_heads == num_kv_heads * kQsaTcHeadsPerKv && head_dim == 256) {
         const int key_tiles = (active_key_bound + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
         const int query_groups = rows * num_kv_heads;

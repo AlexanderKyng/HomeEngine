@@ -3158,18 +3158,22 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
     const int tp_size = std::max(1, cfg.tp_size);
     const std::size_t B = static_cast<std::size_t>(cfg.max_batch_size);
     const std::size_t S = static_cast<std::size_t>(cfg.max_seq_len);
+    const std::size_t max_blocks = std::max<std::size_t>(1, S / static_cast<std::size_t>(cfg.attn.indexer_block_size));
     const std::size_t kv_bytes = B * S * static_cast<std::size_t>(cfg.attn.num_key_value_heads / tp_size) *
                                  static_cast<std::size_t>(cfg.attn.head_dim) * sizeof(std::uint16_t);
     const std::size_t idx_k_bytes = B * S * static_cast<std::size_t>(cfg.attn.indexer_head_dim) * sizeof(std::uint16_t);
+    const std::size_t idx_blk_bytes = B * max_blocks * static_cast<std::size_t>(cfg.attn.indexer_head_dim) *
+                                      sizeof(std::uint16_t);
     const std::size_t pos_bytes = B * S * static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t);
     const std::size_t mask_bytes = B * S * sizeof(std::uint8_t);
 
     std::vector<std::size_t> caps;
-    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * 6);
+    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * 7);
     for (int i = 0; i < cfg.max_state_slots; ++i) {
         caps.push_back(kv_bytes);
         caps.push_back(kv_bytes);
         caps.push_back(idx_k_bytes);
+        caps.push_back(idx_blk_bytes);
         caps.push_back(pos_bytes);
         caps.push_back(pos_bytes);
         caps.push_back(mask_bytes);
@@ -3874,6 +3878,10 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.max_seq_len,
         stream);
 
+    if (valid_mask_u8 != nullptr) {
+        state.all_valid_history = false;
+    }
+
     // 3. Linear projections for Main GQA Attention and QSA Indexer.
     run_linear_weight(impl_->q_proj, hc_s.branch_in, qs.q_proj_out, m, lin_scratch, stream);
     run_linear_weight(impl_->k_proj, hc_s.branch_in, qs.k_proj_out, m, lin_scratch, stream);
@@ -3898,24 +3906,33 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.rms_norm_eps,
         stream);
 
-    launch_qsa_compact_valid_positions(
-        state.valid_mask.data_as<std::uint8_t>(),
-        qs.vis_pos.data_as<std::int32_t>(),
-        qs.vis_prefix.data_as<std::int32_t>(),
-        qs.total_vis.data_as<std::int32_t>(),
-        batch_size,
-        total_kv_len,
-        config_.max_seq_len,
-        stream);
+    const bool unpadded_fast_path = state.all_valid_history && state.block_keys;
+    if (!unpadded_fast_path) {
+        launch_qsa_compact_valid_positions(
+            state.valid_mask.data_as<std::uint8_t>(),
+            qs.vis_pos.data_as<std::int32_t>(),
+            qs.vis_prefix.data_as<std::int32_t>(),
+            qs.total_vis.data_as<std::int32_t>(),
+            batch_size,
+            total_kv_len,
+            config_.max_seq_len,
+            stream);
+    }
+
+    const std::int32_t* vis_pos_ptr = unpadded_fast_path ? nullptr : qs.vis_pos.data_as<std::int32_t>();
+    const std::int32_t* vis_prefix_ptr = unpadded_fast_path ? nullptr : qs.vis_prefix.data_as<std::int32_t>();
+    const std::int32_t* total_vis_ptr = unpadded_fast_path ? nullptr : qs.total_vis.data_as<std::int32_t>();
+    void* block_keys_ptr = state.block_keys ? state.block_keys.data() : qs.block_keys.data();
+    const int start_block = unpadded_fast_path ? state.pooled_blocks_count : 0;
 
     launch_qsa_pool_blocks(
         state.indexer_k_cache.data(),
         impl_->idx_k_norm_w.data(),
         state.pos_cos.data(),
         state.pos_sin.data(),
-        qs.vis_pos.data_as<std::int32_t>(),
-        qs.total_vis.data_as<std::int32_t>(),
-        qs.block_keys.data(),
+        vis_pos_ptr,
+        total_vis_ptr,
+        block_keys_ptr,
         batch_size,
         total_kv_len,
         config_.max_seq_len,
@@ -3924,13 +3941,17 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.attn.rotary_dim(),
         config_.attn.indexer_block_size,
         config_.rms_norm_eps,
-        stream);
+        stream,
+        start_block);
+    if (unpadded_fast_path) {
+        state.pooled_blocks_count = total_kv_len / config_.attn.indexer_block_size;
+    }
 
     launch_qsa_score_select_blocks(
         qs.idx_q_out.data(),
-        qs.block_keys.data(),
-        qs.vis_pos.data_as<std::int32_t>(),
-        qs.vis_prefix.data_as<std::int32_t>(),
+        block_keys_ptr,
+        vis_pos_ptr,
+        vis_prefix_ptr,
         qs.block_scores_u32.data_as<std::uint32_t>(),
         qs.selected_indices.data_as<std::int32_t>(),
         qs.selected_counts.data_as<std::int32_t>(),

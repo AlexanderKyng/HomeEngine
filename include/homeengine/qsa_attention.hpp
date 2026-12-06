@@ -90,6 +90,7 @@ struct QsaLayerState {
     cuda::DeviceTensor k_cache;          // [B, max_seq_len, num_kv_heads, head_dim] BF16
     cuda::DeviceTensor v_cache;          // [B, max_seq_len, num_kv_heads, head_dim] BF16
     cuda::DeviceTensor indexer_k_cache;  // [B, max_seq_len, indexer_head_dim] BF16 (unrotated raw)
+    cuda::DeviceTensor block_keys;       // [B, max_blocks, indexer_head_dim] BF16 (cached pooled indexer keys)
     cuda::DeviceTensor pos_cos;          // [B, max_seq_len, half_rotary_dim] BF16
     cuda::DeviceTensor pos_sin;          // [B, max_seq_len, half_rotary_dim] BF16
     cuda::DeviceTensor valid_mask;       // [B, max_seq_len] U8 (1 = valid, 0 = masked/padding)
@@ -97,6 +98,8 @@ struct QsaLayerState {
     int batch_size = 0;
     int max_seq_len = 0;
     int current_seq_len = 0;
+    int pooled_blocks_count = 0;
+    bool all_valid_history = true;
 
     void allocate(cuda::DeviceBufferPool& pool,
                   int batch,
@@ -185,7 +188,8 @@ void launch_qsa_pool_blocks(const void* indexer_k_cache_bf16,
                             int rotary_dim,
                             int block_size,
                             float eps,
-                            cudaStream_t stream);
+                            cudaStream_t stream,
+                            int start_block = 0);
 
 // Scores pooled blocks per query via sum_h(relu(dot(q_h, block_k)) / sqrt(head_dim)), selects Top-512 blocks
 // deterministically, expands blocks into selected_indices [M, max_selected], and appends trailing 0..3 tokens.
