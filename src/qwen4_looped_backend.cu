@@ -31,6 +31,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace homeengine::server {
@@ -1495,6 +1496,7 @@ public:
         };
         executor_ = std::make_unique<LoopedQwen4Tp2Executor>(tcfg, adapter_);
         passes_ = executor_->effective_passes();
+        rank1_launcher_ = std::make_unique<Rank1GraphLauncher>(cfg_.devices[1]);
     }
 
     [[nodiscard]] std::string model_id() const override { return cfg_.model_id; }
@@ -1667,17 +1669,17 @@ public:
                     throw;
                 }
                 // Note: capture already advanced host QSA current_seq_len by +1 for this step.
-                cuda_check(cudaSetDevice(cfg_.devices[1]), "launch rank1 setDevice");
-                cuda_check(cudaGraphLaunch(qs.decode_graph_exec[1], stream1), "launch rank1 decode graph");
+                rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");
                 cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "launch rank0 decode graph");
+                rank1_launcher_->wait();
                 return decode_host_logits();
             }
 
-            cuda_check(cudaSetDevice(cfg_.devices[1]), "replay rank1 setDevice");
-            cuda_check(cudaGraphLaunch(qs.decode_graph_exec[1], stream1), "replay rank1 decode graph");
+            rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
             cuda_check(cudaSetDevice(cfg_.devices[0]), "replay rank0 setDevice");
             cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "replay rank0 decode graph");
+            rank1_launcher_->wait();
             executor_->advance_replayed_state(qs.state, 1);
             return decode_host_logits();
         }
@@ -1721,6 +1723,76 @@ private:
             head_had, head_act_i8, head_scales, head_accum, head_ws;
         std::unique_ptr<cuda::CublasBf16Gemm> gemm;
         std::unique_ptr<cuda::W8A8Gemm> head_gemm;
+    };
+
+    struct Rank1GraphLauncher {
+        explicit Rank1GraphLauncher(int device) : device_(device) {
+            thread_ = std::thread([this]() {
+                cudaSetDevice(device_);
+                for (;;) {
+                    cudaGraphExec_t exec = nullptr;
+                    cudaStream_t stream = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_req_.wait(lk, [&]() { return stop_ || has_work_; });
+                        if (stop_ && !has_work_) return;
+                        exec = exec_;
+                        stream = stream_;
+                        has_work_ = false;
+                    }
+                    cudaError_t err = cudaGraphLaunch(exec, stream);
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        last_err_ = err;
+                        busy_ = false;
+                    }
+                    cv_done_.notify_one();
+                }
+            });
+        }
+        ~Rank1GraphLauncher() {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+            }
+            cv_req_.notify_all();
+            if (thread_.joinable()) thread_.join();
+        }
+        Rank1GraphLauncher(const Rank1GraphLauncher&) = delete;
+        Rank1GraphLauncher& operator=(const Rank1GraphLauncher&) = delete;
+
+        void launch_async(cudaGraphExec_t exec, cudaStream_t stream) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                exec_ = exec;
+                stream_ = stream;
+                last_err_ = cudaSuccess;
+                has_work_ = true;
+                busy_ = true;
+            }
+            cv_req_.notify_one();
+        }
+        void wait() {
+            cudaError_t err = cudaSuccess;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_done_.wait(lk, [&]() { return !busy_; });
+                err = last_err_;
+            }
+            cuda_check(err, "concurrent rank1 cudaGraphLaunch");
+        }
+
+        int device_ = 1;
+        std::mutex mu_;
+        std::condition_variable cv_req_;
+        std::condition_variable cv_done_;
+        bool stop_ = false;
+        bool has_work_ = false;
+        bool busy_ = false;
+        cudaGraphExec_t exec_ = nullptr;
+        cudaStream_t stream_ = nullptr;
+        cudaError_t last_err_ = cudaSuccess;
+        std::thread thread_;
     };
 
     void launch_final_hc_and_head(int rank,
@@ -1792,6 +1864,7 @@ private:
     cuda::DeviceTensor embedding_;
     cuda::DeviceTensor token_ids_, embed_out_, hyper_in_, hyper_out_;
     std::unique_ptr<LoopedQwen4Tp2Executor> executor_;
+    std::unique_ptr<Rank1GraphLauncher> rank1_launcher_;
 };
 
 }  // namespace

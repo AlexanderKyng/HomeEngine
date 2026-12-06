@@ -596,6 +596,93 @@ void moe_router_topk_softmax_kernel(const LogitT* __restrict__ logits,
     }
 }
 
+template <typename LogitT>
+__global__ __launch_bounds__(32)
+void moe_router_topk_softmax_256_m1_kernel(const LogitT* __restrict__ logits,
+                                           std::int32_t* __restrict__ topk_ids,
+                                           float* __restrict__ topk_weights_f32,
+                                           __nv_bfloat16* __restrict__ topk_weights_bf16,
+                                           int topk,
+                                           bool norm_topk_prob) {
+    const int lane = static_cast<int>(threadIdx.x);
+    float vals[8];
+    float local_max = -1e38f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float v = load_logit_f32(logits, static_cast<std::size_t>(lane + i * 32));
+        vals[i] = v;
+        local_max = fmaxf(local_max, v);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float e = expf(vals[i] - local_max);
+        vals[i] = e;
+        local_sum += e;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+    const float inv_sum_exp = 1.0f / local_sum;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i] *= inv_sum_exp;
+    }
+
+    float picked_v[16];
+    int picked_i[16];
+    float sum_top = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        float best_v = -1.0f;
+        int best_i = 256;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = vals[i];
+            const int idx = lane + i * 32;
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((lane + i * 32) == best_i) {
+                vals[i] = -1.0f;
+            }
+        }
+        if (lane == 0) {
+            picked_v[k] = best_v;
+            picked_i[k] = best_i;
+            sum_top += best_v;
+        }
+    }
+
+    if (lane == 0) {
+        const float inv_sum = (norm_topk_prob && sum_top > 0.0f) ? (1.0f / sum_top) : 1.0f;
+        for (int k = 0; k < topk; ++k) {
+            const __nv_bfloat16 w_bf16 = __float2bfloat16_rn(picked_v[k] * inv_sum);
+            topk_ids[k] = picked_i[k];
+            topk_weights_bf16[k] = w_bf16;
+            topk_weights_f32[k] = __bfloat162float(w_bf16);
+        }
+    }
+}
+
 __global__ __launch_bounds__(256)
 void combine_moe_outputs_bf16_kernel(const __nv_bfloat16* __restrict__ routed_gpu,
                                      const __nv_bfloat16* __restrict__ routed_cpu,
@@ -1624,6 +1711,15 @@ void moe_router_topk_softmax_bf16(const void* router_logits_bf16,
     if (num_experts <= 0 || num_experts > 512 || topk <= 0 || topk > 32 || topk > num_experts) {
         throw std::invalid_argument("moe_router_topk_softmax_bf16: invalid num_experts or topk");
     }
+    if (num_tokens == 1 && num_experts == 256 && topk <= 16) {
+        moe_router_topk_softmax_256_m1_kernel<<<1, 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(router_logits_bf16),
+            topk_ids, topk_weights_f32,
+            static_cast<__nv_bfloat16*>(topk_weights_bf16),
+            topk, norm_topk_prob);
+        cuda_check(cudaGetLastError(), "moe_router_topk_softmax_256_m1_kernel(bf16)");
+        return;
+    }
     moe_router_topk_softmax_kernel<<<num_tokens, 512, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(router_logits_bf16),
         topk_ids, topk_weights_f32,
@@ -1643,6 +1739,15 @@ void moe_router_topk_softmax_f32(const float* router_logits_f32,
                                  cudaStream_t stream) {
     if (num_experts <= 0 || num_experts > 512 || topk <= 0 || topk > 32 || topk > num_experts) {
         throw std::invalid_argument("moe_router_topk_softmax_f32: invalid num_experts or topk");
+    }
+    if (num_tokens == 1 && num_experts == 256 && topk <= 16) {
+        moe_router_topk_softmax_256_m1_kernel<<<1, 32, 0, stream>>>(
+            router_logits_f32,
+            topk_ids, topk_weights_f32,
+            static_cast<__nv_bfloat16*>(topk_weights_bf16),
+            topk, norm_topk_prob);
+        cuda_check(cudaGetLastError(), "moe_router_topk_softmax_256_m1_kernel(f32)");
+        return;
     }
     moe_router_topk_softmax_kernel<<<num_tokens, 512, 0, stream>>>(
         router_logits_f32,
