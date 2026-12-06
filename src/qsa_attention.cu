@@ -349,12 +349,14 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
                                   int past_len,
                                   int max_seq_len,
                                   int rotary_dim,
-                                  RopeScalingParams rope_params) {
+                                  RopeScalingParams rope_params,
+                                  const int* __restrict__ d_past_len = nullptr) {
     const int j = static_cast<int>(threadIdx.x);
     const int half_rotary = rotary_dim / 2;
     const int t = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     if (j >= half_rotary || t >= seq_len || b >= batch_size) return;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
 
     const float pos_freq = powf(static_cast<float>(rope_params.rope_theta),
                                 static_cast<float>(2 * j) / static_cast<float>(rotary_dim));
@@ -395,7 +397,7 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
 
     // mrope_section = [11, 11, 10] interleaved T/H/W across half_rotary=32:
     // j % 3 == 1 && j < section[1]*3 -> H, j % 3 == 2 && j < section[2]*3 -> W, else -> T.
-    std::int64_t pos = static_cast<std::int64_t>(past_len + t);
+    std::int64_t pos = static_cast<std::int64_t>(eff_past + t);
     if (position_ids_3bt != nullptr) {
         int modal = 0;
         const int mod3 = j % 3;
@@ -411,7 +413,7 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
 
     const float angle = static_cast<float>(pos) * inv_freq;
     const std::size_t out_idx =
-        (static_cast<std::size_t>(b) * max_seq_len + (past_len + t)) * half_rotary + j;
+        (static_cast<std::size_t>(b) * max_seq_len + (eff_past + t)) * half_rotary + j;
     pos_cos[out_idx] = __float2bfloat16(cosf(angle) * attn_scale);
     pos_sin[out_idx] = __float2bfloat16(sinf(angle) * attn_scale);
 }
@@ -422,16 +424,18 @@ void update_valid_mask_kernel(std::uint8_t* __restrict__ valid_mask,
                               int batch_size,
                               int seq_len,
                               int past_len,
-                              int max_seq_len) {
+                              int max_seq_len,
+                              const int* __restrict__ d_past_len = nullptr) {
     const int t = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int b = static_cast<int>(blockIdx.y);
     if (t >= seq_len || b >= batch_size) return;
 
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
     const std::uint8_t val =
         (step_valid_mask != nullptr)
             ? static_cast<std::uint8_t>(step_valid_mask[static_cast<std::size_t>(b) * seq_len + t] != 0)
             : static_cast<std::uint8_t>(1);
-    valid_mask[static_cast<std::size_t>(b) * max_seq_len + (past_len + t)] = val;
+    valid_mask[static_cast<std::size_t>(b) * max_seq_len + (eff_past + t)] = val;
 }
 
 __global__ __launch_bounds__(128)
@@ -447,7 +451,8 @@ void qsa_indexer_prep_q_cache_k_kernel(const __nv_bfloat16* __restrict__ index_q
                                        int num_idx_heads,
                                        int idx_head_dim,
                                        int rotary_dim,
-                                       float eps) {
+                                       float eps,
+                                       const int* __restrict__ d_past_len = nullptr) {
     const int head = static_cast<int>(blockIdx.x);  // 0..num_idx_heads (last = raw key)
     const int row = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(threadIdx.x);
@@ -455,7 +460,8 @@ void qsa_indexer_prep_q_cache_k_kernel(const __nv_bfloat16* __restrict__ index_q
 
     const int b = row / seq_len;
     const int t = row % seq_len;
-    const int kv_pos = past_len + t;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int kv_pos = eff_past + t;
     const int row_stride = (num_idx_heads + 1) * idx_head_dim;
 
     if (head == num_idx_heads) {
@@ -544,39 +550,26 @@ void qsa_compact_valid_positions_kernel(const std::uint8_t* __restrict__ valid_m
     }
 }
 
-__global__ __launch_bounds__(128)
-void qsa_pool_blocks_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
-                            const __nv_bfloat16* __restrict__ k_layernorm_w,
-                            const __nv_bfloat16* __restrict__ pos_cos,
-                            const __nv_bfloat16* __restrict__ pos_sin,
-                            const std::int32_t* __restrict__ vis_pos,
-                            const std::int32_t* __restrict__ total_vis_per_batch,
-                            __nv_bfloat16* __restrict__ block_keys,
-                            int total_kv_len,
-                            int start_block,
-                            int max_seq_len,
-                            int max_blocks,
-                            int idx_head_dim,
-                            int rotary_dim,
-                            int block_size,
-                            float eps) {
-    const int blk = start_block + static_cast<int>(blockIdx.x);
-    const int b = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    if (d >= idx_head_dim) return;
-
-    const int total_vis = (total_vis_per_batch != nullptr) ? total_vis_per_batch[b] : total_kv_len;
-    const int total_blocks = total_vis / block_size;
-    if (blk >= total_blocks) return;
-
+__device__ __forceinline__ void qsa_pool_single_block_impl(
+    const __nv_bfloat16* __restrict__ indexer_k_cache,
+    const __nv_bfloat16* __restrict__ k_layernorm_w,
+    const __nv_bfloat16* __restrict__ pos_cos,
+    const __nv_bfloat16* __restrict__ pos_sin,
+    const std::int32_t* __restrict__ blk_vis,
+    __nv_bfloat16* __restrict__ block_keys,
+    int b,
+    int blk,
+    int d,
+    int max_seq_len,
+    int max_blocks,
+    int idx_head_dim,
+    int rotary_dim,
+    int block_size,
+    float eps) {
     __shared__ float sh_norm[128];
     __shared__ float sh_reduce[4];
 
     const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
-    const std::int32_t* blk_vis = (vis_pos != nullptr)
-        ? (vis_pos + cache_row_base + static_cast<std::size_t>(blk) * block_size)
-        : nullptr;
-
     float sum = 0.0f;
     for (int r = 0; r < block_size; ++r) {
         const std::int32_t pos = blk_vis ? blk_vis[r] : (blk * block_size + r);
@@ -607,6 +600,73 @@ void qsa_pool_blocks_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
         __float2bfloat16(out_val);
 }
 
+__global__ __launch_bounds__(128)
+void qsa_pool_blocks_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
+                            const __nv_bfloat16* __restrict__ k_layernorm_w,
+                            const __nv_bfloat16* __restrict__ pos_cos,
+                            const __nv_bfloat16* __restrict__ pos_sin,
+                            const std::int32_t* __restrict__ vis_pos,
+                            const std::int32_t* __restrict__ total_vis_per_batch,
+                            __nv_bfloat16* __restrict__ block_keys,
+                            int total_kv_len,
+                            int start_block,
+                            int max_seq_len,
+                            int max_blocks,
+                            int idx_head_dim,
+                            int rotary_dim,
+                            int block_size,
+                            float eps) {
+    const int blk = start_block + static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (d >= idx_head_dim) return;
+
+    const int total_vis = (total_vis_per_batch != nullptr) ? total_vis_per_batch[b] : total_kv_len;
+    const int total_blocks = total_vis / block_size;
+    if (blk >= total_blocks) return;
+
+    const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
+    const std::int32_t* blk_vis = (vis_pos != nullptr)
+        ? (vis_pos + cache_row_base + static_cast<std::size_t>(blk) * block_size)
+        : nullptr;
+    qsa_pool_single_block_impl(
+        indexer_k_cache, k_layernorm_w, pos_cos, pos_sin, blk_vis, block_keys,
+        b, blk, d, max_seq_len, max_blocks, idx_head_dim, rotary_dim, block_size, eps);
+}
+
+__global__ __launch_bounds__(128)
+void qsa_pool_block_m1_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
+                              const __nv_bfloat16* __restrict__ k_layernorm_w,
+                              const __nv_bfloat16* __restrict__ pos_cos,
+                              const __nv_bfloat16* __restrict__ pos_sin,
+                              __nv_bfloat16* __restrict__ block_keys,
+                              const int* __restrict__ d_past_len,
+                              int max_seq_len,
+                              int max_blocks,
+                              int idx_head_dim,
+                              int rotary_dim,
+                              int block_size,
+                              float eps) {
+    const int d = static_cast<int>(threadIdx.x);
+    if (d >= idx_head_dim) return;
+    const int total_kv = *d_past_len + 1;
+    if ((total_kv % block_size) != 0) return;
+    const int blk = (total_kv / block_size) - 1;
+    qsa_pool_single_block_impl(
+        indexer_k_cache, k_layernorm_w, pos_cos, pos_sin, nullptr, block_keys,
+        0, blk, d, max_seq_len, max_blocks, idx_head_dim, rotary_dim, block_size, eps);
+}
+
+__global__ __launch_bounds__(1)
+void qsa_set_past_len_kernel(int* __restrict__ d_past_len, int value) {
+    *d_past_len = value;
+}
+
+__global__ __launch_bounds__(1)
+void qsa_advance_past_len_kernel(int* __restrict__ d_past_len, int delta) {
+    *d_past_len += delta;
+}
+
 __global__ __launch_bounds__(256)
 void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
                                     const __nv_bfloat16* __restrict__ block_keys,
@@ -623,15 +683,17 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
                                     int num_idx_heads,
                                     int idx_head_dim,
                                     int block_size,
-                                    int topk_blocks) {
+                                    int topk_blocks,
+                                    const int* __restrict__ d_past_len = nullptr) {
     const int t = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int row = b * seq_len + t;
 
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
     const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
     const std::int32_t* vis_pos_b = (vis_pos != nullptr) ? (vis_pos + cache_row_base) : nullptr;
-    const int num_vis = (vis_prefix != nullptr) ? vis_prefix[cache_row_base + (past_len + t)] : (past_len + t + 1);
+    const int num_vis = (vis_prefix != nullptr) ? vis_prefix[cache_row_base + (eff_past + t)] : (eff_past + t + 1);
     const int nb = num_vis / block_size;
     const int rem = num_vis % block_size;
     std::int32_t* sel_out = selected_indices + static_cast<std::size_t>(row) * max_selected;
@@ -664,16 +726,18 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
 
     for (int blk = warp_id; blk < nb; blk += 8) {
         const __nv_bfloat16* bk = bk_base + static_cast<std::size_t>(blk) * idx_head_dim;
-        float k0 = __bfloat162float(bk[lane]);
-        float k1 = __bfloat162float(bk[lane + 32]);
-        float k2 = __bfloat162float(bk[lane + 64]);
-        float k3 = __bfloat162float(bk[lane + 96]);
+        const uint2 k_u2 = *reinterpret_cast<const uint2*>(bk + lane * 4);
+        const auto* kb = reinterpret_cast<const __nv_bfloat16*>(&k_u2);
+        const float k0 = __bfloat162float(kb[0]);
+        const float k1 = __bfloat162float(kb[1]);
+        const float k2 = __bfloat162float(kb[2]);
+        const float k3 = __bfloat162float(kb[3]);
 
         float blk_score = 0.0f;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            const float* qh = sh_q + h * 128;
-            float dot = qh[lane] * k0 + qh[lane + 32] * k1 + qh[lane + 64] * k2 + qh[lane + 96] * k3;
+            const float4 q4 = *reinterpret_cast<const float4*>(sh_q + h * 128 + lane * 4);
+            float dot = q4.x * k0 + q4.y * k1 + q4.z * k2 + q4.w * k3;
             for (int offset = 16; offset > 0; offset >>= 1) {
                 dot += __shfl_xor_sync(0xffffffffu, dot, offset);
             }
@@ -849,7 +913,8 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
                                      int num_kv_heads,
                                      int head_dim,
                                      int rotary_dim,
-                                     float eps) {
+                                     float eps,
+                                     const int* __restrict__ d_past_len = nullptr) {
     const int head = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(threadIdx.x);
@@ -857,7 +922,8 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
 
     const int b = row / seq_len;
     const int t = row % seq_len;
-    const int logical_pos = past_len + t;
+    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int logical_pos = eff_past + t;
     const int cache_pos = write_at_past ? logical_pos : t;
 
     __shared__ float sh_norm[256];
@@ -1236,10 +1302,22 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     const int total_key_tiles = (active_key_bound + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
     const int first_tile = split * tiles_per_split;
     const int split_start = first_tile * kQsaTcTileKeys;
+    const int tid = static_cast<int>(threadIdx.x);
     const int selected_count = selected_counts[row];
     const int selected_tiles = (selected_count + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
     const int capped_tiles = min(total_key_tiles, selected_tiles);
     const int segment_tiles = max(0, min(tiles_per_split, capped_tiles - first_tile));
+    if (segment_tiles <= 0 && num_splits > 1) {
+        if (tid < kQsaTcHeadsPerKv) {
+            const int q_head = kv_head * kQsaTcHeadsPerKv + tid;
+            const std::size_t offset =
+                ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) *
+                (static_cast<std::size_t>(head_dim) + 2);
+            partials[offset] = -INFINITY;
+            partials[offset + 1] = 0.0f;
+        }
+        return;
+    }
 
     constexpr int k_buffer_elements = kQsaTcTileKeys * 256;
     constexpr int v_buffer_elements = kQsaTcTileKeys * 256;
@@ -1259,7 +1337,6 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     auto* state_mix = tile_sum + kQsaTcHeadsPerKv;
     auto* tile_mix = state_mix + kQsaTcHeadsPerKv;
 
-    const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     for (int i = tid; i < probabilities_elements; i += blockDim.x) probabilities[i] = __float2bfloat16(0.0f);
@@ -1392,40 +1469,82 @@ void qsa_sparse_gqa_tc_reduce_kernel(const __nv_bfloat16* __restrict__ gate_stat
     const std::size_t partial_stride = static_cast<std::size_t>(head_dim) + 2;
     const std::size_t output_offset =
         (static_cast<std::size_t>(row) * num_q_heads + q_head) * head_dim;
+    __shared__ float sh_reduce[8];
+    __shared__ float sh_w[256];
     __shared__ float global_max;
     __shared__ float global_sum;
 
-    if (tid == 0) {
-        float max_value = -INFINITY;
-        for (int split = 0; split < num_splits; ++split) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float local_max = -INFINITY;
+    for (int split = tid; split < num_splits; split += 256) {
+        const std::size_t offset =
+            ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+        if (partials[offset + 1] > 0.0f) {
+            local_max = fmaxf(local_max, partials[offset]);
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, offset));
+    }
+    if (lane == 0) sh_reduce[warp] = local_max;
+    __syncthreads();
+    if (tid < 32) {
+        float m = (tid < 8) ? sh_reduce[tid] : -INFINITY;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
+        }
+        if (tid == 0) global_max = m;
+    }
+    __syncthreads();
+
+    const float gmax = global_max;
+    float local_sum = 0.0f;
+    if (!isinf(gmax)) {
+        for (int split = tid; split < num_splits; split += 256) {
             const std::size_t offset =
                 ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
-            if (partials[offset + 1] > 0.0f) max_value = fmaxf(max_value, partials[offset]);
+            const float partial_sum = partials[offset + 1];
+            const float w = (partial_sum > 0.0f) ? (partial_sum * expf(partials[offset] - gmax)) : 0.0f;
+            if (split < 256) sh_w[split] = w;
+            local_sum += w;
         }
-        float sum = 0.0f;
-        if (!isinf(max_value)) {
-            for (int split = 0; split < num_splits; ++split) {
-                const std::size_t offset =
-                    ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
-                const float partial_sum = partials[offset + 1];
-                if (partial_sum > 0.0f) sum += partial_sum * expf(partials[offset] - max_value);
-            }
-        }
-        global_max = max_value;
-        global_sum = sum;
+    } else if (tid < 256) {
+        sh_w[tid] = 0.0f;
+    }
+    const float total_sum = block_sum<256>(local_sum, sh_reduce);
+    if (tid == 0) global_sum = total_sum;
+    __syncthreads();
+
+    const float gsum = global_sum;
+    if (num_splits <= 256 && gsum > 0.0f && tid < num_splits) {
+        sh_w[tid] /= gsum;
     }
     __syncthreads();
 
     if (tid < head_dim) {
         float attention = 0.0f;
-        if (global_sum > 0.0f) {
-            for (int split = 0; split < num_splits; ++split) {
-                const std::size_t offset =
-                    ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
-                const float partial_sum = partials[offset + 1];
-                if (partial_sum > 0.0f) {
-                    const float weight = partial_sum * expf(partials[offset] - global_max) / global_sum;
-                    attention += weight * partials[offset + 2 + tid];
+        if (gsum > 0.0f) {
+            if (num_splits <= 256) {
+                for (int split = 0; split < num_splits; ++split) {
+                    const float w = sh_w[split];
+                    if (w != 0.0f) {
+                        const std::size_t offset =
+                            ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) *
+                            partial_stride;
+                        attention += w * partials[offset + 2 + tid];
+                    }
+                }
+            } else {
+                for (int split = 0; split < num_splits; ++split) {
+                    const std::size_t offset =
+                        ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) *
+                        partial_stride;
+                    const float partial_sum = partials[offset + 1];
+                    if (partial_sum > 0.0f) {
+                        const float weight = partial_sum * expf(partials[offset] - gmax) / gsum;
+                        attention += weight * partials[offset + 2 + tid];
+                    }
                 }
             }
         }
@@ -1774,11 +1893,14 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         {batch, max_seq, cfg.half_rotary_dim()});
     valid_mask = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::U8, {batch, max_seq});
+    d_past_len = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::I32, {1});
     reset(nullptr);
 }
 
 void QsaLayerState::reset(cudaStream_t stream) {
-    if (!k_cache || !v_cache || !indexer_k_cache || !block_keys || !pos_cos || !pos_sin || !valid_mask) {
+    if (!k_cache || !v_cache || !indexer_k_cache || !block_keys || !pos_cos || !pos_sin ||
+        !valid_mask || !d_past_len) {
         throw std::logic_error("QsaLayerState::reset called on unallocated state");
     }
     cuda::DeviceGuard guard(k_cache.device());
@@ -1796,9 +1918,11 @@ void QsaLayerState::reset(cudaStream_t stream) {
     zero_buf(pos_cos, "reset qsa pos_cos");
     zero_buf(pos_sin, "reset qsa pos_sin");
     zero_buf(valid_mask, "reset qsa valid_mask");
+    zero_buf(d_past_len, "reset qsa d_past_len");
     current_seq_len = 0;
     pooled_blocks_count = 0;
     all_valid_history = true;
+    d_past_len_synced = true;
 }
 
 void compute_rope_inv_freq_and_scale(int rotary_dim,
@@ -1871,13 +1995,14 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int max_seq_len,
                                   int rotary_dim,
                                   double rope_theta,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  const int* d_past_len) {
     RopeScalingParams params;
     params.rope_type = RopeType::Default;
     params.rope_theta = rope_theta;
     launch_compute_mrope_cos_sin(position_ids_3bt_dev, pos_cos_bf16, pos_sin_bf16,
                                  batch_size, seq_len, past_len, max_seq_len,
-                                 rotary_dim, params, stream);
+                                 rotary_dim, params, stream, d_past_len);
 }
 
 void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
@@ -1889,7 +2014,8 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int max_seq_len,
                                   int rotary_dim,
                                   const RopeScalingParams& rope_params,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  const int* d_past_len) {
     const int half_rot = rotary_dim / 2;
     if (half_rot <= 0 || half_rot > 64) {
         throw std::invalid_argument("compute_mrope_cos_sin supports 0 < half_rotary <= 64");
@@ -1909,7 +2035,8 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
         past_len,
         max_seq_len,
         rotary_dim,
-        rope_params);
+        rope_params,
+        d_past_len);
     cuda::cuda_check(cudaGetLastError(), "compute_mrope_cos_sin_kernel");
 }
 
@@ -1919,7 +2046,8 @@ void launch_update_valid_mask(std::uint8_t* valid_mask_u8,
                               int seq_len,
                               int past_len,
                               int max_seq_len,
-                              cudaStream_t stream) {
+                              cudaStream_t stream,
+                              const int* d_past_len) {
     const dim3 grid(static_cast<unsigned int>((seq_len + 255) / 256),
                     static_cast<unsigned int>(batch_size));
     update_valid_mask_kernel<<<grid, 256, 0, stream>>>(
@@ -1928,7 +2056,8 @@ void launch_update_valid_mask(std::uint8_t* valid_mask_u8,
         batch_size,
         seq_len,
         past_len,
-        max_seq_len);
+        max_seq_len,
+        d_past_len);
     cuda::cuda_check(cudaGetLastError(), "update_valid_mask_kernel");
 }
 
@@ -1946,7 +2075,8 @@ void launch_qsa_indexer_prep_q_cache_k(const void* index_qk_bf16,
                                        int idx_head_dim,
                                        int rotary_dim,
                                        float eps,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream,
+                                       const int* d_past_len) {
     if (idx_head_dim != 128) {
         throw std::invalid_argument("qsa_indexer_prep_q_cache_k requires idx_head_dim == 128");
     }
@@ -1965,7 +2095,8 @@ void launch_qsa_indexer_prep_q_cache_k(const void* index_qk_bf16,
         num_idx_heads,
         idx_head_dim,
         rotary_dim,
-        eps);
+        eps,
+        d_past_len);
     cuda::cuda_check(cudaGetLastError(), "qsa_indexer_prep_q_cache_k_kernel");
 }
 
@@ -2033,6 +2164,48 @@ void launch_qsa_pool_blocks(const void* indexer_k_cache_bf16,
     cuda::cuda_check(cudaGetLastError(), "qsa_pool_blocks_kernel");
 }
 
+void launch_qsa_pool_block_m1(const void* indexer_k_cache_bf16,
+                              const void* k_layernorm_w_bf16,
+                              const void* pos_cos_bf16,
+                              const void* pos_sin_bf16,
+                              void* block_keys_bf16,
+                              const int* d_past_len,
+                              int max_seq_len,
+                              int max_blocks,
+                              int idx_head_dim,
+                              int rotary_dim,
+                              int block_size,
+                              float eps,
+                              cudaStream_t stream) {
+    if (idx_head_dim != 128) {
+        throw std::invalid_argument("qsa_pool_block_m1 requires idx_head_dim == 128");
+    }
+    qsa_pool_block_m1_kernel<<<1, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(indexer_k_cache_bf16),
+        static_cast<const __nv_bfloat16*>(k_layernorm_w_bf16),
+        static_cast<const __nv_bfloat16*>(pos_cos_bf16),
+        static_cast<const __nv_bfloat16*>(pos_sin_bf16),
+        static_cast<__nv_bfloat16*>(block_keys_bf16),
+        d_past_len,
+        max_seq_len,
+        max_blocks,
+        idx_head_dim,
+        rotary_dim,
+        block_size,
+        eps);
+    cuda::cuda_check(cudaGetLastError(), "qsa_pool_block_m1_kernel");
+}
+
+void launch_qsa_set_past_len(int* d_past_len, int value, cudaStream_t stream) {
+    qsa_set_past_len_kernel<<<1, 1, 0, stream>>>(d_past_len, value);
+    cuda::cuda_check(cudaGetLastError(), "qsa_set_past_len_kernel");
+}
+
+void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream) {
+    qsa_advance_past_len_kernel<<<1, 1, 0, stream>>>(d_past_len, delta);
+    cuda::cuda_check(cudaGetLastError(), "qsa_advance_past_len_kernel");
+}
+
 void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     const void* block_keys_bf16,
                                     const std::int32_t* vis_pos_i32,
@@ -2050,7 +2223,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     int idx_head_dim,
                                     int block_size,
                                     int topk_blocks,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream,
+                                    const int* d_past_len) {
     if (num_idx_heads != 4 || idx_head_dim != 128) {
         throw std::invalid_argument("qsa_score_select_blocks requires num_idx_heads == 4 and idx_head_dim == 128");
     }
@@ -2071,7 +2245,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
         num_idx_heads,
         idx_head_dim,
         block_size,
-        topk_blocks);
+        topk_blocks,
+        d_past_len);
     cuda::cuda_check(cudaGetLastError(), "qsa_score_select_blocks_kernel");
 }
 
@@ -2096,11 +2271,14 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
                                     int head_dim,
                                     int rotary_dim,
                                     float eps,
-                                    cudaStream_t stream) {
-    if (batch_size <= 0 || seq_len <= 0 || past_len < 0 ||
+                                    cudaStream_t stream,
+                                    const int* d_past_len) {
+    if (batch_size <= 0 || seq_len <= 0 ||
+        (d_past_len == nullptr &&
+         (past_len < 0 ||
+          static_cast<std::int64_t>(past_len) + seq_len > rope_max_seq_len ||
+          static_cast<std::int64_t>(past_len) + seq_len > kv_cache_max_seq_len)) ||
         rope_max_seq_len <= 0 || kv_cache_max_seq_len <= 0 ||
-        static_cast<std::int64_t>(past_len) + seq_len > rope_max_seq_len ||
-        static_cast<std::int64_t>(past_len) + seq_len > kv_cache_max_seq_len ||
         num_q_heads <= 0 || num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ||
         head_dim != 256 || rotary_dim <= 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 ||
         q_proj_bf16 == nullptr || k_proj_bf16 == nullptr || v_proj_bf16 == nullptr ||
@@ -2140,7 +2318,8 @@ void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
         num_kv_heads,
         head_dim,
         rotary_dim,
-        eps);
+        eps,
+        d_past_len);
     cuda::cuda_check(cudaGetLastError(), "qsa_prep_qkv_rope_cache_kernel");
 }
 
@@ -2228,7 +2407,8 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    int layer_idx,
                                    cudaStream_t stream,
                                    void* tc_partial_workspace,
-                                   std::size_t tc_partial_workspace_bytes) {
+                                   std::size_t tc_partial_workspace_bytes,
+                                   const int* d_past_len) {
     if (head_dim != 256 || max_selected > kMaxQsaSelected) {
         throw std::invalid_argument(
             "qsa_sparse_gqa_forward requires head_dim == 256 and max_selected <= 2051");
@@ -2239,12 +2419,18 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
     bool used_tensor_cores = false;
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
     const int rows = batch_size * seq_len;
-    const int active_key_bound = std::min(max_selected, past_len + seq_len);
-    if (tc_partial_workspace != nullptr && active_key_bound >= kQsaTcTileKeys &&
+    const bool fixed_m1_decode = (d_past_len != nullptr && batch_size == 1 && seq_len == 1);
+    const int active_key_bound = fixed_m1_decode
+        ? max_selected
+        : std::min(max_selected, past_len + seq_len);
+    if (tc_partial_workspace != nullptr &&
+        (fixed_m1_decode || active_key_bound >= kQsaTcTileKeys) &&
         num_q_heads == num_kv_heads * kQsaTcHeadsPerKv && head_dim == 256) {
         const int key_tiles = (active_key_bound + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
         const int query_groups = rows * num_kv_heads;
-        const int target_splits = std::max(1, (kQsaTcTargetCtas + query_groups - 1) / query_groups);
+        const int target_splits = fixed_m1_decode
+            ? 65
+            : std::max(1, (kQsaTcTargetCtas + query_groups - 1) / query_groups);
         const int num_splits = std::min(key_tiles, target_splits);
         const int tiles_per_split = (key_tiles + num_splits - 1) / num_splits;
         const std::size_t required_bytes = static_cast<std::size_t>(rows) * num_splits *

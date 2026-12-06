@@ -3754,7 +3754,7 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
     const std::size_t mask_bytes = B * S * sizeof(std::uint8_t);
 
     std::vector<std::size_t> caps;
-    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * 7);
+    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * 8);
     for (int i = 0; i < cfg.max_state_slots; ++i) {
         caps.push_back(kv_bytes);
         caps.push_back(kv_bytes);
@@ -3763,6 +3763,7 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
         caps.push_back(pos_bytes);
         caps.push_back(pos_bytes);
         caps.push_back(mask_bytes);
+        caps.push_back(sizeof(std::int32_t));
     }
     return caps;
 }
@@ -4451,6 +4452,18 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     run_hc_pre(*impl_->bf16_gemm, impl_->attn_hc, hc_s, input_hyper_bf16, m,
                config_.hc_count, H, config_.hc_lowrank, config_.rms_norm_eps, stream, &lin_scratch);
 
+    const int tp_size = std::max(1, config_.tp_size);
+    const int local_q_heads = config_.attn.num_attention_heads / tp_size;
+    const int local_kv_heads = config_.attn.num_key_value_heads / tp_size;
+    const bool use_d_past_decode =
+        (batch_size == 1 && seq_len == 1 && state.all_valid_history && state.block_keys &&
+         valid_mask_u8 == nullptr && position_ids_3bt == nullptr && state.d_past_len);
+    const int* d_past_ptr = use_d_past_decode ? state.d_past_len.data_as<int>() : nullptr;
+    if (use_d_past_decode && !state.d_past_len_synced) {
+        launch_qsa_set_past_len(state.d_past_len.data_as<int>(), past_len, stream);
+        state.d_past_len_synced = true;
+    }
+
     // 2. Precompute M-RoPE cos/sin and update valid position mask for [past_len .. total_kv_len - 1].
     launch_compute_mrope_cos_sin(
         position_ids_3bt,
@@ -4462,7 +4475,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.max_seq_len,
         config_.attn.rotary_dim(),
         config_.attn.rope_theta,
-        stream);
+        stream,
+        d_past_ptr);
 
     launch_update_valid_mask(
         state.valid_mask.data_as<std::uint8_t>(),
@@ -4471,7 +4485,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         seq_len,
         past_len,
         config_.max_seq_len,
-        stream);
+        stream,
+        d_past_ptr);
 
     if (valid_mask_u8 != nullptr) {
         state.all_valid_history = false;
@@ -4499,7 +4514,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.attn.indexer_head_dim,
         config_.attn.rotary_dim(),
         config_.rms_norm_eps,
-        stream);
+        stream,
+        d_past_ptr);
 
     const bool unpadded_fast_path = state.all_valid_history && state.block_keys;
     if (!unpadded_fast_path) {
@@ -4518,26 +4534,42 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     const std::int32_t* vis_prefix_ptr = unpadded_fast_path ? nullptr : qs.vis_prefix.data_as<std::int32_t>();
     const std::int32_t* total_vis_ptr = unpadded_fast_path ? nullptr : qs.total_vis.data_as<std::int32_t>();
     void* block_keys_ptr = state.block_keys ? state.block_keys.data() : qs.block_keys.data();
-    const int start_block = unpadded_fast_path ? state.pooled_blocks_count : 0;
-
-    launch_qsa_pool_blocks(
-        state.indexer_k_cache.data(),
-        impl_->idx_k_norm_w.data(),
-        state.pos_cos.data(),
-        state.pos_sin.data(),
-        vis_pos_ptr,
-        total_vis_ptr,
-        block_keys_ptr,
-        batch_size,
-        total_kv_len,
-        config_.max_seq_len,
-        max_blocks,
-        config_.attn.indexer_head_dim,
-        config_.attn.rotary_dim(),
-        config_.attn.indexer_block_size,
-        config_.rms_norm_eps,
-        stream,
-        start_block);
+    if (use_d_past_decode) {
+        launch_qsa_pool_block_m1(
+            state.indexer_k_cache.data(),
+            impl_->idx_k_norm_w.data(),
+            state.pos_cos.data(),
+            state.pos_sin.data(),
+            block_keys_ptr,
+            d_past_ptr,
+            config_.max_seq_len,
+            max_blocks,
+            config_.attn.indexer_head_dim,
+            config_.attn.rotary_dim(),
+            config_.attn.indexer_block_size,
+            config_.rms_norm_eps,
+            stream);
+    } else {
+        const int start_block = unpadded_fast_path ? state.pooled_blocks_count : 0;
+        launch_qsa_pool_blocks(
+            state.indexer_k_cache.data(),
+            impl_->idx_k_norm_w.data(),
+            state.pos_cos.data(),
+            state.pos_sin.data(),
+            vis_pos_ptr,
+            total_vis_ptr,
+            block_keys_ptr,
+            batch_size,
+            total_kv_len,
+            config_.max_seq_len,
+            max_blocks,
+            config_.attn.indexer_head_dim,
+            config_.attn.rotary_dim(),
+            config_.attn.indexer_block_size,
+            config_.rms_norm_eps,
+            stream,
+            start_block);
+    }
     if (unpadded_fast_path) {
         state.pooled_blocks_count = total_kv_len / config_.attn.indexer_block_size;
     }
@@ -4560,11 +4592,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.attn.indexer_head_dim,
         config_.attn.indexer_block_size,
         config_.attn.indexer_topk_blocks,
-        stream);
-
-    const int tp_size = std::max(1, config_.tp_size);
-    const int local_q_heads = config_.attn.num_attention_heads / tp_size;
-    const int local_kv_heads = config_.attn.num_key_value_heads / tp_size;
+        stream,
+        d_past_ptr);
 
     // 5. Main GQA: split Q/gate, apply zero-centered q/k_norm + partial RoPE, update K/V cache, sparse GQA + sigmoid(gate).
     launch_qsa_prep_qkv_rope_cache(
@@ -4589,7 +4618,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.attn.head_dim,
         config_.attn.rotary_dim(),
         config_.rms_norm_eps,
-        stream);
+        stream,
+        d_past_ptr);
 
     launch_qsa_sparse_gqa_forward(
         qs.q_states.data(),
@@ -4611,13 +4641,20 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         stream,
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
         qs.qsa_tc_partial_f32.data(),
-        qs.qsa_tc_partial_f32.byte_size());
+        qs.qsa_tc_partial_f32.byte_size(),
 #else
         nullptr,
-        0);
+        0,
 #endif
+        d_past_ptr);
 
     state.current_seq_len = total_kv_len;
+    if (use_d_past_decode) {
+        launch_qsa_advance_past_len(state.d_past_len.data_as<int>(), 1, stream);
+    } else if (state.d_past_len) {
+        launch_qsa_set_past_len(state.d_past_len.data_as<int>(), total_kv_len, stream);
+        state.d_past_len_synced = true;
+    }
 
     // 6. Output projection & Attn Hyper-Connection residual injection.
     run_linear_weight(impl_->o_proj, qs.attn_out, hc_s.branch_out, m, lin_scratch, stream);
