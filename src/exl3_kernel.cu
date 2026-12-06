@@ -2597,6 +2597,70 @@ void exl3_moe_swiglu_active_kernel(const __nv_bfloat16* __restrict__ gate,
     mid[idx] = __float2bfloat16_rn(silu_g * u);
 }
 
+__global__ __launch_bounds__(32)
+void exl3_w8a8_moe_swiglu_svh_kernel(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    const Exl3W8A8GpuExpertPtrs* __restrict__ experts,
+    const std::int32_t* __restrict__ topk_ids,
+    __nv_bfloat16* __restrict__ mid,
+    int total_pairs,
+    int inter_dim) {
+    const int pair = static_cast<int>(blockIdx.y);
+    const int block = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (pair >= total_pairs) return;
+    const int expert_id = topk_ids[pair];
+    if (expert_id < 0) return;
+
+    const std::size_t offset = static_cast<std::size_t>(pair) * inter_dim + block * 128;
+    const auto* gate_row = gate + offset;
+    const auto* up_row = up + offset;
+    auto* out_row = mid + offset;
+    const auto* gate_svh = static_cast<const __half*>(experts[expert_id].gate.svh_f16) + block * 128;
+    const auto* up_svh = static_cast<const __half*>(experts[expert_id].up.svh_f16) + block * 128;
+
+    const uint2 gate_u2 = *reinterpret_cast<const uint2*>(gate_row + lane * 4);
+    const uint2 up_u2 = *reinterpret_cast<const uint2*>(up_row + lane * 4);
+    const auto* gate_bf16 = reinterpret_cast<const __nv_bfloat16*>(&gate_u2);
+    const auto* up_bf16 = reinterpret_cast<const __nv_bfloat16*>(&up_u2);
+    const auto* scales = gate_svh + lane * 4;
+    const uint2 up_svh_u2 = *reinterpret_cast<const uint2*>(up_svh + lane * 4);
+    const auto* up_scales = reinterpret_cast<const __half*>(&up_svh_u2);
+    const uint2 gate_svh_u2 = *reinterpret_cast<const uint2*>(scales);
+    const auto* gate_scales = reinterpret_cast<const __half*>(&gate_svh_u2);
+
+    float g0 = __bfloat162float(gate_bf16[0]);
+    float g1 = __bfloat162float(gate_bf16[1]);
+    float g2 = __bfloat162float(gate_bf16[2]);
+    float g3 = __bfloat162float(gate_bf16[3]);
+    float u0 = __bfloat162float(up_bf16[0]);
+    float u1 = __bfloat162float(up_bf16[1]);
+    float u2 = __bfloat162float(up_bf16[2]);
+    float u3 = __bfloat162float(up_bf16[3]);
+    had128_warp_4elem(g0, g1, g2, g3, lane);
+    had128_warp_4elem(u0, u1, u2, u3, lane);
+
+    // Keep the BF16 rounding boundary between SVH and SwiGLU used by the
+    // unfused projection-transform-SwiGLU pipeline.
+    g0 = __bfloat162float(__float2bfloat16_rn(g0 * __half2float(gate_scales[0])));
+    g1 = __bfloat162float(__float2bfloat16_rn(g1 * __half2float(gate_scales[1])));
+    g2 = __bfloat162float(__float2bfloat16_rn(g2 * __half2float(gate_scales[2])));
+    g3 = __bfloat162float(__float2bfloat16_rn(g3 * __half2float(gate_scales[3])));
+    u0 = __bfloat162float(__float2bfloat16_rn(u0 * __half2float(up_scales[0])));
+    u1 = __bfloat162float(__float2bfloat16_rn(u1 * __half2float(up_scales[1])));
+    u2 = __bfloat162float(__float2bfloat16_rn(u2 * __half2float(up_scales[2])));
+    u3 = __bfloat162float(__float2bfloat16_rn(u3 * __half2float(up_scales[3])));
+
+    uint2 out_u2;
+    auto* out = reinterpret_cast<__nv_bfloat16*>(&out_u2);
+    out[0] = __float2bfloat16_rn((g0 / (1.0f + expf(-g0))) * u0);
+    out[1] = __float2bfloat16_rn((g1 / (1.0f + expf(-g1))) * u1);
+    out[2] = __float2bfloat16_rn((g2 / (1.0f + expf(-g2))) * u2);
+    out[3] = __float2bfloat16_rn((g3 / (1.0f + expf(-g3))) * u3);
+    *reinterpret_cast<uint2*>(out_row + lane * 4) = out_u2;
+}
+
 __global__ __launch_bounds__(256)
 void exl3_moe_weighted_reduce_kernel(const __nv_bfloat16* __restrict__ pair_out_bf16,
                                      const std::int32_t* __restrict__ topk_ids,
@@ -3889,19 +3953,21 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
             cuda_check(cudaGetLastError(), "exl3_w8a8_moe_imma_kernel");
         }
 
-        const dim3 output_grid(static_cast<unsigned int>(n / 128),
-                               static_cast<unsigned int>(max_tiles));
-        exl3_w8a8_moe_output_transform_kernel<<<output_grid, 32, 0, stream>>>(
-            d_experts, scratch.tiles, scratch.num_tiles, scratch.sorted_pairs,
-            dst, n, projection);
-        cuda_check(cudaGetLastError(), "exl3_w8a8_moe_output_transform_kernel");
+        if (projection == 2) {
+            const dim3 output_grid(static_cast<unsigned int>(n / 128),
+                                   static_cast<unsigned int>(max_tiles));
+            exl3_w8a8_moe_output_transform_kernel<<<output_grid, 32, 0, stream>>>(
+                d_experts, scratch.tiles, scratch.num_tiles, scratch.sorted_pairs,
+                dst, n, projection);
+            cuda_check(cudaGetLastError(), "exl3_w8a8_moe_output_transform_kernel");
+        }
     };
 
     run_projection(0, hidden_dim, inter_dim, gate);
     run_projection(1, hidden_dim, inter_dim, up);
-    exl3_moe_swiglu_active_kernel<<<dim3((inter_dim + 255) / 256, total_pairs), 256, 0, stream>>>(
-        gate, up, d_topk_ids, mid, total_pairs, inter_dim);
-    cuda_check(cudaGetLastError(), "exl3_w8a8_moe_swiglu_active_kernel");
+    exl3_w8a8_moe_swiglu_svh_kernel<<<dim3(inter_dim / 128, total_pairs), 32, 0, stream>>>(
+        gate, up, d_experts, d_topk_ids, mid, total_pairs, inter_dim);
+    cuda_check(cudaGetLastError(), "exl3_w8a8_moe_swiglu_svh_kernel");
     run_projection(2, inter_dim, hidden_dim, pair_out);
 
     const dim3 reduce_grid(static_cast<unsigned int>((hidden_dim + 255) / 256),
