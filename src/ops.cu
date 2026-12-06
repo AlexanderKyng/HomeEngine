@@ -356,6 +356,68 @@ void hc_dequant_mix_streams_bf16_kernel(const std::int32_t* __restrict__ accum_i
         __float2bfloat16_rn(acc / static_cast<float>(hc_count));
 }
 
+__global__ __launch_bounds__(320)
+void hc_dequant_mix_streams_bf16_vec8_kernel(const std::int32_t* __restrict__ accum_i32,
+                                             const float* __restrict__ act_scales_f32,
+                                             const float* __restrict__ w_scales_f32,
+                                             const __nv_bfloat16* __restrict__ norm_h,
+                                             __nv_bfloat16* __restrict__ x_mixed,
+                                             int m,
+                                             int hc_count,
+                                             int hidden_size) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int col8 = static_cast<int>(threadIdx.x);
+    const int stride_v8 = hidden_size >> 3;
+    if (row >= m || col8 >= stride_v8) return;
+
+    const float act_scale = act_scales_f32[row];
+    const auto* accum4 = reinterpret_cast<const int4*>(accum_i32);
+    const auto* w4 = reinterpret_cast<const float4*>(w_scales_f32);
+    const auto* nh8 = reinterpret_cast<const uint4*>(norm_h);
+    const std::size_t col_v4_0 = static_cast<std::size_t>(col8) << 1;
+    const std::size_t stride_v4 = static_cast<std::size_t>(hidden_size) >> 2;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < hc_count; ++s) {
+        const std::size_t row_s = static_cast<std::size_t>(row) * hc_count + s;
+        const std::size_t s_v4 = row_s * stride_v4 + col_v4_0;
+        const std::size_t w_v4 = static_cast<std::size_t>(s) * stride_v4 + col_v4_0;
+        const int4 a0 = accum4[s_v4 + 0];
+        const int4 a1 = accum4[s_v4 + 1];
+        const float4 ws0 = w4[w_v4 + 0];
+        const float4 ws1 = w4[w_v4 + 1];
+        const uint4 nh = nh8[row_s * stride_v8 + col8];
+        const auto* nh2 = reinterpret_cast<const __nv_bfloat162*>(&nh);
+
+        auto step4 = [&](const int4& a, const float4& ws, const __nv_bfloat162* n2, float* dst) {
+            const float2 nf0 = __bfloat1622float2(n2[0]);
+            const float2 nf1 = __bfloat1622float2(n2[1]);
+            auto one = [&](int ai, float wi, float nhi) -> float {
+                const float u = __bfloat162float(
+                    __float2bfloat16_rn(__int2float_rn(ai) * act_scale * wi));
+                const __nv_bfloat16 mw = __float2bfloat16_rn(1.0f / (1.0f + expf(-u)));
+                const __nv_bfloat16 prod = __float2bfloat16_rn(__bfloat162float(mw) * nhi);
+                return __bfloat162float(prod);
+            };
+            dst[0] += one(a.x, ws.x, nf0.x);
+            dst[1] += one(a.y, ws.y, nf0.y);
+            dst[2] += one(a.z, ws.z, nf1.x);
+            dst[3] += one(a.w, ws.w, nf1.y);
+        };
+        step4(a0, ws0, &nh2[0], &acc[0]);
+        step4(a1, ws1, &nh2[2], &acc[4]);
+    }
+
+    const float denom = static_cast<float>(hc_count);
+    uint4 out_v8;
+    auto* out2 = reinterpret_cast<__nv_bfloat162*>(&out_v8);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out2[j] = __floats2bfloat162_rn(acc[2 * j] / denom, acc[2 * j + 1] / denom);
+    }
+    reinterpret_cast<uint4*>(x_mixed)[static_cast<std::size_t>(row) * stride_v8 + col8] = out_v8;
+}
+
 __global__ __launch_bounds__(256)
 void scaled_sigmoid_bf16_kernel(const __nv_bfloat16* __restrict__ in,
                                 __nv_bfloat16* __restrict__ out,
@@ -1081,6 +1143,16 @@ void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
                                  int hc_count,
                                  int hidden_size,
                                  cudaStream_t stream) {
+    if ((hidden_size & 7) == 0 && (hidden_size >> 3) >= 64 && (hidden_size >> 3) <= 320) {
+        const int threads = hidden_size >> 3;
+        hc_dequant_mix_streams_bf16_vec8_kernel<<<static_cast<unsigned int>(m), threads, 0, stream>>>(
+            accum_i32, act_scales_f32, w_scales_f32,
+            static_cast<const __nv_bfloat16*>(norm_h_bf16),
+            static_cast<__nv_bfloat16*>(x_mixed_bf16),
+            m, hc_count, hidden_size);
+        cuda_check(cudaGetLastError(), "hc_dequant_mix_streams_bf16_vec8_kernel");
+        return;
+    }
     const dim3 block(256);
     const dim3 grid(static_cast<unsigned int>((hidden_size + 255) / 256),
                     static_cast<unsigned int>(m));

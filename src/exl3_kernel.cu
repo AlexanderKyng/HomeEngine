@@ -2794,6 +2794,7 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
     const __nv_bfloat16* __restrict__ input_bf16,
     const __nv_bfloat16* __restrict__ mid_bf16,
     const Exl3W8A8GpuExpertPtrs* __restrict__ experts,
+    const std::int32_t* __restrict__ topk_ids,
     const Exl3MoeTile* __restrict__ tiles,
     const int* __restrict__ num_tiles,
     const int* __restrict__ sorted_pairs,
@@ -2801,6 +2802,7 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
     float* __restrict__ activation_scales,
     int total_pairs,
     int topk,
+    int num_experts,
     int k,
     int projection) {
     constexpr int kWarps = kThreads / 32;
@@ -2808,35 +2810,16 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
     if (sorted_row >= total_pairs) return;
     const int tid = static_cast<int>(threadIdx.x);
 
-    __shared__ int sh_exp_id;
-    __shared__ int sh_pair;
-    if (tid == 0) {
-        const int tile_count = *num_tiles;
-        Exl3MoeTile tile{};
-        bool found_tile = false;
-        int lo = 0;
-        int hi = tile_count;
-        while (lo < hi) {
-            const int mid_idx = (lo + hi) >> 1;
-            const Exl3MoeTile candidate = tiles[mid_idx];
-            if (sorted_row < candidate.sorted_start) {
-                hi = mid_idx;
-            } else if (sorted_row < candidate.sorted_start + candidate.len) {
-                tile = candidate;
-                found_tile = true;
-                break;
-            } else {
-                lo = mid_idx + 1;
-            }
-        }
-        sh_exp_id = found_tile ? tile.exp_id : -1;
-        sh_pair = found_tile ? sorted_pairs[sorted_row] : 0;
-    }
-    __syncthreads();
-    const int exp_id = sh_exp_id;
-    if (exp_id < 0) return;
+    const int tile_count = *num_tiles;
+    if (tile_count <= 0) return;
+    const Exl3MoeTile last_tile = tiles[tile_count - 1];
+    const int active_pairs = last_tile.sorted_start + last_tile.len;
+    if (sorted_row >= active_pairs) return;
 
-    const int pair = sh_pair;
+    const int pair = sorted_pairs[sorted_row];
+    if (pair < 0 || pair >= total_pairs) return;
+    const int exp_id = topk_ids[pair];
+    if (exp_id < 0 || exp_id >= num_experts) return;
     const Exl3W8A8GpuPtrs* proj = projection == 2 ? &experts[exp_id].down
         : (projection == 1 ? &experts[exp_id].up : &experts[exp_id].gate);
     const __nv_bfloat16* input = projection == 2
@@ -3586,8 +3569,11 @@ void exl3_w8a8_input_transform_quant_i8_bf16(const void* input_bf16,
     const auto* suh_ptr = static_cast<const __half*>(suh_f16);
     const int n_blocks = k / 128;
     const unsigned int grid_x = static_cast<unsigned int>(m);
-    if (n_blocks <= 2 * 16) {
-        exl3_w8a8_input_transform_quant_i8_kernel<512, 2><<<grid_x, 512, 0, stream>>>(
+    if (n_blocks <= 16) {
+        exl3_w8a8_input_transform_quant_i8_kernel<128, 4><<<grid_x, 128, 0, stream>>>(
+            in_ptr, suh_ptr, out_i8, row_scales, k);
+    } else if (n_blocks <= 2 * 16) {
+        exl3_w8a8_input_transform_quant_i8_kernel<256, 4><<<grid_x, 256, 0, stream>>>(
             in_ptr, suh_ptr, out_i8, row_scales, k);
     } else if (n_blocks <= 3 * 16) {
         exl3_w8a8_input_transform_quant_i8_kernel<512, 3><<<grid_x, 512, 0, stream>>>(
@@ -4129,49 +4115,49 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
         const int n_blocks = k / 128;
         if (n_blocks <= 2) {
             exl3_w8a8_moe_transform_quant_i8_kernel<64, 1><<<total_pairs, 64, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 4) {
             exl3_w8a8_moe_transform_quant_i8_kernel<128, 1><<<total_pairs, 128, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 8) {
-            exl3_w8a8_moe_transform_quant_i8_kernel<256, 1><<<total_pairs, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+            exl3_w8a8_moe_transform_quant_i8_kernel<128, 2><<<total_pairs, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 16) {
-            exl3_w8a8_moe_transform_quant_i8_kernel<512, 1><<<total_pairs, 512, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+            exl3_w8a8_moe_transform_quant_i8_kernel<128, 4><<<total_pairs, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 2 * 16) {
-            exl3_w8a8_moe_transform_quant_i8_kernel<512, 2><<<total_pairs, 512, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+            exl3_w8a8_moe_transform_quant_i8_kernel<256, 4><<<total_pairs, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 3 * 16) {
             exl3_w8a8_moe_transform_quant_i8_kernel<512, 3><<<total_pairs, 512, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 5 * 16) {
             exl3_w8a8_moe_transform_quant_i8_kernel<512, 5><<<total_pairs, 512, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else if (n_blocks <= 9 * 16) {
             exl3_w8a8_moe_transform_quant_i8_kernel<512, 9><<<total_pairs, 512, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         } else {
             exl3_w8a8_moe_transform_quant_i8_kernel<256, 0><<<total_pairs, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
-                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
-                total_pairs, topk, k, projection);
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, d_topk_ids,
+                scratch.tiles, scratch.num_tiles, scratch.sorted_pairs, activation_i8,
+                activation_scales, total_pairs, topk, num_experts, k, projection);
         }
         cuda_check(cudaGetLastError(), "exl3_w8a8_moe_transform_quant_i8_kernel");
 
