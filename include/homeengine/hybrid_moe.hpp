@@ -17,6 +17,10 @@
 #include <stdexcept>
 #include <vector>
 
+namespace homeengine::cuda {
+class W8A8Gemm;
+}
+
 namespace homeengine::runtime {
 
 enum class ExpertResidency : std::uint8_t {
@@ -166,6 +170,13 @@ struct SharedExpertExecParams {
     cuda::Exl3GpuPtrs exl3_up{};
     cuda::Exl3GpuPtrs exl3_down{};
     const void* f16_expert_gate_w = nullptr;
+
+    cuda::W8A8Gemm* w8a8_gemm = nullptr;
+    std::int8_t* w8a8_act_i8 = nullptr;
+    float* w8a8_act_scales_f32 = nullptr;
+    std::int32_t* w8a8_accum_i32 = nullptr;
+    int w8a8_max_k = 0;
+    int w8a8_max_n = 0;
 };
 
 struct MoeExecutionStats {

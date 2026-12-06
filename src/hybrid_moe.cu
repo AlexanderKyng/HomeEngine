@@ -1,5 +1,6 @@
 #include "homeengine/hybrid_moe.hpp"
 #include "homeengine/runtime_profile.hpp"
+#include "homeengine/w8a8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1150,6 +1151,33 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                               s.d_shared_in_f16, s.d_shared_gate_logit_f16,
                               s.d_exl3_lin_a_had_f16, s.d_exl3_lin_split_c_f32, 16,
                               num_tokens, hidden_dim_, inter_dim_, compute_stream);
+            return;
+        }
+        const int req_k = std::max(hidden_dim_, inter_dim_);
+        const int req_n = std::max(hidden_dim_, inter_dim_);
+        if (shared_params.w8a8_gemm != nullptr && shared_params.w8a8_act_i8 != nullptr &&
+            shared_params.w8a8_act_scales_f32 != nullptr && shared_params.w8a8_accum_i32 != nullptr &&
+            shared_params.w8a8_max_k >= req_k && shared_params.w8a8_max_n >= req_n) {
+            auto run_dense_proj = [&](const void* in_bf16, const OwnedGpuW8A8Projection& proj, void* out_bf16) {
+                cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                    in_bf16, proj.suh_f16.data(), shared_params.w8a8_act_i8,
+                    shared_params.w8a8_act_scales_f32, num_tokens, proj.k, compute_stream);
+                shared_params.w8a8_gemm->matmul_prepared_raw(
+                    shared_params.w8a8_act_i8, proj.weights_nk_i8.data(), shared_params.w8a8_accum_i32,
+                    num_tokens, proj.n, proj.k, compute_stream);
+                cuda::exl3_w8a8_dequant_output_transform_bf16(
+                    shared_params.w8a8_accum_i32, shared_params.w8a8_act_scales_f32,
+                    proj.weight_scales_n_f32.data_as<const float>(), proj.svh_f16.data(),
+                    out_bf16, num_tokens, proj.n, compute_stream);
+            };
+            run_dense_proj(input_bf16, shared_w8a8_expert_.gate, s.d_shared_gate.data());
+            run_dense_proj(input_bf16, shared_w8a8_expert_.up, s.d_shared_up.data());
+            cuda::swiglu_bf16_raw(s.d_shared_gate.data(), s.d_shared_up.data(), s.d_shared_mid.data(),
+                                  num_tokens * inter_dim_, compute_stream);
+            run_dense_proj(s.d_shared_mid.data(), shared_w8a8_expert_.down, s.d_shared_out.data());
+            run_shared_expert_gate(bf16_gemm, input_bf16, shared_params,
+                                   s.d_shared_gate_logit, s.d_shared_in_f16,
+                                   s.d_shared_gate_logit_f16, num_tokens, hidden_dim_, compute_stream);
             return;
         }
         fill_shared_expert_routes_kernel<<<(num_tokens + 255) / 256, 256, 0, compute_stream>>>(

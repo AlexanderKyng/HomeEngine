@@ -1088,6 +1088,18 @@ void run_hc_pre(cuda::CublasBf16Gemm& bf16_gemm,
                               m * hc_count, 1.0f / static_cast<float>(hc_count), 2.0f, stream);
 }
 
+struct LinearScratchRefs {
+    cuda::CublasBf16Gemm* bf16_gemm = nullptr;
+    cuda::W8A8Gemm* w8a8_gemm = nullptr;
+    cuda::DeviceTensor* w8a8_act_i8 = nullptr;
+    cuda::DeviceTensor* w8a8_act_scales_f32 = nullptr;
+    cuda::DeviceTensor* w8a8_accum_i32 = nullptr;
+    cuda::DeviceTensor* exl3_lin_a_had_f16 = nullptr;
+    cuda::DeviceTensor* exl3_lin_split_c_f32 = nullptr;
+    cuda::DeviceTensor* exl3_w8a8_in_bf16 = nullptr;
+    cuda::DeviceTensor* exl3_w8a8_out_bf16 = nullptr;
+};
+
 void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
                     HybridMoeExecutor& moe,
                     const CommonMoeWeights& mw,
@@ -1102,7 +1114,8 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
                     Qwen38FlashNextLayer0Captures* captures = nullptr,
                     int tp_rank = 0,
                     int tp_size = 1,
-                    cuda::NvlinkAllReduceBf16* nvlink_all_reduce = nullptr) {
+                    cuda::NvlinkAllReduceBf16* nvlink_all_reduce = nullptr,
+                    const LinearScratchRefs* lin_scratch = nullptr) {
     if (!mw.is_exl3) {
         bf16_gemm.linear(hc_s.branch_in.data(), mw.moe_gate_w.data(), moe_s.router_logits.data(),
                          m, num_experts, hidden_size, stream);
@@ -1186,6 +1199,18 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
     shared_params.exl3_up = mw.shared_exl3_up.ptrs();
     shared_params.exl3_down = mw.shared_exl3_down.ptrs();
     shared_params.f16_expert_gate_w = mw.shared_expert_gate_w.data();
+    if (lin_scratch && lin_scratch->w8a8_gemm && lin_scratch->w8a8_act_i8 &&
+        lin_scratch->w8a8_act_scales_f32 && lin_scratch->w8a8_accum_i32 &&
+        *lin_scratch->w8a8_act_i8 && *lin_scratch->w8a8_accum_i32 &&
+        lin_scratch->w8a8_act_i8->shape().size() == 2 &&
+        lin_scratch->w8a8_accum_i32->shape().size() == 2) {
+        shared_params.w8a8_gemm = lin_scratch->w8a8_gemm;
+        shared_params.w8a8_act_i8 = lin_scratch->w8a8_act_i8->data_as<std::int8_t>();
+        shared_params.w8a8_act_scales_f32 = lin_scratch->w8a8_act_scales_f32->data_as<float>();
+        shared_params.w8a8_accum_i32 = lin_scratch->w8a8_accum_i32->data_as<std::int32_t>();
+        shared_params.w8a8_max_k = static_cast<int>(lin_scratch->w8a8_act_i8->shape()[1]);
+        shared_params.w8a8_max_n = static_cast<int>(lin_scratch->w8a8_accum_i32->shape()[1]);
+    }
 
     moe.forward(
         bf16_gemm,
@@ -1434,18 +1459,6 @@ struct LinearWeight {
     cuda::DeviceTensor w8a8_prepared_i8;  // already [N, K] row-major (col-major [K, N])
     cuda::DeviceTensor w8a8_scale_f32;
     OwnedGpuExl3Projection exl3_w;
-};
-
-struct LinearScratchRefs {
-    cuda::CublasBf16Gemm* bf16_gemm = nullptr;
-    cuda::W8A8Gemm* w8a8_gemm = nullptr;
-    cuda::DeviceTensor* w8a8_act_i8 = nullptr;
-    cuda::DeviceTensor* w8a8_act_scales_f32 = nullptr;
-    cuda::DeviceTensor* w8a8_accum_i32 = nullptr;
-    cuda::DeviceTensor* exl3_lin_a_had_f16 = nullptr;
-    cuda::DeviceTensor* exl3_lin_split_c_f32 = nullptr;
-    cuda::DeviceTensor* exl3_w8a8_in_bf16 = nullptr;
-    cuda::DeviceTensor* exl3_w8a8_out_bf16 = nullptr;
 };
 
 struct W8A8DenseScratch {
@@ -2916,7 +2929,8 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         captures,
         config_.tp_rank,
         tp_size,
-        config_.nvlink_all_reduce.get());
+        config_.nvlink_all_reduce.get(),
+        &lin_scratch);
 
     // 6. MLP Hyper-Connection residual injection
     cuda::hc_residual_inject_bf16(
@@ -4060,7 +4074,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         nullptr,
         config_.tp_rank,
         tp_size,
-        config_.nvlink_all_reduce.get());
+        config_.nvlink_all_reduce.get(),
+        &lin_scratch);
 
     cuda::hc_residual_inject_bf16(
         hc_s.hyper_mid.data(),
