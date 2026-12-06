@@ -208,6 +208,60 @@ void hc_mix_streams_bf16_kernel(const __nv_bfloat16* __restrict__ up_logits,
 }
 
 __global__ __launch_bounds__(256)
+void hc_dequant_down_inject_bf16_kernel(const std::int32_t* __restrict__ accum_i32,
+                                        const float* __restrict__ act_scales_f32,
+                                        const float* __restrict__ w_scales_f32,
+                                        __nv_bfloat16* __restrict__ down_act_bf16,
+                                        __nv_bfloat16* __restrict__ inject_bf16,
+                                        int hc_lowrank,
+                                        int hc_count,
+                                        int n_pad) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= hc_lowrank + hc_count) return;
+    const float raw = __int2float_rn(accum_i32[static_cast<std::size_t>(row) * n_pad + col]) *
+                      act_scales_f32[row] * w_scales_f32[col];
+    const float v = __bfloat162float(__float2bfloat16_rn(raw));
+    const float x = v / static_cast<float>(hc_count);
+    if (col < hc_lowrank) {
+        down_act_bf16[static_cast<std::size_t>(row) * hc_lowrank + col] =
+            __float2bfloat16_rn(x / (1.0f + expf(-x)));
+    } else {
+        inject_bf16[static_cast<std::size_t>(row) * hc_count + (col - hc_lowrank)] =
+            __float2bfloat16_rn(2.0f / (1.0f + expf(-x)));
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hc_dequant_mix_streams_bf16_kernel(const std::int32_t* __restrict__ accum_i32,
+                                        const float* __restrict__ act_scales_f32,
+                                        const float* __restrict__ w_scales_f32,
+                                        const __nv_bfloat16* __restrict__ norm_h,
+                                        __nv_bfloat16* __restrict__ x_mixed,
+                                        int m,
+                                        int hc_count,
+                                        int hidden_size) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= m || col >= hidden_size) return;
+    const int hc_dim = hc_count * hidden_size;
+    const std::size_t base = static_cast<std::size_t>(row) * hc_dim;
+    const float act_scale = act_scales_f32[row];
+    float acc = 0.0f;
+    for (int s = 0; s < hc_count; ++s) {
+        const std::size_t w_idx = static_cast<std::size_t>(s) * hidden_size + col;
+        const std::size_t idx = base + w_idx;
+        const float u = __bfloat162float(__float2bfloat16_rn(
+            __int2float_rn(accum_i32[idx]) * act_scale * w_scales_f32[w_idx]));
+        const __nv_bfloat16 mix_w = __float2bfloat16_rn(1.0f / (1.0f + expf(-u)));
+        const __nv_bfloat16 prod = __float2bfloat16_rn(__bfloat162float(mix_w) * __bfloat162float(norm_h[idx]));
+        acc += __bfloat162float(prod);
+    }
+    x_mixed[static_cast<std::size_t>(row) * hidden_size + col] =
+        __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+}
+
+__global__ __launch_bounds__(256)
 void scaled_sigmoid_bf16_kernel(const __nv_bfloat16* __restrict__ in,
                                 __nv_bfloat16* __restrict__ out,
                                 int elements,
@@ -435,6 +489,54 @@ void f16_to_bf16_kernel(const __half* __restrict__ in, __nv_bfloat16* __restrict
     out[idx] = __float2bfloat16_rn(__half2float(in[idx]));
 }
 
+template <typename OutT>
+__global__ __launch_bounds__(256)
+void bf16_gemv_n1_kernel(const __nv_bfloat16* __restrict__ a,
+                         const __nv_bfloat16* __restrict__ w,
+                         OutT* __restrict__ out,
+                         int k) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const __nv_bfloat16* row_ptr = a + static_cast<std::size_t>(row) * k;
+    float sum = 0.0f;
+    if ((k & 1) == 0) {
+        const int k2 = k >> 1;
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(row_ptr);
+        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(w);
+        for (int i = tid; i < k2; i += 256) {
+            const float2 af = __bfloat1622float2(a2[i]);
+            const float2 wf = __bfloat1622float2(w2[i]);
+            sum = fmaf(af.x, wf.x, sum);
+            sum = fmaf(af.y, wf.y, sum);
+        }
+    } else {
+        for (int i = tid; i < k; i += 256) {
+            sum = fmaf(__bfloat162float(row_ptr[i]), __bfloat162float(w[i]), sum);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    }
+    __shared__ float warp_sums[8];
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    if (lane_id == 0) warp_sums[warp_id] = sum;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane_id < 8) ? warp_sums[lane_id] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane_id == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                out[row] = total;
+            } else {
+                out[row] = __float2bfloat16_rn(total);
+            }
+        }
+    }
+}
+
 void run_cublaslt_gemm(cublasLtHandle_t handle,
                        void* workspace,
                        std::size_t workspace_size,
@@ -453,6 +555,26 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
         throw std::invalid_argument("CublasBf16Gemm dimensions must be positive");
     }
     DeviceGuard guard(device);
+    if (n == 1 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
+        if (out_type == CUDA_R_16BF) {
+            bf16_gemv_n1_kernel<__nv_bfloat16><<<m, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<__nv_bfloat16*>(out_ptr),
+                k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_n1_kernel(bf16)");
+            return;
+        }
+        if (out_type == CUDA_R_32F) {
+            bf16_gemv_n1_kernel<float><<<m, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<float*>(out_ptr),
+                k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_n1_kernel(f32)");
+            return;
+        }
+    }
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t w_desc = nullptr;
@@ -494,11 +616,18 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
 
         const float alpha = 1.0f;
         const float beta = 0.0f;
-        check_cublas(cublasLtMatmul(handle, op_desc, &alpha, w_nk_ptr, w_desc,
-                                    a_ptr, a_desc, &beta, out_ptr, out_desc,
-                                    out_ptr, out_desc, &heuristic.algo,
-                                    workspace, workspace_size, stream),
-                     "cublasLtMatmul");
+        const cublasStatus_t matmul_status = cublasLtMatmul(
+            handle, op_desc, &alpha, w_nk_ptr, w_desc,
+            a_ptr, a_desc, &beta, out_ptr, out_desc,
+            out_ptr, out_desc, &heuristic.algo,
+            workspace, workspace_size, stream);
+        if (matmul_status != CUBLAS_STATUS_SUCCESS) {
+            std::ostringstream msg;
+            msg << "cublasLtMatmul(m=" << m << ",n=" << n << ",k=" << k
+                << ",at=" << static_cast<int>(a_type) << ",wt=" << static_cast<int>(w_type)
+                << ",ot=" << static_cast<int>(out_type) << ")";
+            check_cublas(matmul_status, msg.str().c_str());
+        }
 
         cublasLtMatmulPreferenceDestroy(pref);
         cublasLtMatrixLayoutDestroy(out_desc);
@@ -596,6 +725,19 @@ void CublasBf16Gemm::linear_f16_to_f32(const void* a_f16,
     run_cublaslt_gemm(impl_->handle, impl_->workspace, impl_->workspace_size, impl_->device,
                       a_f16, w_nk_f16, out_f32, m, n, k,
                       CUDA_R_16F, CUDA_R_16F, CUDA_R_32F, stream);
+}
+
+void CublasBf16Gemm::linear_to_f32(const void* a_bf16,
+                                   const void* w_nk_bf16,
+                                   float* out_f32,
+                                   int m,
+                                   int n,
+                                   int k,
+                                   cudaStream_t stream) {
+    if (!impl_) throw std::logic_error("moved-from CublasBf16Gemm");
+    run_cublaslt_gemm(impl_->handle, impl_->workspace, impl_->workspace_size, impl_->device,
+                      a_bf16, w_nk_bf16, out_f32, m, n, k,
+                      CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F, stream);
 }
 
 void repeat_streams_bf16(const void* input_bf16,
@@ -779,6 +921,48 @@ void scaled_sigmoid_bf16(const void* input_bf16,
         static_cast<__nv_bfloat16*>(output_bf16),
         elements, pre_scale, post_scale);
     cuda_check(cudaGetLastError(), "scaled_sigmoid_bf16_kernel");
+}
+
+void hc_dequant_down_inject_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 void* down_act_bf16,
+                                 void* inject_bf16,
+                                 int m,
+                                 int hc_lowrank,
+                                 int hc_count,
+                                 int n_pad,
+                                 cudaStream_t stream) {
+    const int n_total = hc_lowrank + hc_count;
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned int>((n_total + 255) / 256),
+                    static_cast<unsigned int>(m));
+    hc_dequant_down_inject_bf16_kernel<<<grid, block, 0, stream>>>(
+        accum_i32, act_scales_f32, w_scales_f32,
+        static_cast<__nv_bfloat16*>(down_act_bf16),
+        static_cast<__nv_bfloat16*>(inject_bf16),
+        hc_lowrank, hc_count, n_pad);
+    cuda_check(cudaGetLastError(), "hc_dequant_down_inject_bf16_kernel");
+}
+
+void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 const void* norm_h_bf16,
+                                 void* x_mixed_bf16,
+                                 int m,
+                                 int hc_count,
+                                 int hidden_size,
+                                 cudaStream_t stream) {
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned int>((hidden_size + 255) / 256),
+                    static_cast<unsigned int>(m));
+    hc_dequant_mix_streams_bf16_kernel<<<grid, block, 0, stream>>>(
+        accum_i32, act_scales_f32, w_scales_f32,
+        static_cast<const __nv_bfloat16*>(norm_h_bf16),
+        static_cast<__nv_bfloat16*>(x_mixed_bf16),
+        m, hc_count, hidden_size);
+    cuda_check(cudaGetLastError(), "hc_dequant_mix_streams_bf16_kernel");
 }
 
 void hc_residual_inject_bf16(const void* hyper_in_bf16,

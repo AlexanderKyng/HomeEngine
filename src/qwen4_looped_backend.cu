@@ -1239,8 +1239,49 @@ public:
             hr.pool.emplace(hr.device, head_caps);
             auto& hp = *hr.pool;
             hr.final_norm = store_->load_device(lm + "hyper_connection_mixer.hc_norm.weight", hp);
-            hr.final_down = store_->load_device(lm + "hyper_connection_mixer.input_mix_weight_down.weight", hp);
-            hr.final_up = store_->load_device(lm + "hyper_connection_mixer.input_mix_weight_up.weight", hp);
+            auto load_f16_as_bf16_head = [&](const std::string& name, std::vector<std::int64_t> shape) {
+                const auto raw = store_->load_cpu(name);
+                const std::size_t elems = raw.size() / sizeof(std::uint16_t);
+                const auto* src = reinterpret_cast<const std::uint16_t*>(raw.data());
+                std::vector<std::uint16_t> bf16(elems);
+                for (std::size_t i = 0; i < elems; ++i) {
+                    const std::uint16_t h = src[i];
+                    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+                    std::uint32_t exp = (h >> 10) & 0x1fu;
+                    std::uint32_t mant = h & 0x03ffu;
+                    std::uint32_t bits = 0;
+                    if (exp == 0) {
+                        if (mant == 0) {
+                            bits = sign;
+                        } else {
+                            exp = 1;
+                            while ((mant & 0x0400u) == 0) {
+                                mant <<= 1;
+                                --exp;
+                            }
+                            mant &= 0x03ffu;
+                            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                        }
+                    } else if (exp == 31) {
+                        bits = sign | 0x7f800000u | (mant << 13);
+                    } else {
+                        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                    }
+                    bits += 0x7fffu + ((bits >> 16) & 1u);
+                    bf16[i] = static_cast<std::uint16_t>(bits >> 16);
+                }
+                auto t = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, std::move(shape));
+                cuda_check(cudaMemcpy(t.data(), bf16.data(), elems * sizeof(std::uint16_t),
+                                      cudaMemcpyHostToDevice),
+                           "upload head F16->BF16 weight");
+                return t;
+            };
+            hr.final_down = load_f16_as_bf16_head(
+                lm + "hyper_connection_mixer.input_mix_weight_down.weight",
+                {hc_lowrank, hc_dim});
+            hr.final_up = load_f16_as_bf16_head(
+                lm + "hyper_connection_mixer.input_mix_weight_up.weight",
+                {hc_dim, hc_lowrank});
             hr.lm_head = runtime::load_exl3_projection_sliced(
                 *store_, "lm_head", hidden, vocab_, hr.vocab_offset, hr.vocab_count, hp);
 
@@ -1517,13 +1558,9 @@ private:
                                        static_cast<std::size_t>(token_row) * hc_dim;
         cuda::grouped_rms_norm_zero_centered_f16w_bf16(
             streams, hr.final_norm.data(), hr.final_normed.data(), 1, hc_dim, hidden, 1e-6f, stream);
-        cuda::bf16_to_f16(hr.final_normed.data(), hr.proj_in.data(), hc_dim, stream);
-        hr.gemm->linear_f16(hr.proj_in.data(), hr.final_down.data(), hr.down_out.data(), 1, hc_lowrank, hc_dim, stream);
-        cuda::f16_to_bf16(hr.down_out.data(), hr.down_act.data(), hc_lowrank, stream);
+        hr.gemm->linear(hr.final_normed.data(), hr.final_down.data(), hr.down_act.data(), 1, hc_lowrank, hc_dim, stream);
         cuda::scale_silu_bf16(hr.down_act.data(), hr.down_act.data(), hc_lowrank, 1.0f / hc, stream);
-        cuda::bf16_to_f16(hr.down_act.data(), hr.proj_in.data(), hc_lowrank, stream);
-        hr.gemm->linear_f16(hr.proj_in.data(), hr.final_up.data(), hr.up_out_f16.data(), 1, hc_dim, hc_lowrank, stream);
-        cuda::f16_to_bf16(hr.up_out_f16.data(), hr.up_out.data(), hc_dim, stream);
+        hr.gemm->linear(hr.down_act.data(), hr.final_up.data(), hr.up_out.data(), 1, hc_dim, hc_lowrank, stream);
         cuda::hc_mix_streams_bf16(
             hr.up_out.data(), hr.final_normed.data(), hr.collapsed.data(), 1, hc, hidden, stream);
         cuda::exl3_w8a8_input_transform_quant_i8_bf16(

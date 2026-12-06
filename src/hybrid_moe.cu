@@ -92,12 +92,17 @@ void run_shared_expert(cuda::CublasBf16Gemm& bf16_gemm,
     cuda::exl3_linear_bf16(d_shared_mid.data(), shared_params.exl3_down, lin_scratch,
                            d_shared_out.data(), num_tokens, stream);
 
-    cuda::bf16_to_f16(input_bf16, d_shared_in_f16.data(),
-                      static_cast<std::size_t>(num_tokens) * hidden_dim, stream);
-    bf16_gemm.linear_f16(d_shared_in_f16.data(), shared_params.f16_expert_gate_w,
-                         d_shared_gate_logit_f16.data(), num_tokens, 1, hidden_dim, stream);
-    cuda::f16_to_bf16(d_shared_gate_logit_f16.data(), d_shared_gate_logit.data(),
-                      static_cast<std::size_t>(num_tokens), stream);
+    if (shared_params.f16_expert_gate_w != nullptr) {
+        cuda::bf16_to_f16(input_bf16, d_shared_in_f16.data(),
+                          static_cast<std::size_t>(num_tokens) * hidden_dim, stream);
+        bf16_gemm.linear_f16(d_shared_in_f16.data(), shared_params.f16_expert_gate_w,
+                             d_shared_gate_logit_f16.data(), num_tokens, 1, hidden_dim, stream);
+        cuda::f16_to_bf16(d_shared_gate_logit_f16.data(), d_shared_gate_logit.data(),
+                          static_cast<std::size_t>(num_tokens), stream);
+    } else {
+        bf16_gemm.linear(input_bf16, shared_params.bf16_expert_gate_w,
+                         d_shared_gate_logit.data(), num_tokens, 1, hidden_dim, stream);
+    }
 }
 
 void run_shared_expert_gate(cuda::CublasBf16Gemm& bf16_gemm,
@@ -109,7 +114,7 @@ void run_shared_expert_gate(cuda::CublasBf16Gemm& bf16_gemm,
                             int num_tokens,
                             int hidden_dim,
                             cudaStream_t stream) {
-    if (shared_params.use_exl3) {
+    if (shared_params.f16_expert_gate_w != nullptr) {
         cuda::bf16_to_f16(input_bf16, d_shared_in_f16.data(),
                           static_cast<std::size_t>(num_tokens) * hidden_dim, stream);
         bf16_gemm.linear_f16(d_shared_in_f16.data(), shared_params.f16_expert_gate_w,

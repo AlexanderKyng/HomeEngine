@@ -48,6 +48,14 @@ public:
                            int k,
                            cudaStream_t stream);
 
+    void linear_to_f32(const void* a_bf16,
+                       const void* w_nk_bf16,
+                       float* out_f32,
+                       int m,
+                       int n,
+                       int k,
+                       cudaStream_t stream);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -144,6 +152,31 @@ void scaled_sigmoid_bf16(const void* input_bf16,
                          float pre_scale,
                          float post_scale,
                          cudaStream_t stream);
+
+// Fused INT8 HC down+inject dequantization and activations:
+// down_act[m, c] = bf16(silu(bf16(acc[m, c] * act_s[m] * w_s[c]) / hc_count))
+// inject[m, s]   = bf16(2 * sigmoid(bf16(acc[m, hc_lowrank+s] * act_s[m] * w_s[hc_lowrank+s]) / hc_count)).
+void hc_dequant_down_inject_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 void* down_act_bf16,
+                                 void* inject_bf16,
+                                 int m,
+                                 int hc_lowrank,
+                                 int hc_count,
+                                 int n_pad,
+                                 cudaStream_t stream);
+
+// Fused INT8 HC up-logits dequantization + sigmoid stream mix directly to [M, hidden_size] BF16.
+void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 const void* norm_h_bf16,
+                                 void* x_mixed_bf16,
+                                 int m,
+                                 int hc_count,
+                                 int hidden_size,
+                                 cudaStream_t stream);
 
 // Hyper-connection residual injection:
 // hyper_out[m, s, d] = bf16(hyper_in[m, s, d] + bf16(branch_out[m, d] * inject_w[m, s])).
