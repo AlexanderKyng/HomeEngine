@@ -2924,55 +2924,90 @@ void exl3_w8a8_moe_transform_quant_i8_kernel(
     }
 }
 
-template <bool kFuseDownSvh>
-__global__ __launch_bounds__(128, 4)
+template <bool kFuseDownSvh, int kBn>
+__global__ __launch_bounds__(128, kFuseDownSvh ? 3 : 4)
 void exl3_w8a8_moe_imma_m16n8k32_kernel(
     const std::int8_t* __restrict__ activation_i8,
     const float* __restrict__ activation_scales,
     const Exl3W8A8GpuExpertPtrs* __restrict__ experts,
     const Exl3MoeTile* __restrict__ tiles,
     const int* __restrict__ num_tiles,
+    const int* __restrict__ exp_offsets,
     const int* __restrict__ sorted_pairs,
     __nv_bfloat16* __restrict__ output,
     int n,
     int k,
     int projection) {
-    const int tile_idx = static_cast<int>(blockIdx.y);
-    if (tile_idx >= *num_tiles) return;
-    const Exl3MoeTile tile = tiles[tile_idx];
-    if (tile.len <= 0) return;
-
-    const int n_base = static_cast<int>(blockIdx.x) * 128;
-    const Exl3W8A8GpuPtrs* proj = projection == 2 ? &experts[tile.exp_id].down
-        : (projection == 0 ? &experts[tile.exp_id].gate : &experts[tile.exp_id].up);
-    const std::int8_t* a = activation_i8 + static_cast<std::size_t>(tile.sorted_start) * k;
-    const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_base) * k;
-
+    static_assert(kBn == 64 || kBn == 128, "kBn must be 64 or 128");
+    static_assert(!kFuseDownSvh || kBn == 128, "kFuseDownSvh requires kBn == 128 for had128");
+    constexpr int kBm = 64;
     constexpr int kBk = 64;
     constexpr int kSaStride = 80;
     constexpr int kSbStride = 80;
+    constexpr int kNt = kBn / 8;
+
+    const int tile_count = *num_tiles;
+    const int tile_idx = static_cast<int>(blockIdx.y);
+    if (tile_idx >= tile_count) return;
+    const Exl3MoeTile tile = tiles[tile_idx];
+    if (tile.len <= 0) return;
+
+    const int exp_base = exp_offsets[tile.exp_id];
+    const bool is_leader =
+        (tile_idx == 0) ||
+        (tiles[tile_idx - 1].exp_id != tile.exp_id) ||
+        (((tile.sorted_start - exp_base) & 63) == 0);
+    if (!is_leader) return;
+
+    const int group_start = tile.sorted_start;
+    int group_len = tile.len;
+    #pragma unroll
+    for (int g = 1; g < 4; ++g) {
+        if (tile_idx + g < tile_count) {
+            const Exl3MoeTile nxt = tiles[tile_idx + g];
+            if (nxt.exp_id == tile.exp_id && nxt.sorted_start == group_start + g * 16) {
+                group_len += nxt.len;
+            } else {
+                break;
+            }
+        }
+    }
+
+    const int n_base = static_cast<int>(blockIdx.x) * kBn;
+    const Exl3W8A8GpuPtrs* proj = projection == 2 ? &experts[tile.exp_id].down
+        : (projection == 0 ? &experts[tile.exp_id].gate : &experts[tile.exp_id].up);
+    const std::int8_t* a = activation_i8 + static_cast<std::size_t>(group_start) * k;
+    const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_base) * k;
+
     struct alignas(16) MoeImmaSmem {
-        std::int8_t a[2][16 * kSaStride];
-        union {
-            std::int8_t b[2][128 * kSbStride];
-            float epilogue[16][128];
-        };
+        std::int8_t a[2][kBm * kSaStride];
+        std::int8_t b[2][kBn * kSbStride];
     };
-    __shared__ MoeImmaSmem smem;
+    struct alignas(16) MoeImmaEpilogueSmem {
+        float warp_rows[4][8][132];
+    };
+    union MoeImmaSharedStorage {
+        MoeImmaSmem mainloop;
+        MoeImmaEpilogueSmem epilogue;
+    };
+    __shared__ MoeImmaSharedStorage smem_u;
+    MoeImmaSmem& smem = smem_u.mainloop;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
     const int group_id = lane_id >> 2;
     const int k4 = (lane_id & 3) * 4;
-    const int warp_n = warp_id * 32;
+    const int warp_m = warp_id * 16;
     const int num_k_blocks = k / kBk;
 
     auto stage_k_block = [&](int stage, int k_base) {
-        if (tid < 64) {
-            const int r = tid >> 2;
-            const int c = (tid & 3) * 16;
-            const bool valid = r < tile.len;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128;
+            const int r = idx >> 2;
+            const int c = (idx & 3) * 16;
+            const bool valid = r < group_len;
             const std::int8_t* src = valid ? (a + static_cast<std::size_t>(r) * k + k_base + c) : a;
             const unsigned int dst = static_cast<unsigned int>(
                 __cvta_generic_to_shared(&smem.a[stage][r * kSaStride + c]));
@@ -2980,8 +3015,9 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                          :: "r"(dst), "l"(src), "r"(src_bytes));
         }
+        constexpr int kBChunksPerThread = (kBn * kBk) / (128 * 16);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kBChunksPerThread; ++i) {
             const int idx = tid + i * 128;
             const int col = idx >> 2;
             const int c = (idx & 3) * 16;
@@ -2993,9 +3029,9 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
         asm volatile("cp.async.commit_group;");
     };
 
-    int acc[4][4];
+    int acc[kNt][4];
     #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+    for (int nt = 0; nt < kNt; ++nt) {
         acc[nt][0] = 0;
         acc[nt][1] = 0;
         acc[nt][2] = 0;
@@ -3013,28 +3049,30 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
             stage_k_block(nxt, (kb + 1) * kBk);
         }
 
-        #pragma unroll
-        for (int k0 = 0; k0 < kBk; k0 += 32) {
-            const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(
-                &smem.a[cur][group_id * kSaStride + k0 + k4]);
-            const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(
-                &smem.a[cur][(group_id + 8) * kSaStride + k0 + k4]);
-            const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(
-                &smem.a[cur][group_id * kSaStride + k0 + 16 + k4]);
-            const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(
-                &smem.a[cur][(group_id + 8) * kSaStride + k0 + 16 + k4]);
+        if (warp_m < group_len) {
             #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int b_col = warp_n + nt * 8 + group_id;
-                const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(
-                    &smem.b[cur][b_col * kSbStride + k0 + k4]);
-                const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(
-                    &smem.b[cur][b_col * kSbStride + k0 + 16 + k4]);
-                asm volatile(
-                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                    : "+r"(acc[nt][0]), "+r"(acc[nt][1]), "+r"(acc[nt][2]), "+r"(acc[nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            for (int k0 = 0; k0 < kBk; k0 += 32) {
+                const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(
+                    &smem.a[cur][(warp_m + group_id) * kSaStride + k0 + k4]);
+                const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(
+                    &smem.a[cur][(warp_m + group_id + 8) * kSaStride + k0 + k4]);
+                const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(
+                    &smem.a[cur][(warp_m + group_id) * kSaStride + k0 + 16 + k4]);
+                const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(
+                    &smem.a[cur][(warp_m + group_id + 8) * kSaStride + k0 + 16 + k4]);
+                #pragma unroll
+                for (int nt = 0; nt < kNt; ++nt) {
+                    const int b_col = nt * 8 + group_id;
+                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(
+                        &smem.b[cur][b_col * kSbStride + k0 + k4]);
+                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(
+                        &smem.b[cur][b_col * kSbStride + k0 + 16 + k4]);
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+r"(acc[nt][0]), "+r"(acc[nt][1]), "+r"(acc[nt][2]), "+r"(acc[nt][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
             }
         }
 
@@ -3044,63 +3082,69 @@ void exl3_w8a8_moe_imma_m16n8k32_kernel(
         }
     }
 
-    const int row0 = group_id;
-    const int row1 = group_id + 8;
-    const bool valid0 = row0 < tile.len;
-    const bool valid1 = row1 < tile.len;
-    const float act0 = valid0 ? activation_scales[tile.sorted_start + row0] : 0.0f;
-    const float act1 = valid1 ? activation_scales[tile.sorted_start + row1] : 0.0f;
+    const int row0 = warp_m + group_id;
+    const int row1 = warp_m + group_id + 8;
+    const bool valid0 = row0 < group_len;
+    const bool valid1 = row1 < group_len;
+    const float act0 = valid0 ? activation_scales[group_start + row0] : 0.0f;
+    const float act1 = valid1 ? activation_scales[group_start + row1] : 0.0f;
 
     if constexpr (kFuseDownSvh) {
         __syncthreads();
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int local_col0 = warp_n + nt * 8 + (lane_id & 3) * 2;
-            const int col0 = n_base + local_col0;
-            const float ws0 = proj->weight_scales_n_f32[col0];
-            const float ws1 = proj->weight_scales_n_f32[col0 + 1];
-            if (valid0) {
-                smem.epilogue[row0][local_col0] =
-                    exl3_round_bf16(static_cast<float>(acc[nt][0]) * act0 * ws0);
-                smem.epilogue[row0][local_col0 + 1] =
-                    exl3_round_bf16(static_cast<float>(acc[nt][1]) * act0 * ws1);
-            }
-            if (valid1) {
-                smem.epilogue[row1][local_col0] =
-                    exl3_round_bf16(static_cast<float>(acc[nt][2]) * act1 * ws0);
-                smem.epilogue[row1][local_col0 + 1] =
-                    exl3_round_bf16(static_cast<float>(acc[nt][3]) * act1 * ws1);
-            }
-        }
-        __syncthreads();
+        if (warp_m < group_len) {
+            const auto* svh = static_cast<const __half*>(proj->svh_f16) + n_base + lane_id * 4;
+            const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh);
+            const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+            const float s0 = __half2float(sv[0]);
+            const float s1 = __half2float(sv[1]);
+            const float s2 = __half2float(sv[2]);
+            const float s3 = __half2float(sv[3]);
 
-        const auto* svh = static_cast<const __half*>(proj->svh_f16) + n_base + lane_id * 4;
-        const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh);
-        const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
-        const float s0 = __half2float(sv[0]);
-        const float s1 = __half2float(sv[1]);
-        const float s2 = __half2float(sv[2]);
-        const float s3 = __half2float(sv[3]);
-        for (int r = warp_id; r < tile.len; r += 4) {
-            float v0 = smem.epilogue[r][lane_id * 4 + 0];
-            float v1 = smem.epilogue[r][lane_id * 4 + 1];
-            float v2 = smem.epilogue[r][lane_id * 4 + 2];
-            float v3 = smem.epilogue[r][lane_id * 4 + 3];
-            had128_warp_4elem(v0, v1, v2, v3, lane_id);
-            uint2 out_u2;
-            auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u2);
-            ob[0] = __floats2bfloat162_rn(v0 * s0, v1 * s1);
-            ob[1] = __floats2bfloat162_rn(v2 * s2, v3 * s3);
-            const int pair = sorted_pairs[tile.sorted_start + r];
-            *reinterpret_cast<uint2*>(
-                output + static_cast<std::size_t>(pair) * n + n_base + lane_id * 4) = out_u2;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const bool valid_h = (half == 0) ? valid0 : valid1;
+                const float act_h = (half == 0) ? act0 : act1;
+                #pragma unroll
+                for (int nt = 0; nt < kNt; ++nt) {
+                    const int local_col0 = nt * 8 + (lane_id & 3) * 2;
+                    const int col0 = n_base + local_col0;
+                    const float ws0 = proj->weight_scales_n_f32[col0];
+                    const float ws1 = proj->weight_scales_n_f32[col0 + 1];
+                    if (valid_h) {
+                        const int a0 = (half == 0) ? acc[nt][0] : acc[nt][2];
+                        const int a1 = (half == 0) ? acc[nt][1] : acc[nt][3];
+                        smem_u.epilogue.warp_rows[warp_id][group_id][local_col0] =
+                            exl3_round_bf16(static_cast<float>(a0) * act_h * ws0);
+                        smem_u.epilogue.warp_rows[warp_id][group_id][local_col0 + 1] =
+                            exl3_round_bf16(static_cast<float>(a1) * act_h * ws1);
+                    }
+                }
+                __syncwarp();
+
+                const int half_m_base = warp_m + half * 8;
+                for (int r = 0; r < 8 && (half_m_base + r) < group_len; ++r) {
+                    float v0 = smem_u.epilogue.warp_rows[warp_id][r][lane_id * 4 + 0];
+                    float v1 = smem_u.epilogue.warp_rows[warp_id][r][lane_id * 4 + 1];
+                    float v2 = smem_u.epilogue.warp_rows[warp_id][r][lane_id * 4 + 2];
+                    float v3 = smem_u.epilogue.warp_rows[warp_id][r][lane_id * 4 + 3];
+                    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+                    uint2 out_u2;
+                    auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+                    ob[0] = __floats2bfloat162_rn(v0 * s0, v1 * s1);
+                    ob[1] = __floats2bfloat162_rn(v2 * s2, v3 * s3);
+                    const int pair = sorted_pairs[group_start + half_m_base + r];
+                    *reinterpret_cast<uint2*>(
+                        output + static_cast<std::size_t>(pair) * n + n_base + lane_id * 4) = out_u2;
+                }
+                __syncwarp();
+            }
         }
-    } else {
-        const int pair0 = valid0 ? sorted_pairs[tile.sorted_start + row0] : 0;
-        const int pair1 = valid1 ? sorted_pairs[tile.sorted_start + row1] : 0;
+    } else if (warp_m < group_len) {
+        const int pair0 = valid0 ? sorted_pairs[group_start + row0] : 0;
+        const int pair1 = valid1 ? sorted_pairs[group_start + row1] : 0;
         #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int col0 = n_base + warp_n + nt * 8 + (lane_id & 3) * 2;
+        for (int nt = 0; nt < kNt; ++nt) {
+            const int col0 = n_base + nt * 8 + (lane_id & 3) * 2;
             const float ws0 = proj->weight_scales_n_f32[col0];
             const float ws1 = proj->weight_scales_n_f32[col0 + 1];
             if (valid0) {
@@ -4045,7 +4089,27 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
 
     const auto run_projection = [&](int projection, int k, int n, __nv_bfloat16* dst) {
         const int n_blocks = k / 128;
-        if (n_blocks <= 2 * 16) {
+        if (n_blocks <= 2) {
+            exl3_w8a8_moe_transform_quant_i8_kernel<64, 1><<<total_pairs, 64, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
+                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
+                total_pairs, topk, k, projection);
+        } else if (n_blocks <= 4) {
+            exl3_w8a8_moe_transform_quant_i8_kernel<128, 1><<<total_pairs, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
+                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
+                total_pairs, topk, k, projection);
+        } else if (n_blocks <= 8) {
+            exl3_w8a8_moe_transform_quant_i8_kernel<256, 1><<<total_pairs, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
+                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
+                total_pairs, topk, k, projection);
+        } else if (n_blocks <= 16) {
+            exl3_w8a8_moe_transform_quant_i8_kernel<512, 1><<<total_pairs, 512, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
+                scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
+                total_pairs, topk, k, projection);
+        } else if (n_blocks <= 2 * 16) {
             exl3_w8a8_moe_transform_quant_i8_kernel<512, 2><<<total_pairs, 512, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(input_bf16), mid, d_experts, scratch.tiles,
                 scratch.num_tiles, scratch.sorted_pairs, activation_i8, activation_scales,
@@ -4089,16 +4153,18 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
                 cuda_check(cudaGetLastError(), "exl3_w8a8_moe_output_transform_kernel");
             }
         } else {
-            const dim3 gemm_grid(static_cast<unsigned int>(n / 128),
-                                 static_cast<unsigned int>(max_tiles));
             if (projection == 2) {
-                exl3_w8a8_moe_imma_m16n8k32_kernel<true><<<gemm_grid, 128, 0, stream>>>(
+                const dim3 gemm_grid(static_cast<unsigned int>(n / 128),
+                                     static_cast<unsigned int>(max_tiles));
+                exl3_w8a8_moe_imma_m16n8k32_kernel<true, 128><<<gemm_grid, 128, 0, stream>>>(
                     activation_i8, activation_scales, d_experts, scratch.tiles, scratch.num_tiles,
-                    scratch.sorted_pairs, dst, n, k, projection);
+                    scratch.exp_offsets, scratch.sorted_pairs, dst, n, k, projection);
             } else {
-                exl3_w8a8_moe_imma_m16n8k32_kernel<false><<<gemm_grid, 128, 0, stream>>>(
+                const dim3 gemm_grid(static_cast<unsigned int>(n / 64),
+                                     static_cast<unsigned int>(max_tiles));
+                exl3_w8a8_moe_imma_m16n8k32_kernel<false, 64><<<gemm_grid, 128, 0, stream>>>(
                     activation_i8, activation_scales, d_experts, scratch.tiles, scratch.num_tiles,
-                    scratch.sorted_pairs, dst, n, k, projection);
+                    scratch.exp_offsets, scratch.sorted_pairs, dst, n, k, projection);
             }
             cuda_check(cudaGetLastError(), "exl3_w8a8_moe_imma_m16n8k32_kernel");
         }
