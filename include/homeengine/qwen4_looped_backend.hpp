@@ -8,9 +8,8 @@
 // final HC readout -> EXL3 W8A8 lm_head -> logits.
 //
 // Requires the EXL3 W6A8 checkpoint (LIN-59): the BF16 shards (~70 GB) do not
-// fit 2x24 GB. The PLE/Engram term (layers.1.ple + ngram table) is wired as a
-// hook but disabled until the LIN-59 INT8 PLE table lands; both Terminal-Bench
-// arms use the same backend, so the T=1 vs T=3 comparison is unaffected.
+// fit 2x24 GB. When the checkpoint includes PLE/Engram (layers.1.ple +
+// ngram_embedding.safetensors), enable_ple=true wires it after layer 0.
 
 #include "homeengine/openai_server.hpp"
 
@@ -37,7 +36,8 @@ struct Qwen4LoopedBackendConfig {
     std::array<int, 2> devices{0, 1};
     int split_layer = 20;                  // snapped to a core-segment boundary
     std::size_t gpu_memory_limit_mib = 0;  // 0 -> available VRAM policy
-    bool enable_ple = false;               // PLE hook (pending LIN-59 INT8 table)
+    bool enable_ple = true;                // PLE/Engram (layers.1.ple + ngram_embedding.safetensors)
+    double loop_cd_omega = -1.0;           // < 0 -> adapter JSON default; >= 0 -> override LoopCD omega
     int max_sessions = 1;                  // concurrent sessions; per-layer state pools are sized
                                            // (max_passes+1) * max_sessions — raise together with
                                            // lowering max_context if more concurrency is needed

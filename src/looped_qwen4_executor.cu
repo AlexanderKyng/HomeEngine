@@ -27,6 +27,9 @@ LoopedQwen4Executor::LoopedQwen4Executor(LoopedQwen4ExecutorConfig config,
         adapter_->loop_config().hidden_size != config_.loop.hidden_size)
         throw std::runtime_error("looped_qwen4: adapter/config dimension mismatch");
     config_.loop = adapter_->loop_config();
+    if (config_.loop_cd_omega_override >= 0.0) {
+        config_.loop.loop_cd_omega = config_.loop_cd_omega_override;
+    }
 
     const int requested = config_.requested_passes > 0 ? config_.requested_passes
                                                        : config_.loop.num_passes;

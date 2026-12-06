@@ -41,6 +41,7 @@ public:
 struct LoopedQwen4ExecutorConfig {
     LoopedQwen4LoopConfig loop;
     int requested_passes = 0;  // 0 -> loop.num_passes; clamped to max_trained_passes
+    double loop_cd_omega_override = -1.0;  // < 0 -> use adapter loop_cd_omega
     int device_id = 0;
     // Builds a range covering [start, start+count). Required.
     std::function<std::unique_ptr<ILoopRange>(int start, int count)> range_factory;

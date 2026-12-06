@@ -69,6 +69,8 @@ void print_usage(std::ostream& out) {
         << "      (8=H, 6=O, 4=M, 5=E -> HOME). Override with --port N.\n"
         << "      --backend qwen4: --checkpoint EXL3_DIR --adapter A.safetensors --tokenizer DIR\n"
         << "      --loop-passes T (T=1 vanilla, T=3 looped; clamped to adapter max_trained_passes)\n"
+        << "      --loop-cd-omega W (override LoopCD omega, e.g. 0.15; default from adapter JSON)\n"
+        << "      --ple / --no-ple (enable/disable INT8 PLE/Engram layer; default enabled)\n"
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
         << "      --default-max-tokens N (max_tokens when the request omits it; default 512)\n"
         << "      --max-sessions N       concurrent sessions; sizes per-layer state pools (default 1)\n"
@@ -1575,6 +1577,9 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--adapter-json") adapter_json = next();
         else if (arg == "--tokenizer") tokenizer = next();
         else if (arg == "--loop-passes") q4.loop_passes = parse_int(next(), "--loop-passes");
+        else if (arg == "--loop-cd-omega") q4.loop_cd_omega = std::stod(next());
+        else if (arg == "--ple") q4.enable_ple = true;
+        else if (arg == "--no-ple") q4.enable_ple = false;
         else if (arg == "--max-context") q4.max_context = parse_int(next(), "--max-context");
         else if (arg == "--prefill-chunk") q4.prefill_chunk = parse_int(next(), "--prefill-chunk");
         else if (arg == "--split-layer") q4.split_layer = parse_int(next(), "--split-layer");

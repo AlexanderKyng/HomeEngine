@@ -41,6 +41,7 @@ namespace homeengine::looped {
 struct LoopedQwen4Tp2Config {
     LoopedQwen4LoopConfig loop;
     int requested_passes = 0;  // 0 -> loop.num_passes; clamped to max_trained_passes
+    double loop_cd_omega_override = -1.0;  // < 0 -> use adapter loop_cd_omega
     std::array<int, 2> devices{0, 1};
     int split_layer = 20;   // snapped to the nearest core-segment boundary in [core_start, core_end]
     int max_tokens = 2048;  // rendezvous buffer capacity; must cover batch*seq per forward

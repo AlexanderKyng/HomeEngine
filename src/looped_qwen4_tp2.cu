@@ -238,6 +238,7 @@ struct LoopedQwen4Tp2Executor::Impl {
             LoopedQwen4ExecutorConfig ec;
             ec.loop = cfg.loop;
             ec.requested_passes = cfg.requested_passes;
+            ec.loop_cd_omega_override = cfg.loop_cd_omega_override;
             ec.device_id = devices[static_cast<std::size_t>(r)];
             const int rank = r;
             ec.range_factory = [this, rank](int start, int count) -> std::unique_ptr<ILoopRange> {

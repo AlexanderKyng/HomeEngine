@@ -118,7 +118,9 @@ int main(int argc, char** argv) {
             std::printf("step %2d prefix_len=%3d argmax stateful=%7d recompute=%7d maxdiff=%.6f\n",
                         s, (int)prefix.size(), gen_stateful[s], tok, maxdiff);
             std::fflush(stdout);
-            prefix.push_back(tok);
+            // Teacher force the stateful trajectory so both logits always see
+            // exactly the same token prefix, even after an argmax divergence.
+            prefix.push_back(gen_stateful[s]);
         }
     }
 
