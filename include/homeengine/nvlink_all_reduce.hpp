@@ -52,7 +52,9 @@ public:
                          const void* residual = nullptr,
                          const void* norm_weight = nullptr,
                          float rms_norm_eps = 1e-6f,
-                         void* pre_norm_output = nullptr);
+                         void* pre_norm_output = nullptr,
+                         const void* hc_inject = nullptr,
+                         int hc_count = 0);
 
     // Gathers equal-width vocab shards to contiguous [tokens, 2 * shard_width]
     // BF16 logits on both ranks. Shard order follows communicator rank order.

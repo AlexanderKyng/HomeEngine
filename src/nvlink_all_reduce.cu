@@ -396,6 +396,62 @@ void nvlink_bulk_sum_kernel(const __nv_bfloat16* __restrict__ input,
     }
 }
 
+__global__ __launch_bounds__(256)
+void nvlink_bulk_sum_hc_inject_kernel(const __nv_bfloat16* __restrict__ input,
+                                      const __nv_bfloat16* hyper_in,
+                                      const __nv_bfloat16* __restrict__ inject_w,
+                                      __nv_bfloat16* hyper_out,
+                                      const uint4* __restrict__ local_mailbox,
+                                      const std::uint32_t* __restrict__ local_ctrl,
+                                      std::size_t total_u4,
+                                      std::size_t row_u4,
+                                      std::size_t buf_stride_u4,
+                                      int hc_count,
+                                      int rank) {
+    const std::uint32_t seq = local_ctrl[1];
+    const uint4* peer = local_mailbox + static_cast<std::size_t>(seq & 1u) * buf_stride_u4;
+    const auto* own = reinterpret_cast<const uint4*>(input);
+    const auto* h_in = reinterpret_cast<const uint4*>(hyper_in);
+    auto* h_out = reinterpret_cast<uint4*>(hyper_out);
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = tid; i < total_u4; i += stride) {
+        const uint4 a = own[i];
+        const uint4 b = peer[i];
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+        const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+        __nv_bfloat162 sum2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 fa = __bfloat1622float2(a2[j]);
+            const float2 fb = __bfloat1622float2(b2[j]);
+            sum2[j] = (rank == 0) ? __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y)
+                                  : __floats2bfloat162_rn(fb.x + fa.x, fb.y + fa.y);
+        }
+        const std::size_t row = i / row_u4;
+        const std::size_t col_u4 = i - row * row_u4;
+        const std::size_t w_base = row * static_cast<std::size_t>(hc_count);
+        const std::size_t h_base = w_base * row_u4 + col_u4;
+        for (int s = 0; s < hc_count; ++s) {
+            const float w = __bfloat162float(inject_w[w_base + static_cast<std::size_t>(s)]);
+            const std::size_t h_idx = h_base + static_cast<std::size_t>(s) * row_u4;
+            const uint4 h = h_in[h_idx];
+            const auto* h2 = reinterpret_cast<const __nv_bfloat162*>(&h);
+            uint4 out_h;
+            auto* o2 = reinterpret_cast<__nv_bfloat162*>(&out_h);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 fs = __bfloat1622float2(sum2[j]);
+                const __nv_bfloat162 inj2 = __floats2bfloat162_rn(fs.x * w, fs.y * w);
+                const float2 fi = __bfloat1622float2(inj2);
+                const float2 fh = __bfloat1622float2(h2[j]);
+                o2[j] = __floats2bfloat162_rn(fh.x + fi.x, fh.y + fi.y);
+            }
+            h_out[h_idx] = out_h;
+        }
+    }
+}
+
 void enable_peer_access(int device, int peer) {
     DeviceGuard guard(device);
     const cudaError_t status = cudaDeviceEnablePeerAccess(peer, 0);
@@ -497,7 +553,9 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
                                           const void* residual,
                                           const void* norm_weight,
                                           float rms_norm_eps,
-                                          void* pre_norm_output) {
+                                          void* pre_norm_output,
+                                          const void* hc_inject,
+                                          int hc_count) {
     if (rank != 0 && rank != 1) {
         throw std::invalid_argument("AllReduce rank must be 0 or 1");
     }
@@ -510,6 +568,9 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
     if (norm_weight && !residual) {
         throw std::invalid_argument("fused AllReduce norm weight requires non-null residual");
     }
+    if (hc_inject && (!residual || norm_weight || pre_norm_output || hc_count <= 0)) {
+        throw std::invalid_argument("fused AllReduce hc_inject requires residual, positive hc_count, and no RMSNorm");
+    }
 
     const int slot_stride_u4 = (std::max(config_.hidden_size, config_.max_shard_elements) >> 3) + 1;
     const int device = config_.devices[static_cast<std::size_t>(rank)];
@@ -517,9 +578,10 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
     DeviceGuard guard(device);
     auto* local_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(rank)].data());
     auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
-    if (tokens > 16 && !residual && !norm_weight && !pre_norm_output) {
-        const std::size_t total_u4 =
-            static_cast<std::size_t>(tokens) * static_cast<std::size_t>(config_.hidden_size >> 3);
+    if ((tokens > 16 || hc_inject != nullptr) && !norm_weight && !pre_norm_output &&
+        (!residual || hc_inject != nullptr)) {
+        const std::size_t row_u4 = static_cast<std::size_t>(config_.hidden_size >> 3);
+        const std::size_t total_u4 = static_cast<std::size_t>(tokens) * row_u4;
         const std::size_t buf_stride_u4 =
             static_cast<std::size_t>(config_.max_tokens) * static_cast<std::size_t>(slot_stride_u4);
         const int max_grid = impl_->sm_count * 3;
@@ -533,11 +595,21 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
         cuda_check(cudaGetLastError(), "nvlink_bulk_push_kernel");
         nvlink_bulk_wait_kernel<<<1, 32, 0, stream>>>(local_ctrl);
         cuda_check(cudaGetLastError(), "nvlink_bulk_wait_kernel");
-        nvlink_bulk_sum_kernel<<<grid_bulk, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(input),
-            static_cast<__nv_bfloat16*>(output),
-            local_mailbox, local_ctrl, total_u4, buf_stride_u4, rank);
-        cuda_check(cudaGetLastError(), "nvlink_bulk_sum_kernel");
+        if (hc_inject != nullptr) {
+            nvlink_bulk_sum_hc_inject_kernel<<<grid_bulk, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input),
+                static_cast<const __nv_bfloat16*>(residual),
+                static_cast<const __nv_bfloat16*>(hc_inject),
+                static_cast<__nv_bfloat16*>(output),
+                local_mailbox, local_ctrl, total_u4, row_u4, buf_stride_u4, hc_count, rank);
+            cuda_check(cudaGetLastError(), "nvlink_bulk_sum_hc_inject_kernel");
+        } else {
+            nvlink_bulk_sum_kernel<<<grid_bulk, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input),
+                static_cast<__nv_bfloat16*>(output),
+                local_mailbox, local_ctrl, total_u4, buf_stride_u4, rank);
+            cuda_check(cudaGetLastError(), "nvlink_bulk_sum_kernel");
+        }
         return;
     }
     const int grid = std::min(tokens, impl_->max_concurrent_blocks);

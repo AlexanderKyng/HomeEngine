@@ -97,6 +97,19 @@ void grouped_rms_norm_zero_centered_f32w_bf16(const void* input_bf16,
                                               float eps,
                                               cudaStream_t stream);
 
+// Fused zero-centered grouped RMSNorm (F16 weight) + per-token symmetric INT8 quantization:
+// writes norm_out_bf16 [rows, total_dim], act_i8 [rows, total_dim], and act_scales_f32 [rows].
+void grouped_rms_norm_zero_centered_f16w_quant_i8(const void* input_bf16,
+                                                  const void* weight_f16,
+                                                  void* norm_out_bf16,
+                                                  signed char* act_i8,
+                                                  float* act_scales_f32,
+                                                  int rows,
+                                                  int total_dim,
+                                                  int group_size,
+                                                  float eps,
+                                                  cudaStream_t stream);
+
 void bf16_to_f16(const void* in_bf16,
                  void* out_f16,
                  std::size_t elements,

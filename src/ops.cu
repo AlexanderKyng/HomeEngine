@@ -1,4 +1,5 @@
 #include "homeengine/ops.hpp"
+#include "homeengine/activation_quantization.hpp"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -69,6 +70,100 @@ __device__ __forceinline__ float load_logit_f32(const __nv_bfloat16* p, std::siz
 
 __device__ __forceinline__ float load_logit_f32(const float* p, std::size_t idx) {
     return p[idx];
+}
+
+__global__ __launch_bounds__(512)
+void grouped_rms_norm_zero_centered_4grp_f16w_quant_i8_kernel(
+    const __nv_bfloat16* __restrict__ in,
+    const __half* __restrict__ weight_f16,
+    __nv_bfloat16* __restrict__ norm_out,
+    signed char* __restrict__ act_i8,
+    float* __restrict__ act_scales,
+    int group_size,
+    float eps) {
+    constexpr int kMaxPairs = 16;  // covers group_size <= 4096 with 128 threads/group
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int grp = tid >> 7;
+    const int gtid = tid & 127;
+    const int num_pairs = group_size >> 1;
+
+    const std::size_t w_base = static_cast<std::size_t>(grp) * group_size;
+    const std::size_t row_base = static_cast<std::size_t>(row) * 4 * group_size + w_base;
+    const auto* in2 = reinterpret_cast<const __nv_bfloat162*>(in + row_base);
+    const auto* w2 = reinterpret_cast<const __half2*>(weight_f16 + w_base);
+    auto* norm_out2 = reinterpret_cast<__nv_bfloat162*>(norm_out + row_base);
+
+    float2 vals[kMaxPairs];
+    float sum_sq = 0.0f;
+    int count = 0;
+    for (int idx = gtid; idx < num_pairs && count < kMaxPairs; idx += 128, ++count) {
+        const float2 f = __bfloat1622float2(in2[idx]);
+        vals[count] = f;
+        sum_sq = fmaf(f.x, f.x, sum_sq);
+        sum_sq = fmaf(f.y, f.y, sum_sq);
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, off);
+    }
+    __shared__ float grp_warp_sums[4][4];
+    __shared__ float grp_inv_rms[4];
+    const int g_warp = gtid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) grp_warp_sums[grp][g_warp] = sum_sq;
+    __syncthreads();
+    if (gtid == 0) {
+        const float tot = grp_warp_sums[grp][0] + grp_warp_sums[grp][1] +
+                          grp_warp_sums[grp][2] + grp_warp_sums[grp][3];
+        grp_inv_rms[grp] = rsqrtf(tot / static_cast<float>(group_size) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = grp_inv_rms[grp];
+    float local_max = 0.0f;
+    for (int it = 0, idx = gtid; it < count; ++it, idx += 128) {
+        const float2 w = __half22float2(w2[idx]);
+        const __nv_bfloat162 nb = __floats2bfloat162_rn(
+            (vals[it].x * inv_rms) * (1.0f + w.x),
+            (vals[it].y * inv_rms) * (1.0f + w.y));
+        norm_out2[idx] = nb;
+        const float2 nf = __bfloat1622float2(nb);
+        vals[it] = nf;
+        local_max = fmaxf(local_max, fmaxf(fabsf(nf.x), fabsf(nf.y)));
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, off));
+    }
+    __shared__ float warp_maxima[16];
+    __shared__ float inv_row_scale;
+    const int warp_id = tid >> 5;
+    if (lane == 0) warp_maxima[warp_id] = local_max;
+    __syncthreads();
+    if (tid < 32) {
+        float m_val = (tid < 16) ? warp_maxima[tid] : 0.0f;
+        for (int off = 8; off > 0; off >>= 1) {
+            m_val = fmaxf(m_val, __shfl_down_sync(0xffffffffu, m_val, off));
+        }
+        if (tid == 0) {
+            const float scale = (m_val > 0.0f) ? (m_val / 127.0f) : 1.0f;
+            act_scales[row] = scale;
+            inv_row_scale = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+
+    const float inv_s = inv_row_scale;
+    auto* out2 = reinterpret_cast<std::uint16_t*>(act_i8 + row_base);
+    for (int it = 0, idx = gtid; it < count; ++it, idx += 128) {
+        const int q0 = max(-127, min(127, __float2int_rn(vals[it].x * inv_s)));
+        const int q1 = max(-127, min(127, __float2int_rn(vals[it].y * inv_s)));
+        const std::uint16_t packed =
+            static_cast<std::uint16_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q0))) |
+            (static_cast<std::uint16_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q1))) << 8);
+        out2[idx] = packed;
+    }
 }
 
 template <typename WeightT>
@@ -812,6 +907,38 @@ void grouped_rms_norm_zero_centered_f32w_bf16(const void* input_bf16,
         static_cast<const __nv_bfloat16*>(input_bf16), weight_f32,
         static_cast<__nv_bfloat16*>(output_bf16), total_dim, group_size, num_groups, eps);
     cuda_check(cudaGetLastError(), "grouped_rms_norm_zero_centered_kernel(f32w)");
+}
+
+void grouped_rms_norm_zero_centered_f16w_quant_i8(const void* input_bf16,
+                                                  const void* weight_f16,
+                                                  void* norm_out_bf16,
+                                                  signed char* act_i8,
+                                                  float* act_scales_f32,
+                                                  int rows,
+                                                  int total_dim,
+                                                  int group_size,
+                                                  float eps,
+                                                  cudaStream_t stream) {
+    if (rows <= 0) return;
+    if (total_dim <= 0 || group_size <= 0 || total_dim % group_size != 0) {
+        throw std::invalid_argument("grouped_rms_norm_zero_centered_f16w_quant_i8: invalid group_size");
+    }
+    const int num_groups = total_dim / group_size;
+    if (num_groups == 4 && (group_size & 1) == 0 && group_size <= 4096) {
+        grouped_rms_norm_zero_centered_4grp_f16w_quant_i8_kernel<<<rows, 512, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(input_bf16),
+            static_cast<const __half*>(weight_f16),
+            static_cast<__nv_bfloat16*>(norm_out_bf16),
+            act_i8,
+            act_scales_f32,
+            group_size,
+            eps);
+        cuda_check(cudaGetLastError(), "grouped_rms_norm_zero_centered_4grp_f16w_quant_i8_kernel");
+        return;
+    }
+    grouped_rms_norm_zero_centered_f16w_bf16(
+        input_bf16, weight_f16, norm_out_bf16, rows, total_dim, group_size, eps, stream);
+    quantize_bf16_to_int8_raw(norm_out_bf16, act_i8, act_scales_f32, rows, total_dim, stream);
 }
 
 void bf16_to_f16(const void* in_bf16,

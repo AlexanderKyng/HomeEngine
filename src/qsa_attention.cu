@@ -36,7 +36,7 @@ constexpr int kQsaTcTargetCtas = 512;
 constexpr int kQsaTcHeadsPerKv = 8;
 constexpr int kQsaTcMmaRows = 16;
 constexpr std::size_t kQsaTcSharedBytes =
-    (16 * 256 + kQsaTcTileKeys * 256 + kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) *
+    (kQsaTcTileKeys * 256 + kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) *
         sizeof(__nv_bfloat16) +
     (4 * 16 * 16 + kQsaTcHeadsPerKv * kQsaTcTileKeys + 6 * kQsaTcHeadsPerKv) *
         sizeof(float);
@@ -1089,31 +1089,32 @@ __device__ void qsa_tc_stage_kv_matrix(const std::int32_t* __restrict__ selected
     qsa_cp_async_commit();
 }
 
-__device__ void qsa_tc_process_tile_phase_a(__nv_bfloat16* q_shared,
-                                            __nv_bfloat16* k_tile,
-                                            float* tile_scratch,
-                                            float* logits,
-                                            __nv_bfloat16* probabilities,
-                                            float* state_max,
-                                            float* state_sum,
-                                            float* tile_max,
-                                            float* tile_sum,
-                                            float* state_mix,
-                                            float* tile_mix,
-                                            int tile_start,
-                                            int selected_count,
-                                            int head_dim) {
+__device__ void qsa_tc_process_tile_phase_a(
+    const nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> (&q_frag)[4],
+    __nv_bfloat16* k_tile,
+    float* tile_scratch,
+    float* logits,
+    __nv_bfloat16* probabilities,
+    float* state_max,
+    float* state_sum,
+    float* tile_max,
+    float* tile_sum,
+    float* state_mix,
+    float* tile_mix,
+    int tile_start,
+    int selected_count,
+    int head_dim) {
     namespace wmma = nvcuda::wmma;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> q_frag;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> k_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> score_frag;
     wmma::fill_fragment(score_frag, 0.0f);
-    for (int d = warp * 64; d < (warp + 1) * 64; d += 16) {
-        wmma::load_matrix_sync(q_frag, q_shared + d, head_dim);
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int d = warp * 64 + s * 16;
         wmma::load_matrix_sync(k_frag, k_tile + d, head_dim);
-        wmma::mma_sync(score_frag, q_frag, k_frag, score_frag);
+        wmma::mma_sync(score_frag, q_frag[s], k_frag, score_frag);
     }
     wmma::store_matrix_sync(tile_scratch + warp * 256, score_frag, 16, wmma::mem_row_major);
     __syncthreads();
@@ -1207,7 +1208,7 @@ __device__ void qsa_tc_process_tile_phase_b(__nv_bfloat16* v_tile,
     __syncthreads();
 }
 
-__global__ __launch_bounds__(128, 3)
+__global__ __launch_bounds__(128, 4)
 void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
                                     const __nv_bfloat16* __restrict__ gate_states,
                                     const __nv_bfloat16* __restrict__ k_cache,
@@ -1240,15 +1241,13 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
     const int capped_tiles = min(total_key_tiles, selected_tiles);
     const int segment_tiles = max(0, min(tiles_per_split, capped_tiles - first_tile));
 
-    constexpr int q_elements = 16 * 256;
     constexpr int k_buffer_elements = kQsaTcTileKeys * 256;
     constexpr int v_buffer_elements = kQsaTcTileKeys * 256;
     constexpr int tile_scratch_elements = 4 * 16 * 16;
     constexpr int logits_elements = kQsaTcHeadsPerKv * kQsaTcTileKeys;
     constexpr int probabilities_elements = 16 * kQsaTcTileKeys;
 
-    auto* q_shared = reinterpret_cast<__nv_bfloat16*>(storage);
-    auto* k_buffer = q_shared + q_elements;
+    auto* k_buffer = reinterpret_cast<__nv_bfloat16*>(storage);
     auto* v_buffer = k_buffer + k_buffer_elements;
     auto* tile_scratch = reinterpret_cast<float*>(v_buffer + v_buffer_elements);
     auto* logits = tile_scratch + tile_scratch_elements;
@@ -1282,15 +1281,24 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
         out_reg[d_it][3] = 0.0f;
     }
 
+    namespace wmma = nvcuda::wmma;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> q_frag[4];
     const std::size_t q_base =
         (static_cast<std::size_t>(row) * num_q_heads + kv_head * kQsaTcHeadsPerKv) * head_dim;
     for (int i = tid; i < kQsaTcMmaRows * head_dim; i += blockDim.x) {
         const int head = i / head_dim;
         const int d = i - head * head_dim;
-        q_shared[i] = head < kQsaTcHeadsPerKv
+        k_buffer[i] = head < kQsaTcHeadsPerKv
             ? q_states[q_base + static_cast<std::size_t>(head) * head_dim + d]
             : __float2bfloat16(0.0f);
     }
+    __syncthreads();
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        wmma::load_matrix_sync(q_frag[s], k_buffer + warp * 64 + s * 16, head_dim);
+    }
+    __syncthreads();
+
     if (segment_tiles > 0) {
         qsa_tc_stage_kv_matrix(selected_indices, k_cache, k_buffer,
                                row, batch, kv_head, split_start,
@@ -1304,7 +1312,7 @@ void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
         qsa_tc_stage_kv_matrix(selected_indices, v_cache, v_buffer,
                                row, batch, kv_head, split_start + tile * kQsaTcTileKeys,
                                selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
-        qsa_tc_process_tile_phase_a(q_shared,
+        qsa_tc_process_tile_phase_a(q_frag,
                                     k_buffer,
                                     tile_scratch, logits, probabilities,
                                     state_max, state_sum, tile_max, tile_sum, state_mix, tile_mix,

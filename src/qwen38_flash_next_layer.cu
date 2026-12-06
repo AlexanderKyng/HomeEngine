@@ -1254,10 +1254,6 @@ void run_hc_pre(cuda::CublasBf16Gemm& bf16_gemm,
         return;
     }
 
-    cuda::grouped_rms_norm_zero_centered_f16w_bf16(
-        hyper_in_bf16, hc.hc_norm_weight.data(), s.hc_norm_out.data(),
-        m, hc_dim, hidden_size, eps, stream);
-
     if (hc.use_int8) {
         if (!lin_scratch || !lin_scratch->w8a8_gemm || !lin_scratch->w8a8_act_i8 ||
             !lin_scratch->w8a8_act_scales_f32 || !lin_scratch->w8a8_accum_i32 ||
@@ -1269,8 +1265,9 @@ void run_hc_pre(cuda::CublasBf16Gemm& bf16_gemm,
         auto* act_scales = lin_scratch->w8a8_act_scales_f32->data_as<float>();
         auto* accum_i32 = lin_scratch->w8a8_accum_i32->data_as<std::int32_t>();
 
-        cuda::quantize_bf16_to_int8_raw(
-            s.hc_norm_out.data(), act_i8, act_scales, m, hc_dim, stream);
+        cuda::grouped_rms_norm_zero_centered_f16w_quant_i8(
+            hyper_in_bf16, hc.hc_norm_weight.data(), s.hc_norm_out.data(),
+            act_i8, act_scales, m, hc_dim, hidden_size, eps, stream);
         lin_scratch->w8a8_gemm->matmul_prepared_raw(
             act_i8, hc.down_inject_w_i8.data(), accum_i32,
             m, hc.down_inject_n_pad, hc_dim, stream);
@@ -1290,6 +1287,10 @@ void run_hc_pre(cuda::CublasBf16Gemm& bf16_gemm,
             m, hc_count, hidden_size, stream);
         return;
     }
+
+    cuda::grouped_rms_norm_zero_centered_f16w_bf16(
+        hyper_in_bf16, hc.hc_norm_weight.data(), s.hc_norm_out.data(),
+        m, hc_dim, hidden_size, eps, stream);
 
     cuda::bf16_to_f16(s.hc_norm_out.data(), s.hc_norm_out_f16.data(),
                       static_cast<std::size_t>(m) * hc_dim, stream);
@@ -1333,7 +1334,10 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
                     int tp_rank = 0,
                     int tp_size = 1,
                     cuda::NvlinkAllReduceBf16* nvlink_all_reduce = nullptr,
-                    const LinearScratchRefs* lin_scratch = nullptr) {
+                    const LinearScratchRefs* lin_scratch = nullptr,
+                    const void* residual_hyper_bf16 = nullptr,
+                    void* output_hyper_bf16 = nullptr,
+                    int hc_count = 0) {
     if (!mw.is_exl3) {
         bf16_gemm.linear(hc_s.branch_in.data(), mw.moe_gate_w.data(), moe_s.router_logits.data(),
                          m, num_experts, hidden_size, stream);
@@ -1437,9 +1441,18 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         hc_s.branch_out.data(),
         m,
         stream);
+    const bool fuse_inject =
+        (tp_size > 1 && m > 16 && !captures && residual_hyper_bf16 != nullptr &&
+         output_hyper_bf16 != nullptr && hc_count > 0);
     if (tp_size > 1) {
-        nvlink_all_reduce->all_reduce_rank(
-            tp_rank, hc_s.branch_out.data(), hc_s.branch_out.data(), m, stream);
+        if (fuse_inject) {
+            nvlink_all_reduce->all_reduce_rank(
+                tp_rank, hc_s.branch_out.data(), output_hyper_bf16, m, stream,
+                residual_hyper_bf16, nullptr, 1e-6f, nullptr, hc_s.hc_inject.data(), hc_count);
+        } else {
+            nvlink_all_reduce->all_reduce_rank(
+                tp_rank, hc_s.branch_out.data(), hc_s.branch_out.data(), m, stream);
+        }
     }
     if (captures && captures->moe_output_bf16) {
         cuda::cuda_check(cudaMemcpyAsync(captures->moe_output_bf16, hc_s.branch_out.data(),
@@ -3123,9 +3136,16 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.rms_norm_eps,
         stream);
     run_linear_weight(impl_->out_proj, gs.gdn_normed_out, hc_s.branch_out, m, lin_scratch, stream);
+    const bool fuse_gdn_inject = (tp_size > 1 && m > 16 && !captures);
     if (tp_size > 1) {
-        config_.nvlink_all_reduce->all_reduce_rank(
-            config_.tp_rank, hc_s.branch_out.data(), hc_s.branch_out.data(), m, stream);
+        if (fuse_gdn_inject) {
+            config_.nvlink_all_reduce->all_reduce_rank(
+                config_.tp_rank, hc_s.branch_out.data(), hc_s.hyper_mid.data(), m, stream,
+                input_hyper_bf16, nullptr, 1e-6f, nullptr, hc_s.hc_inject.data(), config_.hc_count);
+        } else {
+            config_.nvlink_all_reduce->all_reduce_rank(
+                config_.tp_rank, hc_s.branch_out.data(), hc_s.branch_out.data(), m, stream);
+        }
     }
     if (captures && captures->gdn_output_bf16) {
         cuda::cuda_check(cudaMemcpyAsync(captures->gdn_output_bf16, hc_s.branch_out.data(),
@@ -3134,15 +3154,17 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
     }
 
     // 3. Attn Hyper-Connection residual injection
-    cuda::hc_residual_inject_bf16(
-        input_hyper_bf16,
-        hc_s.branch_out.data(),
-        hc_s.hc_inject.data(),
-        hc_s.hyper_mid.data(),
-        m,
-        config_.hc_count,
-        H,
-        stream);
+    if (!fuse_gdn_inject) {
+        cuda::hc_residual_inject_bf16(
+            input_hyper_bf16,
+            hc_s.branch_out.data(),
+            hc_s.hc_inject.data(),
+            hc_s.hyper_mid.data(),
+            m,
+            config_.hc_count,
+            H,
+            stream);
+    }
     if (captures && captures->post_attn_streams_bf16) {
         cuda::cuda_check(cudaMemcpyAsync(captures->post_attn_streams_bf16, hc_s.hyper_mid.data(),
             static_cast<std::size_t>(m) * config_.hc_count * H * sizeof(std::uint16_t),
@@ -3174,18 +3196,23 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         config_.tp_rank,
         tp_size,
         config_.nvlink_all_reduce.get(),
-        &lin_scratch);
+        &lin_scratch,
+        hc_s.hyper_mid.data(),
+        output_hyper_bf16,
+        config_.hc_count);
 
     // 6. MLP Hyper-Connection residual injection
-    cuda::hc_residual_inject_bf16(
-        hc_s.hyper_mid.data(),
-        hc_s.branch_out.data(),
-        hc_s.hc_inject.data(),
-        output_hyper_bf16,
-        m,
-        config_.hc_count,
-        H,
-        stream);
+    if (!(tp_size > 1 && m > 16 && !captures)) {
+        cuda::hc_residual_inject_bf16(
+            hc_s.hyper_mid.data(),
+            hc_s.branch_out.data(),
+            hc_s.hc_inject.data(),
+            output_hyper_bf16,
+            m,
+            config_.hc_count,
+            H,
+            stream);
+    }
 }
 
 const MoeExecutionStats& Qwen38FlashNextLayer0::moe_stats() const noexcept {
@@ -4299,20 +4326,29 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
 
     // 6. Output projection & Attn Hyper-Connection residual injection.
     run_linear_weight(impl_->o_proj, qs.attn_out, hc_s.branch_out, m, lin_scratch, stream);
+    const bool fuse_qsa_inject = (tp_size > 1 && m > 16);
     if (tp_size > 1) {
-        config_.nvlink_all_reduce->all_reduce_rank(
-            config_.tp_rank, hc_s.branch_out.data(), hc_s.branch_out.data(), m, stream);
+        if (fuse_qsa_inject) {
+            config_.nvlink_all_reduce->all_reduce_rank(
+                config_.tp_rank, hc_s.branch_out.data(), hc_s.hyper_mid.data(), m, stream,
+                input_hyper_bf16, nullptr, 1e-6f, nullptr, hc_s.hc_inject.data(), config_.hc_count);
+        } else {
+            config_.nvlink_all_reduce->all_reduce_rank(
+                config_.tp_rank, hc_s.branch_out.data(), hc_s.branch_out.data(), m, stream);
+        }
     }
 
-    cuda::hc_residual_inject_bf16(
-        input_hyper_bf16,
-        hc_s.branch_out.data(),
-        hc_s.hc_inject.data(),
-        hc_s.hyper_mid.data(),
-        m,
-        config_.hc_count,
-        H,
-        stream);
+    if (!fuse_qsa_inject) {
+        cuda::hc_residual_inject_bf16(
+            input_hyper_bf16,
+            hc_s.branch_out.data(),
+            hc_s.hc_inject.data(),
+            hc_s.hyper_mid.data(),
+            m,
+            config_.hc_count,
+            H,
+            stream);
+    }
 
     // 7. MLP Hyper-Connection pre-mix, Sparse MoE + Gated Shared Expert, MLP residual injection.
     run_hc_pre(*impl_->bf16_gemm, impl_->mlp_hc, hc_s, hc_s.hyper_mid.data(), m,
@@ -4334,17 +4370,22 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.tp_rank,
         tp_size,
         config_.nvlink_all_reduce.get(),
-        &lin_scratch);
-
-    cuda::hc_residual_inject_bf16(
+        &lin_scratch,
         hc_s.hyper_mid.data(),
-        hc_s.branch_out.data(),
-        hc_s.hc_inject.data(),
         output_hyper_bf16,
-        m,
-        config_.hc_count,
-        H,
-        stream);
+        config_.hc_count);
+
+    if (!fuse_qsa_inject) {
+        cuda::hc_residual_inject_bf16(
+            hc_s.hyper_mid.data(),
+            hc_s.branch_out.data(),
+            hc_s.hc_inject.data(),
+            output_hyper_bf16,
+            m,
+            config_.hc_count,
+            H,
+            stream);
+    }
 }
 
 const MoeExecutionStats& Qwen38FlashNextFullAttentionLayer::moe_stats() const noexcept {
