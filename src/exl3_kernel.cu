@@ -4455,6 +4455,33 @@ void Exl3W6A8TempI8Context::cublaslt_matmul_only(const std::int8_t* a_had_i8,
     check_cublas_lt(status, "cublasLtMatmul(Exl3W6A8TempI8)");
 }
 
+void exl3_w8a8_dequant_output_transform_bf16(const std::int32_t* accum_i32,
+                                             const float* act_scales_f32,
+                                             const float* weight_scales_f32,
+                                             const void* svh_f16,
+                                             void* output_bf16,
+                                             int m,
+                                             int n,
+                                             cudaStream_t stream) {
+    if (m < 0 || n <= 0 || (n % 128) != 0) {
+        throw std::invalid_argument("exl3_w8a8_dequant_output_transform_bf16: invalid dimensions");
+    }
+    if (m == 0) {
+        return;
+    }
+    if (!accum_i32 || !act_scales_f32 || !weight_scales_f32 || !svh_f16 || !output_bf16) {
+        throw std::invalid_argument("exl3_w8a8_dequant_output_transform_bf16: null pointer");
+    }
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned int>(n / 128),
+                    static_cast<unsigned int>((m + 7) / 8));
+    exl3_i32_to_had128_bf16_epilogue_kernel<<<grid, block, 0, stream>>>(
+        accum_i32, act_scales_f32, weight_scales_f32,
+        static_cast<const __half*>(svh_f16),
+        static_cast<__nv_bfloat16*>(output_bf16), m, n);
+    cuda_check(cudaGetLastError(), "exl3_i32_to_had128_bf16_epilogue_kernel");
+}
+
 void Exl3W6A8TempI8Context::epilogue_only(const std::int32_t* accum_i32,
                                           const float* act_scales_f32,
                                           const Exl3GpuPtrs& proj,
@@ -4462,17 +4489,8 @@ void Exl3W6A8TempI8Context::epilogue_only(const std::int32_t* accum_i32,
                                           int m,
                                           cudaStream_t stream) {
     if (!impl_) throw std::logic_error("Exl3W6A8TempI8Context moved-from");
-    if (!accum_i32 || !act_scales_f32 || !proj.w_scales_f32 || !proj.svh_f16 || !output_bf16) {
-        throw std::invalid_argument("Exl3W6A8TempI8Context::epilogue_only: null pointer");
-    }
-    const dim3 block(256);
-    const dim3 grid(static_cast<unsigned int>(proj.n / 128),
-                    static_cast<unsigned int>((m + 7) / 8));
-    exl3_i32_to_had128_bf16_epilogue_kernel<<<grid, block, 0, stream>>>(
-        accum_i32, act_scales_f32, proj.w_scales_f32,
-        static_cast<const __half*>(proj.svh_f16),
-        static_cast<__nv_bfloat16*>(output_bf16), m, proj.n);
-    cuda_check(cudaGetLastError(), "exl3_i32_to_had128_bf16_epilogue_kernel");
+    exl3_w8a8_dequant_output_transform_bf16(
+        accum_i32, act_scales_f32, proj.w_scales_f32, proj.svh_f16, output_bf16, m, proj.n, stream);
 }
 
 void Exl3W6A8TempI8Context::gemm_only_bf16(const std::int8_t* a_had_i8,

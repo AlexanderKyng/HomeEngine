@@ -1893,27 +1893,35 @@ void run_linear_weight(LinearWeight& w,
     }
     if (w.mode == LayerPrecisionMode::Exl3 && w.w8a8_prepared_i8) {
         if (!s.w8a8_gemm || !s.w8a8_act_i8 || !s.w8a8_act_scales_f32 ||
-            !s.w8a8_accum_i32 || !s.exl3_w8a8_in_bf16 || !s.exl3_w8a8_out_bf16) {
+            !s.w8a8_accum_i32) {
             throw std::logic_error("EXL3 W8A8 projection scratch was not initialized");
         }
         const auto exl3 = w.exl3_w.ptrs();
-        cuda::exl3_w8a8_input_transform_bf16(
-            input.data(), exl3.suh_f16, s.exl3_w8a8_in_bf16->data(), m, w.k, stream);
-        cuda::w8a8_linear_prepared_raw(
-            *s.w8a8_gemm,
-            s.exl3_w8a8_in_bf16->data(),
-            s.w8a8_act_i8->data_as<signed char>(),
+        cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+            input.data(),
+            exl3.suh_f16,
+            s.w8a8_act_i8->data_as<std::int8_t>(),
             s.w8a8_act_scales_f32->data_as<float>(),
+            m,
+            w.k,
+            stream);
+        s.w8a8_gemm->matmul_prepared_raw(
+            s.w8a8_act_i8->data(),
             w.w8a8_prepared_i8.data(),
-            w.w8a8_scale_f32.data_as<const float>(),
-            s.w8a8_accum_i32->data_as<std::int32_t>(),
-            s.exl3_w8a8_out_bf16->data(),
+            s.w8a8_accum_i32->data(),
             m,
             w.n,
             w.k,
             stream);
-        cuda::exl3_w8a8_output_transform_bf16(
-            s.exl3_w8a8_out_bf16->data(), exl3.svh_f16, output.data(), m, w.n, stream);
+        cuda::exl3_w8a8_dequant_output_transform_bf16(
+            s.w8a8_accum_i32->data_as<const std::int32_t>(),
+            s.w8a8_act_scales_f32->data_as<const float>(),
+            w.w8a8_scale_f32.data_as<const float>(),
+            exl3.svh_f16,
+            output.data(),
+            m,
+            w.n,
+            stream);
         return;
     }
     if (w.mode == LayerPrecisionMode::Exl3) {

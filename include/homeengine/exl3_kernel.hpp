@@ -177,6 +177,16 @@ void exl3_w8a8_output_transform_bf16(const void* transformed_bf16,
                                      int m,
                                      int n,
                                      cudaStream_t stream);
+// Fused INT8 epilogue: scales INT32 accumulators by act_scales * weight_scales,
+// applies normalized H128 + svh, and writes BF16 outputs directly (no BF16 intermediate).
+void exl3_w8a8_dequant_output_transform_bf16(const std::int32_t* accum_i32,
+                                             const float* act_scales_f32,
+                                             const float* weight_scales_f32,
+                                             const void* svh_f16,
+                                             void* output_bf16,
+                                             int m,
+                                             int n,
+                                             cudaStream_t stream);
 
 // Precompute per-output-column symmetric INT8 weight scales [proj.n] directly on
 // the GPU from compressed EXL3 trellis weights (no INT8 weight matrix stored).
