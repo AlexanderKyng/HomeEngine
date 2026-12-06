@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -262,6 +263,14 @@ void launch_qsa_prep_qkv_rope_step(const void* q_proj_bf16,
 
 // Executes sparse GQA over selected_indices, exact FP32 softmax -> BF16 probabilities, V aggregation,
 // and fused BF16 sigmoid(gate) output gating into attn_out [M, num_q_heads, head_dim].
+// Optional partial storage enables the SM80+ BF16 Tensor Core path for sufficiently long contexts.
+// It must contain at least qsa_sparse_gqa_tc_workspace_bytes(batch_size * seq_len, max_selected,
+// num_q_heads, head_dim) bytes.
+std::size_t qsa_sparse_gqa_tc_workspace_bytes(int max_rows,
+                                             int max_selected,
+                                             int num_q_heads,
+                                             int head_dim);
+
 void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    const void* gate_bf16,
                                    const void* k_cache_bf16,
@@ -278,7 +287,9 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    int head_dim,
                                    int past_len,
                                    int layer_idx,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream,
+                                   void* tc_partial_workspace = nullptr,
+                                   std::size_t tc_partial_workspace_bytes = 0);
 
 // Executes dense causal GQA over the KV cache up to past_len + seq_len. q_bf16,
 // gate_bf16, and the cache are expected to come from launch_qsa_prep_qkv_rope_cache,

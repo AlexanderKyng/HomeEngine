@@ -25,6 +25,8 @@
 namespace {
 
 using homeengine::json::Value;
+constexpr double kTcMaxRelativeL2 = 0.003;
+constexpr double kTcMinCosine = 0.99999;
 
 void cuda_check(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -136,9 +138,11 @@ double percentile(std::vector<float> samples, double quantile) {
 struct Options {
     std::filesystem::path capture_dir = ".agents/progress/qsa-int8-phase0/captures/all-captures";
     std::filesystem::path output;
+    std::string kernel = "reference";
     int warmups = 5;
     int iterations = 30;
     int device_override = -1;
+    int capture_limit = 0;
 };
 
 Options parse_options(int argc, char** argv) {
@@ -151,19 +155,24 @@ Options parse_options(int argc, char** argv) {
         };
         if (arg == "--capture-dir") options.capture_dir = value("--capture-dir");
         else if (arg == "--output") options.output = value("--output");
+        else if (arg == "--kernel") options.kernel = value("--kernel");
         else if (arg == "--warmups") options.warmups = std::stoi(value("--warmups"));
         else if (arg == "--iterations") options.iterations = std::stoi(value("--iterations"));
         else if (arg == "--device") options.device_override = std::stoi(value("--device"));
+        else if (arg == "--limit-captures") options.capture_limit = std::stoi(value("--limit-captures"));
         else if (arg == "--help") {
-            std::cout << "qsa_qwen4_capture_bench [--capture-dir DIR] [--output CSV] "
-                         "[--warmups N] [--iterations N] [--device N]\n";
+            std::cout << "qsa_qwen4_capture_bench [--capture-dir DIR] [--output CSV] [--kernel reference|tc] "
+                         "[--warmups N] [--iterations N] [--device N] [--limit-captures N]\n";
             std::exit(0);
         } else {
             throw std::runtime_error("unknown argument: " + arg);
         }
     }
-    if (options.warmups < 0 || options.iterations <= 0) {
+    if (options.warmups < 0 || options.iterations <= 0 || options.capture_limit < 0) {
         throw std::runtime_error("warmups must be >= 0 and iterations must be > 0");
+    }
+    if (options.kernel != "reference" && options.kernel != "tc") {
+        throw std::runtime_error("--kernel must be reference or tc");
     }
     return options;
 }
@@ -171,6 +180,7 @@ Options parse_options(int argc, char** argv) {
 struct CaseResult {
     std::string scenario;
     std::string filename;
+    std::string kernel;
     int device = 0;
     int layer = 0;
     int pass = -1;
@@ -289,6 +299,11 @@ CaseResult run_case(const std::filesystem::path& json_path, const Options& optio
     DeviceBuffer d_k(dense_k.size() * sizeof(std::uint16_t));
     DeviceBuffer d_v(dense_v.size() * sizeof(std::uint16_t));
     DeviceBuffer d_output(expected.elements * sizeof(std::uint16_t));
+    const std::size_t partial_bytes = options.kernel == "tc"
+        ? homeengine::runtime::qsa_sparse_gqa_tc_workspace_bytes(
+              static_cast<int>(rows), max_selected, q_heads, head_dim)
+        : 0;
+    DeviceBuffer d_partial(partial_bytes);
     cuda_check(cudaMemcpyAsync(d_q.data, h_q, q.elements * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream), "copy Q");
     cuda_check(cudaMemcpyAsync(d_gate.data, h_gate, gate.elements * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream), "copy gate");
     cuda_check(cudaMemcpyAsync(d_selected.data, h_selected, selected.elements * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream), "copy selected indices");
@@ -303,7 +318,8 @@ CaseResult run_case(const std::filesystem::path& json_path, const Options& optio
             static_cast<const std::int32_t*>(d_selected.data),
             static_cast<const std::int32_t*>(d_counts.data), d_output.data,
             batch, seq_len, static_cast<int>(max_seq_len), max_selected,
-            q_heads, kv_heads, head_dim, context - seq_len, layer, stream);
+            q_heads, kv_heads, head_dim, context - seq_len, layer, stream,
+            d_partial.data, partial_bytes);
     };
     for (int i = 0; i < options.warmups; ++i) invoke();
     cuda_check(cudaStreamSynchronize(stream), "synchronize QSA warmups");
@@ -337,6 +353,7 @@ CaseResult run_case(const std::filesystem::path& json_path, const Options& optio
     CaseResult result;
     result.scenario = scenario;
     result.filename = json_path.filename().string();
+    result.kernel = options.kernel;
     result.device = device;
     result.layer = layer;
     result.pass = pass;
@@ -375,6 +392,10 @@ int main(int argc, char** argv) {
         if (captures.size() != 280) {
             throw std::runtime_error("expected 280 QSA metadata captures, found " + std::to_string(captures.size()));
         }
+        const std::size_t expected_captures = options.capture_limit > 0
+            ? std::min(captures.size(), static_cast<std::size_t>(options.capture_limit))
+            : captures.size();
+        captures.resize(expected_captures);
 
         std::ofstream file_output;
         std::ostream* output = &std::cout;
@@ -383,7 +404,7 @@ int main(int argc, char** argv) {
             if (!file_output) throw std::runtime_error("could not create CSV: " + options.output.string());
             output = &file_output;
         }
-        *output << "scenario,file,device,layer,pass,mode,context,seq_len,rows,max_selected,min_count,max_count,mean_count,p50_ms,p95_ms,bit_exact_fraction,cosine,relative_l2,max_abs,transient_vram_mib\n";
+        *output << "scenario,file,kernel,device,layer,pass,mode,context,seq_len,rows,max_selected,min_count,max_count,mean_count,p50_ms,p95_ms,bit_exact_fraction,cosine,relative_l2,max_abs,transient_vram_mib\n";
         *output << std::setprecision(9);
 
         std::map<int, cudaStream_t> streams;
@@ -419,7 +440,8 @@ int main(int argc, char** argv) {
                 stops.emplace(device, stop);
             }
             const auto result = run_case(path, options, device_count, streams.at(device), starts.at(device), stops.at(device));
-            *output << result.scenario << ',' << result.filename << ',' << result.device << ',' << result.layer << ','
+            *output << result.scenario << ',' << result.filename << ',' << result.kernel << ','
+                    << result.device << ',' << result.layer << ','
                     << result.pass << ',' << result.mode << ',' << result.context << ',' << result.seq_len << ','
                     << result.rows << ',' << result.max_selected << ',' << result.min_count << ',' << result.max_count << ','
                     << result.mean_count << ',' << result.p50_ms << ',' << result.p95_ms << ','
@@ -449,7 +471,16 @@ int main(int argc, char** argv) {
         }
 
         std::cout << std::setprecision(6)
-                  << "QSA_CAPTURE_REPLAY_STATUS: PASS captures=" << completed
+                  << "QSA_CAPTURE_REPLAY_KERNEL: " << options.kernel << '\n'
+                  << "QSA_CAPTURE_REPLAY_NUMERICAL_LIMITS: relative_l2<=" << kTcMaxRelativeL2
+                  << " cosine>=" << kTcMinCosine << '\n'
+                  << "QSA_CAPTURE_REPLAY_STATUS: "
+                  << ((options.kernel == "reference"
+                           ? worst_l2 == 0.0 && min_cosine >= 0.999999 && bit_exact_elements == total_elements
+                           : worst_l2 <= kTcMaxRelativeL2 && min_cosine >= kTcMinCosine)
+                          ? "PASS"
+                          : "FAIL")
+                  << " captures=" << completed
                   << " bit_exact_fraction=" << static_cast<double>(bit_exact_elements) / total_elements
                   << " minimum_cosine=" << min_cosine << " worst_relative_l2=" << worst_l2
                   << " worst_max_abs=" << worst_max_abs << " max_selected_count=" << count_max << '\n';
@@ -463,8 +494,10 @@ int main(int argc, char** argv) {
             std::cout << "QSA_CAPTURE_REPLAY_VRAM: device=" << device
                       << " max_case_transient_mib=" << static_cast<double>(bytes) / (1024.0 * 1024.0) << '\n';
         }
-        if (completed != 280 || worst_l2 != 0.0 || min_cosine < 0.999999 || bit_exact_elements != total_elements) {
-            std::cerr << "QSA capture replay does not exactly reproduce the stored reference outputs\n";
+        const bool reference_ok = worst_l2 == 0.0 && min_cosine >= 0.999999 && bit_exact_elements == total_elements;
+        const bool tc_ok = worst_l2 <= kTcMaxRelativeL2 && min_cosine >= kTcMinCosine;
+        if (completed != expected_captures || (options.kernel == "reference" ? !reference_ok : !tc_ok)) {
+            std::cerr << "QSA capture replay exceeded the configured numerical fidelity tolerance\n";
             return 1;
         }
         return 0;

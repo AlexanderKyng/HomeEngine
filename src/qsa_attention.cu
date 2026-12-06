@@ -2,8 +2,10 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,6 +26,14 @@ namespace homeengine::runtime {
 namespace {
 
 constexpr int kMaxQsaSelected = 2051;
+constexpr int kQsaTcTileKeys = 32;
+constexpr int kQsaTcTargetCtas = 512;
+constexpr int kQsaTcHeadsPerKv = 8;
+constexpr int kQsaTcMmaRows = 16;
+constexpr std::size_t kQsaTcSharedBytes =
+    (16 * 256 + 4 * kQsaTcTileKeys * 256 + 16 * kQsaTcTileKeys) * sizeof(__nv_bfloat16) +
+    (2 * 16 * kQsaTcTileKeys + kQsaTcHeadsPerKv * kQsaTcTileKeys +
+     kQsaTcHeadsPerKv * 256 + 4 * 16 * 16 + 6 * kQsaTcHeadsPerKv) * sizeof(float);
 
 #if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
 thread_local int g_qsa_phase0_pass = -1;
@@ -996,6 +1007,390 @@ void qsa_sparse_gqa_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
     }
 }
 
+__device__ __forceinline__ void qsa_cp_async_16(void* shared_dst,
+                                                const void* global_src,
+                                                bool valid) {
+    const unsigned int shared_address =
+        static_cast<unsigned int>(__cvta_generic_to_shared(shared_dst));
+    const int source_bytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                 :: "r"(shared_address), "l"(global_src), "r"(source_bytes));
+}
+
+__device__ __forceinline__ void qsa_cp_async_commit() {
+    asm volatile("cp.async.commit_group;");
+}
+
+__device__ __forceinline__ void qsa_cp_async_wait() {
+    asm volatile("cp.async.wait_group 0;");
+}
+
+__device__ __forceinline__ float qsa_warp_max(float value) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+__device__ __forceinline__ float qsa_warp_sum(float value) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+__device__ void qsa_tc_stage_kv_tile(const std::int32_t* __restrict__ selected_indices,
+                                     const __nv_bfloat16* __restrict__ k_cache,
+                                     const __nv_bfloat16* __restrict__ v_cache,
+                                     __nv_bfloat16* k_tile,
+                                     __nv_bfloat16* v_tile,
+                                     int row,
+                                     int batch,
+                                     int kv_head,
+                                     int tile_start,
+                                     int selected_count,
+                                     int max_selected,
+                                     int max_seq_len,
+                                     int num_kv_heads,
+                                     int head_dim) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t* row_selected =
+        selected_indices + static_cast<std::size_t>(row) * max_selected;
+    const std::size_t kv_step_stride = static_cast<std::size_t>(num_kv_heads) * head_dim;
+    const std::size_t batch_head_base =
+        (static_cast<std::size_t>(batch) * max_seq_len * num_kv_heads + kv_head) * head_dim;
+
+    // Each warp stages four sparse token rows at a time; its lanes copy contiguous 16-byte vectors.
+    for (int token_base = 0; token_base < kQsaTcTileKeys; token_base += 4) {
+        const int tile_token = token_base + warp;
+        const int selected_slot = tile_start + tile_token;
+        const bool valid = selected_slot < selected_count;
+        int cache_position = 0;
+        if (lane == 0 && valid) cache_position = row_selected[selected_slot];
+        cache_position = __shfl_sync(0xffffffffu, cache_position, 0);
+
+        const std::size_t d_offset = static_cast<std::size_t>(lane) * 8;
+        const __nv_bfloat16* source_k = k_cache;
+        const __nv_bfloat16* source_v = v_cache;
+        if (valid) {
+            const std::size_t cache_offset =
+                batch_head_base + static_cast<std::size_t>(cache_position) * kv_step_stride + d_offset;
+            source_k = k_cache + cache_offset;
+            source_v = v_cache + cache_offset;
+        }
+        qsa_cp_async_16(k_tile + static_cast<std::size_t>(tile_token) * head_dim + d_offset,
+                        source_k, valid);
+        qsa_cp_async_16(v_tile + static_cast<std::size_t>(tile_token) * head_dim + d_offset,
+                        source_v, valid);
+    }
+    qsa_cp_async_commit();
+}
+
+__device__ void qsa_tc_process_tile(__nv_bfloat16* q_shared,
+                                   __nv_bfloat16* k_tile,
+                                   __nv_bfloat16* v_tile,
+                                   float* qk_partial,
+                                   float* logits,
+                                   __nv_bfloat16* probabilities,
+                                   float* output_state,
+                                   float* tile_output,
+                                   float* state_max,
+                                   float* state_sum,
+                                   float* tile_max,
+                                   float* tile_sum,
+                                   float* state_mix,
+                                   float* tile_mix,
+                                   int tile_start,
+                                   int selected_count,
+                                   int head_dim) {
+    namespace wmma = nvcuda::wmma;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int token_block = warp >> 1;
+    const int k_half = warp & 1;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> q_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> k_frag;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> score_frag;
+    wmma::fill_fragment(score_frag, 0.0f);
+    for (int d = k_half * 128; d < (k_half + 1) * 128; d += 16) {
+        wmma::load_matrix_sync(q_frag, q_shared + d, head_dim);
+        wmma::load_matrix_sync(k_frag,
+                               k_tile + static_cast<std::size_t>(token_block * 16) * head_dim + d,
+                               head_dim);
+        wmma::mma_sync(score_frag, q_frag, k_frag, score_frag);
+    }
+    wmma::store_matrix_sync(qk_partial + static_cast<std::size_t>(k_half) * 16 * kQsaTcTileKeys + token_block * 16,
+                            score_frag, kQsaTcTileKeys, wmma::mem_row_major);
+    __syncthreads();
+
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    for (int i = tid; i < kQsaTcHeadsPerKv * kQsaTcTileKeys; i += blockDim.x) {
+        const int head = i / kQsaTcTileKeys;
+        const int token = i - head * kQsaTcTileKeys;
+        const int slot = tile_start + token;
+        const bool valid = slot < selected_count;
+        const int score_index = head * kQsaTcTileKeys + token;
+        const float dot = qk_partial[score_index] + qk_partial[16 * kQsaTcTileKeys + score_index];
+        const float score = __bfloat162float(__float2bfloat16(dot * scale));
+        logits[i] = valid ? score : -INFINITY;
+    }
+    __syncthreads();
+
+    for (int head = warp; head < kQsaTcHeadsPerKv; head += 4) {
+        float local_max = logits[head * kQsaTcTileKeys + lane];
+        const float max_value = qsa_warp_max(local_max);
+        const float unnormalized = isinf(max_value) && max_value < 0.0f
+            ? 0.0f
+            : expf(local_max - max_value);
+        const float local_sum = qsa_warp_sum(unnormalized);
+        if (lane == 0) {
+            tile_max[head] = max_value;
+            tile_sum[head] = local_sum;
+        }
+        const float probability = local_sum > 0.0f ? unnormalized / local_sum : 0.0f;
+        probabilities[head * kQsaTcTileKeys + lane] = __float2bfloat16(probability);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        for (int head = 0; head < kQsaTcHeadsPerKv; ++head) {
+            const float previous_sum = state_sum[head];
+            const float current_sum = tile_sum[head];
+            if (current_sum == 0.0f) {
+                state_mix[head] = 1.0f;
+                tile_mix[head] = 0.0f;
+                continue;
+            }
+            const float next_max = previous_sum == 0.0f
+                ? tile_max[head]
+                : fmaxf(state_max[head], tile_max[head]);
+            const float previous_weight = previous_sum == 0.0f
+                ? 0.0f
+                : previous_sum * expf(state_max[head] - next_max);
+            const float current_weight = current_sum * expf(tile_max[head] - next_max);
+            const float next_sum = previous_weight + current_weight;
+            state_mix[head] = previous_weight / next_sum;
+            tile_mix[head] = current_weight / next_sum;
+            state_max[head] = next_max;
+            state_sum[head] = next_sum;
+        }
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> probability_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> value_frag;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> output_frag;
+    for (int d0 = warp * 16; d0 < head_dim; d0 += 64) {
+        wmma::fill_fragment(output_frag, 0.0f);
+        for (int k0 = 0; k0 < kQsaTcTileKeys; k0 += 16) {
+            wmma::load_matrix_sync(probability_frag, probabilities + k0, kQsaTcTileKeys);
+            wmma::load_matrix_sync(value_frag,
+                                   v_tile + static_cast<std::size_t>(k0) * head_dim + d0,
+                                   head_dim);
+            wmma::mma_sync(output_frag, probability_frag, value_frag, output_frag);
+        }
+        wmma::store_matrix_sync(tile_output + warp * 16 * 16, output_frag, 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int i = lane; i < kQsaTcHeadsPerKv * 16; i += 32) {
+            const int head = i / 16;
+            const int d = d0 + (i & 15);
+            const int output_index = head * head_dim + d;
+            const float current = tile_output[warp * 16 * 16 + head * 16 + (i & 15)];
+            output_state[output_index] = state_mix[head] * output_state[output_index] +
+                                         tile_mix[head] * current;
+        }
+    }
+    __syncthreads();
+}
+
+__global__ __launch_bounds__(128)
+void qsa_sparse_gqa_tc_split_kernel(const __nv_bfloat16* __restrict__ q_states,
+                                    const __nv_bfloat16* __restrict__ k_cache,
+                                    const __nv_bfloat16* __restrict__ v_cache,
+                                    const std::int32_t* __restrict__ selected_indices,
+                                    const std::int32_t* __restrict__ selected_counts,
+                                    float* __restrict__ partials,
+                                    int seq_len,
+                                    int max_seq_len,
+                                    int max_selected,
+                                    int active_key_bound,
+                                    int num_splits,
+                                    int tiles_per_split,
+                                    int num_q_heads,
+                                    int num_kv_heads,
+                                    int head_dim) {
+    extern __shared__ __align__(16) unsigned char storage[];
+    const int split = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    const int kv_blocks = num_kv_heads;
+    const int batch = static_cast<int>(blockIdx.z) / kv_blocks;
+    const int kv_head = static_cast<int>(blockIdx.z) - batch * kv_blocks;
+    const int row = batch * seq_len + t;
+    const int total_key_tiles = (active_key_bound + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
+    const int first_tile = split * tiles_per_split;
+    const int split_start = first_tile * kQsaTcTileKeys;
+    const int selected_count = selected_counts[row];
+    const int segment_tiles = max(0, min(tiles_per_split, total_key_tiles - first_tile));
+
+    constexpr int q_elements = 16 * 256;
+    constexpr int kv_buffer_elements = 2 * kQsaTcTileKeys * 256;
+    constexpr int partial_score_elements = 2 * 16 * kQsaTcTileKeys;
+    constexpr int logits_elements = kQsaTcHeadsPerKv * kQsaTcTileKeys;
+    constexpr int probabilities_elements = 16 * kQsaTcTileKeys;
+    constexpr int output_state_elements = kQsaTcHeadsPerKv * 256;
+    constexpr int tile_output_elements = 4 * 16 * 16;
+
+    auto* q_shared = reinterpret_cast<__nv_bfloat16*>(storage);
+    auto* k_buffers = q_shared + q_elements;
+    auto* v_buffers = k_buffers + kv_buffer_elements;
+    auto* qk_partial = reinterpret_cast<float*>(v_buffers + kv_buffer_elements);
+    auto* logits = qk_partial + partial_score_elements;
+    auto* probabilities = reinterpret_cast<__nv_bfloat16*>(logits + logits_elements);
+    auto* output_state = reinterpret_cast<float*>(probabilities + probabilities_elements);
+    auto* tile_output = output_state + output_state_elements;
+    auto* state_max = tile_output + tile_output_elements;
+    auto* state_sum = state_max + kQsaTcHeadsPerKv;
+    auto* tile_max = state_sum + kQsaTcHeadsPerKv;
+    auto* tile_sum = tile_max + kQsaTcHeadsPerKv;
+    auto* state_mix = tile_sum + kQsaTcHeadsPerKv;
+    auto* tile_mix = state_mix + kQsaTcHeadsPerKv;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < logits_elements; i += blockDim.x) logits[i] = 0.0f;
+    for (int i = tid; i < probabilities_elements; i += blockDim.x) probabilities[i] = __float2bfloat16(0.0f);
+    for (int i = tid; i < output_state_elements; i += blockDim.x) output_state[i] = 0.0f;
+    if (tid < kQsaTcHeadsPerKv) {
+        state_max[tid] = -INFINITY;
+        state_sum[tid] = 0.0f;
+        tile_max[tid] = -INFINITY;
+        tile_sum[tid] = 0.0f;
+        state_mix[tid] = 1.0f;
+        tile_mix[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    int current_buffer = 0;
+    const std::size_t q_base =
+        (static_cast<std::size_t>(row) * num_q_heads + kv_head * kQsaTcHeadsPerKv) * head_dim;
+    for (int i = tid; i < kQsaTcMmaRows * head_dim; i += blockDim.x) {
+        const int head = i / head_dim;
+        const int d = i - head * head_dim;
+        q_shared[i] = head < kQsaTcHeadsPerKv
+            ? q_states[q_base + static_cast<std::size_t>(head) * head_dim + d]
+            : __float2bfloat16(0.0f);
+    }
+    __syncthreads();
+    qsa_tc_stage_kv_tile(selected_indices, k_cache, v_cache,
+                         k_buffers, v_buffers, row, batch, kv_head, split_start,
+                         selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
+    qsa_cp_async_wait();
+    __syncthreads();
+
+    for (int tile = 0; tile < segment_tiles; ++tile) {
+        const int next_tile = tile + 1;
+        const bool has_next = next_tile < segment_tiles;
+        const int next_buffer = current_buffer ^ 1;
+        if (has_next) {
+            qsa_tc_stage_kv_tile(selected_indices, k_cache, v_cache,
+                                 k_buffers + next_buffer * kQsaTcTileKeys * head_dim,
+                                 v_buffers + next_buffer * kQsaTcTileKeys * head_dim,
+                                 row, batch, kv_head,
+                                 split_start + next_tile * kQsaTcTileKeys,
+                                 selected_count, max_selected, max_seq_len, num_kv_heads, head_dim);
+        }
+        qsa_tc_process_tile(q_shared,
+                            k_buffers + current_buffer * kQsaTcTileKeys * head_dim,
+                            v_buffers + current_buffer * kQsaTcTileKeys * head_dim,
+                            qk_partial, logits, probabilities, output_state, tile_output,
+                            state_max, state_sum, tile_max, tile_sum, state_mix, tile_mix,
+                            split_start + tile * kQsaTcTileKeys,
+                            selected_count, head_dim);
+        if (has_next) {
+            qsa_cp_async_wait();
+            __syncthreads();
+            current_buffer = next_buffer;
+        }
+    }
+
+    const std::size_t partial_stride = static_cast<std::size_t>(head_dim) + 2;
+    for (int i = tid; i < output_state_elements; i += blockDim.x) {
+        const int head = i / head_dim;
+        const int d = i - head * head_dim;
+        const int q_head = kv_head * kQsaTcHeadsPerKv + head;
+        const std::size_t offset =
+            ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+        partials[offset + 2 + d] = output_state[i];
+    }
+    if (tid < kQsaTcHeadsPerKv) {
+        const int q_head = kv_head * kQsaTcHeadsPerKv + tid;
+        const std::size_t offset =
+            ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+        partials[offset] = state_max[tid];
+        partials[offset + 1] = state_sum[tid];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_sparse_gqa_tc_reduce_kernel(const __nv_bfloat16* __restrict__ gate_states,
+                                    const float* __restrict__ partials,
+                                    __nv_bfloat16* __restrict__ attn_out,
+                                    int rows,
+                                    int num_splits,
+                                    int num_q_heads,
+                                    int head_dim) {
+    const int q_head = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t partial_stride = static_cast<std::size_t>(head_dim) + 2;
+    const std::size_t output_offset =
+        (static_cast<std::size_t>(row) * num_q_heads + q_head) * head_dim;
+    __shared__ float global_max;
+    __shared__ float global_sum;
+
+    if (tid == 0) {
+        float max_value = -INFINITY;
+        for (int split = 0; split < num_splits; ++split) {
+            const std::size_t offset =
+                ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+            if (partials[offset + 1] > 0.0f) max_value = fmaxf(max_value, partials[offset]);
+        }
+        float sum = 0.0f;
+        if (!isinf(max_value)) {
+            for (int split = 0; split < num_splits; ++split) {
+                const std::size_t offset =
+                    ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+                const float partial_sum = partials[offset + 1];
+                if (partial_sum > 0.0f) sum += partial_sum * expf(partials[offset] - max_value);
+            }
+        }
+        global_max = max_value;
+        global_sum = sum;
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        float attention = 0.0f;
+        if (global_sum > 0.0f) {
+            for (int split = 0; split < num_splits; ++split) {
+                const std::size_t offset =
+                    ((static_cast<std::size_t>(row) * num_splits + split) * num_q_heads + q_head) * partial_stride;
+                const float partial_sum = partials[offset + 1];
+                if (partial_sum > 0.0f) {
+                    const float weight = partial_sum * expf(partials[offset] - global_max) / global_sum;
+                    attention += weight * partials[offset + 2 + tid];
+                }
+            }
+        }
+        const __nv_bfloat16 attention_bf16 = __float2bfloat16(attention);
+        const float gate = __bfloat162float(gate_states[output_offset + tid]);
+        const __nv_bfloat16 sigmoid_bf16 = __float2bfloat16(1.0f / (1.0f + expf(-gate)));
+        attn_out[output_offset + tid] =
+            __float2bfloat16(__bfloat162float(attention_bf16) * __bfloat162float(sigmoid_bf16));
+    }
+}
+
 __global__ __launch_bounds__(256)
 void dense_causal_gqa_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
                                      const __nv_bfloat16* __restrict__ gate_states,
@@ -1282,6 +1677,25 @@ void qsa_phase0_set_pass(int pass_index) noexcept {
     g_qsa_phase0_pass = pass_index;
 }
 #endif
+
+std::size_t qsa_sparse_gqa_tc_workspace_bytes(int max_rows,
+                                             int max_selected,
+                                             int num_q_heads,
+                                             int head_dim) {
+    if (max_rows <= 0 || max_selected <= 0 || num_q_heads <= 0 || head_dim != 256) {
+        throw std::invalid_argument("QSA Tensor Core workspace requires positive rows, selected keys, heads, and head_dim=256");
+    }
+    const int key_tiles = (max_selected + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
+    const int rows_to_check = std::min(max_rows, kQsaTcTargetCtas);
+    std::size_t max_row_split_slots = static_cast<std::size_t>(max_rows);
+    for (int rows = 1; rows <= rows_to_check; ++rows) {
+        const int splits = std::min(key_tiles, (kQsaTcTargetCtas + rows - 1) / rows);
+        max_row_split_slots = std::max(max_row_split_slots,
+                                      static_cast<std::size_t>(rows) * splits);
+    }
+    return max_row_split_slots * static_cast<std::size_t>(num_q_heads) *
+           static_cast<std::size_t>(head_dim + 2) * sizeof(float);
+}
 
 void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
                              int batch,
@@ -1753,7 +2167,9 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    int head_dim,
                                    int past_len,
                                    int layer_idx,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   void* tc_partial_workspace,
+                                   std::size_t tc_partial_workspace_bytes) {
     if (head_dim != 256 || max_selected > kMaxQsaSelected) {
         throw std::invalid_argument(
             "qsa_sparse_gqa_forward requires head_dim == 256 and max_selected <= 2051");
@@ -1761,24 +2177,93 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
     if (num_q_heads % num_kv_heads != 0) {
         throw std::invalid_argument("num_q_heads must be divisible by num_kv_heads");
     }
-    const dim3 grid(static_cast<unsigned int>(num_q_heads),
-                    static_cast<unsigned int>(seq_len),
-                    static_cast<unsigned int>(batch_size));
-    qsa_sparse_gqa_forward_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q_bf16),
-        static_cast<const __nv_bfloat16*>(gate_bf16),
-        static_cast<const __nv_bfloat16*>(k_cache_bf16),
-        static_cast<const __nv_bfloat16*>(v_cache_bf16),
-        selected_indices_i32,
-        selected_counts_i32,
-        static_cast<__nv_bfloat16*>(attn_out_bf16),
-        seq_len,
-        max_seq_len,
-        max_selected,
-        num_q_heads,
-        num_kv_heads,
-        head_dim);
-    cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_forward_kernel");
+    bool used_tensor_cores = false;
+    const int rows = batch_size * seq_len;
+    const int active_key_bound = std::min(max_selected, past_len + seq_len);
+    if (tc_partial_workspace != nullptr && active_key_bound >= 128 &&
+        num_q_heads == num_kv_heads * kQsaTcHeadsPerKv && head_dim == 256) {
+        const int key_tiles = (active_key_bound + kQsaTcTileKeys - 1) / kQsaTcTileKeys;
+        const int query_groups = rows * num_kv_heads;
+        const int target_splits = std::max(1, (kQsaTcTargetCtas + query_groups - 1) / query_groups);
+        const int num_splits = std::min(key_tiles, target_splits);
+        const int tiles_per_split = (key_tiles + num_splits - 1) / num_splits;
+        const std::size_t required_bytes = static_cast<std::size_t>(rows) * num_splits *
+            num_q_heads * (head_dim + 2) * sizeof(float);
+        if (tc_partial_workspace_bytes < required_bytes) {
+            throw std::invalid_argument("QSA Tensor Core partial workspace is too small");
+        }
+
+        int device = 0;
+        cuda::cuda_check(cudaGetDevice(&device), "qsa Tensor Core device query");
+        static std::array<std::once_flag, 32> shared_memory_flags;
+        auto configure_shared_memory = [] {
+            cuda::cuda_check(cudaFuncSetAttribute(
+                                 qsa_sparse_gqa_tc_split_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(kQsaTcSharedBytes)),
+                             "configure QSA Tensor Core shared memory");
+        };
+        if (device >= 0 && static_cast<std::size_t>(device) < shared_memory_flags.size()) {
+            std::call_once(shared_memory_flags[device], configure_shared_memory);
+        } else {
+            configure_shared_memory();
+        }
+
+        const dim3 split_grid(static_cast<unsigned int>(num_splits),
+                              static_cast<unsigned int>(seq_len),
+                              static_cast<unsigned int>(batch_size * num_kv_heads));
+        qsa_sparse_gqa_tc_split_kernel<<<split_grid, 128, kQsaTcSharedBytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q_bf16),
+            static_cast<const __nv_bfloat16*>(k_cache_bf16),
+            static_cast<const __nv_bfloat16*>(v_cache_bf16),
+            selected_indices_i32,
+            selected_counts_i32,
+            static_cast<float*>(tc_partial_workspace),
+            seq_len,
+            max_seq_len,
+            max_selected,
+            active_key_bound,
+            num_splits,
+            tiles_per_split,
+            num_q_heads,
+            num_kv_heads,
+            head_dim);
+        cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_tc_split_kernel");
+
+        const dim3 reduce_grid(static_cast<unsigned int>(num_q_heads),
+                               static_cast<unsigned int>(rows));
+        qsa_sparse_gqa_tc_reduce_kernel<<<reduce_grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(gate_bf16),
+            static_cast<const float*>(tc_partial_workspace),
+            static_cast<__nv_bfloat16*>(attn_out_bf16),
+            rows,
+            num_splits,
+            num_q_heads,
+            head_dim);
+        cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_tc_reduce_kernel");
+        used_tensor_cores = true;
+    }
+
+    if (!used_tensor_cores) {
+        const dim3 grid(static_cast<unsigned int>(num_q_heads),
+                        static_cast<unsigned int>(seq_len),
+                        static_cast<unsigned int>(batch_size));
+        qsa_sparse_gqa_forward_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q_bf16),
+            static_cast<const __nv_bfloat16*>(gate_bf16),
+            static_cast<const __nv_bfloat16*>(k_cache_bf16),
+            static_cast<const __nv_bfloat16*>(v_cache_bf16),
+            selected_indices_i32,
+            selected_counts_i32,
+            static_cast<__nv_bfloat16*>(attn_out_bf16),
+            seq_len,
+            max_seq_len,
+            max_selected,
+            num_q_heads,
+            num_kv_heads,
+            head_dim);
+        cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_forward_kernel");
+    }
 #if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
     try {
         capture_qsa_phase0(q_bf16, gate_bf16, k_cache_bf16, v_cache_bf16,
