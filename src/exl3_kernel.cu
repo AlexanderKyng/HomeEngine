@@ -3581,7 +3581,13 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
     auto* up = static_cast<__nv_bfloat16*>(scratch.up_bf16);
     auto* mid = static_cast<__nv_bfloat16*>(scratch.mid_bf16);
     auto* pair_out = static_cast<__nv_bfloat16*>(scratch.pair_out_bf16);
-    const int max_tiles = std::min(total_pairs, num_experts);
+    const int active_expert_bound = std::min(total_pairs, num_experts);
+    // Each active expert contributes ceil(route_count / 16) tiles. Bound the
+    // launch grid for the worst possible route distribution without dropping
+    // overflow tiles from a heavily selected expert.
+    const int max_tiles = std::min(
+        total_pairs,
+        static_cast<int>((static_cast<std::int64_t>(total_pairs) + 15LL * active_expert_bound) / 16LL));
 
     exl3_moe_build_tiles_kernel<<<1, 512, 0, stream>>>(
         d_topk_ids, total_pairs, num_experts, scratch.exp_counts, scratch.exp_offsets,

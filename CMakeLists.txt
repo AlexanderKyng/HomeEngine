@@ -537,6 +537,15 @@ if(BUILD_TESTING)
         TIMEOUT 3600
     )
 
+    add_executable(w8a8_moe_tile_bound_test tests/w8a8_moe_tile_bound_test.cu)
+    target_include_directories(w8a8_moe_tile_bound_test PRIVATE include)
+    target_link_libraries(w8a8_moe_tile_bound_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME w8a8_moe_tile_bound COMMAND w8a8_moe_tile_bound_test)
+    set_tests_properties(w8a8_moe_tile_bound PROPERTIES
+        PASS_REGULAR_EXPRESSION "W8A8_MOE_TILE_BOUND_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(cpu_exl3_expert_test
         tests/cpu_exl3_expert_test.cpp
     )
