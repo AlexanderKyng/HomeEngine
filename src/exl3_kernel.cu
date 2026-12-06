@@ -2323,6 +2323,23 @@ void exl3_moe_build_tiles_kernel(const std::int32_t* __restrict__ topk_ids,
     }
 }
 
+__global__ __launch_bounds__(128)
+void exl3_moe_build_single_token_tiles_kernel(const std::int32_t* __restrict__ topk_ids,
+                                              int total_pairs,
+                                              int num_experts,
+                                              int* __restrict__ sorted_pairs,
+                                              Exl3MoeTile* __restrict__ tiles,
+                                              int* __restrict__ num_tiles) {
+    const int pair = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (pair < total_pairs) {
+        const int expert = topk_ids[pair];
+        const bool valid = expert >= 0 && expert < num_experts;
+        sorted_pairs[pair] = pair;
+        tiles[pair] = Exl3MoeTile{valid ? expert : 0, pair, valid ? 1 : 0};
+    }
+    if (pair == 0) *num_tiles = total_pairs;
+}
+
 __global__ __launch_bounds__(32)
 void exl3_moe_input_had_gu_kernel(const __nv_bfloat16* __restrict__ input_bf16,
                                   const Exl3GpuExpertPtrs* __restrict__ experts,
@@ -3794,14 +3811,23 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
     // Each active expert contributes ceil(route_count / 16) tiles. Bound the
     // launch grid for the worst possible route distribution without dropping
     // overflow tiles from a heavily selected expert.
-    const int max_tiles = std::min(
-        total_pairs,
-        static_cast<int>((static_cast<std::int64_t>(total_pairs) + 15LL * active_expert_bound) / 16LL));
+    const int max_tiles = num_tokens == 1
+        ? total_pairs
+        : std::min(total_pairs,
+                   static_cast<int>((static_cast<std::int64_t>(total_pairs) +
+                                     15LL * active_expert_bound) / 16LL));
 
-    exl3_moe_build_tiles_kernel<<<1, 512, 0, stream>>>(
-        d_topk_ids, total_pairs, num_experts, scratch.exp_counts, scratch.exp_offsets,
-        scratch.sorted_pairs, scratch.tiles, scratch.num_tiles);
-    cuda_check(cudaGetLastError(), "exl3_w8a8_moe_build_tiles_kernel");
+    if (num_tokens == 1) {
+        exl3_moe_build_single_token_tiles_kernel<<<(total_pairs + 127) / 128, 128, 0, stream>>>(
+            d_topk_ids, total_pairs, num_experts, scratch.sorted_pairs, scratch.tiles,
+            scratch.num_tiles);
+        cuda_check(cudaGetLastError(), "exl3_w8a8_moe_build_single_token_tiles_kernel");
+    } else {
+        exl3_moe_build_tiles_kernel<<<1, 512, 0, stream>>>(
+            d_topk_ids, total_pairs, num_experts, scratch.exp_counts, scratch.exp_offsets,
+            scratch.sorted_pairs, scratch.tiles, scratch.num_tiles);
+        cuda_check(cudaGetLastError(), "exl3_w8a8_moe_build_tiles_kernel");
+    }
 
     const auto run_projection = [&](int projection, int k, int n, __nv_bfloat16* dst) {
         if (num_tokens == 1) {

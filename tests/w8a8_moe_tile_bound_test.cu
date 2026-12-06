@@ -168,7 +168,15 @@ void test_m1_multi_expert_duplicate_routes() {
     check(cudaDeviceSynchronize(), "cudaDeviceSynchronize for M=1 duplicate routes");
 
     const auto actual_tiles = num_tiles.download();
-    if (actual_tiles[0] != 2) throw std::runtime_error("expected 2 route tiles for experts 0 and 1");
+    if (actual_tiles[0] != kPairs) throw std::runtime_error("expected one direct route tile per M=1 pair");
+    const auto actual_sorted = sorted_pairs.download();
+    const auto actual_route_tiles = tiles.download();
+    for (int pair = 0; pair < kPairs; ++pair) {
+        if (actual_sorted[pair] != pair || actual_route_tiles[pair].exp_id != (pair == 1 ? 1 : 0) ||
+            actual_route_tiles[pair].sorted_start != pair || actual_route_tiles[pair].len != 1) {
+            throw std::runtime_error("M=1 direct route tile does not preserve pair ordering and expert IDs");
+        }
+    }
     const auto actual_pairs = pair_out.download();
     for (int pair = 0; pair < kPairs; ++pair) {
         for (int col = 0; col < kHidden; ++col) {
