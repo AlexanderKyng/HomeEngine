@@ -139,6 +139,7 @@ struct Options {
     std::filesystem::path capture_dir = ".agents/progress/qsa-int8-phase0/captures/all-captures";
     std::filesystem::path output;
     std::string kernel = "reference";
+    std::string scenario_contains;
     int warmups = 5;
     int iterations = 30;
     int device_override = -1;
@@ -156,13 +157,14 @@ Options parse_options(int argc, char** argv) {
         if (arg == "--capture-dir") options.capture_dir = value("--capture-dir");
         else if (arg == "--output") options.output = value("--output");
         else if (arg == "--kernel") options.kernel = value("--kernel");
+        else if (arg == "--scenario-contains") options.scenario_contains = value("--scenario-contains");
         else if (arg == "--warmups") options.warmups = std::stoi(value("--warmups"));
         else if (arg == "--iterations") options.iterations = std::stoi(value("--iterations"));
         else if (arg == "--device") options.device_override = std::stoi(value("--device"));
         else if (arg == "--limit-captures") options.capture_limit = std::stoi(value("--limit-captures"));
         else if (arg == "--help") {
             std::cout << "qsa_qwen4_capture_bench [--capture-dir DIR] [--output CSV] [--kernel reference|tc] "
-                         "[--warmups N] [--iterations N] [--device N] [--limit-captures N]\n";
+                         "[--scenario-contains TEXT] [--warmups N] [--iterations N] [--device N] [--limit-captures N]\n";
             std::exit(0);
         } else {
             throw std::runtime_error("unknown argument: " + arg);
@@ -391,6 +393,16 @@ int main(int argc, char** argv) {
         std::sort(captures.begin(), captures.end());
         if (captures.size() != 280) {
             throw std::runtime_error("expected 280 QSA metadata captures, found " + std::to_string(captures.size()));
+        }
+        if (!options.scenario_contains.empty()) {
+            captures.erase(std::remove_if(captures.begin(), captures.end(), [&](const auto& path) {
+                std::ifstream metadata_file(path);
+                if (!metadata_file) throw std::runtime_error("failed to open capture metadata: " + path.string());
+                std::string metadata_text((std::istreambuf_iterator<char>(metadata_file)), std::istreambuf_iterator<char>());
+                const auto metadata = Value::parse(metadata_text);
+                return metadata.get_string("scenario").find(options.scenario_contains) == std::string::npos;
+            }), captures.end());
+            if (captures.empty()) throw std::runtime_error("scenario filter selected no captures");
         }
         const std::size_t expected_captures = options.capture_limit > 0
             ? std::min(captures.size(), static_cast<std::size_t>(options.capture_limit))
