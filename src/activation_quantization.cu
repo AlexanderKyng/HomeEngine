@@ -3,6 +3,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
@@ -75,6 +77,27 @@ void validate_lease(const BufferLease& lease, int device, std::size_t bytes, con
     if (lease.capacity() < bytes) throw std::invalid_argument(std::string(name) + " lease capacity is too small");
 }
 
+void ensure_sm86_device(int device) {
+    constexpr int kMaxCachedDevices = 32;
+    static std::array<std::atomic<int>, kMaxCachedDevices> sm86_cache{};
+    if (device >= 0 && device < kMaxCachedDevices) {
+        const int cached = sm86_cache[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+        if (cached == 1) return;
+        if (cached == -1) {
+            throw std::invalid_argument("BF16-to-INT8 activation quantization requires SM86");
+        }
+    }
+    cudaDeviceProp properties{};
+    check_cuda(cudaGetDeviceProperties(&properties, device), "cudaGetDeviceProperties");
+    const bool is_sm86 = (properties.major == 8 && properties.minor == 6);
+    if (device >= 0 && device < kMaxCachedDevices) {
+        sm86_cache[static_cast<std::size_t>(device)].store(is_sm86 ? 1 : -1, std::memory_order_release);
+    }
+    if (!is_sm86) {
+        throw std::invalid_argument("BF16-to-INT8 activation quantization requires SM86");
+    }
+}
+
 }  // namespace
 
 void quantize_bf16_to_int8(BufferLease& input_bf16,
@@ -115,12 +138,7 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
     }
     validate_lease(output_int8, device, elements * sizeof(signed char), "INT8 output");
     validate_lease(row_scales, device, rows * sizeof(float), "row scales");
-
-    cudaDeviceProp properties{};
-    check_cuda(cudaGetDeviceProperties(&properties, device), "cudaGetDeviceProperties");
-    if (properties.major != 8 || properties.minor != 6) {
-        throw std::invalid_argument("BF16-to-INT8 activation quantization requires SM86");
-    }
+    ensure_sm86_device(device);
 
     input_bf16.wait_for_uses_on(stream);
     output_int8.wait_for_uses_on(stream);
@@ -133,6 +151,26 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
     input_bf16.record_use(stream);
     output_int8.record_use(stream);
     row_scales.record_use(stream);
+}
+
+void quantize_bf16_to_int8_raw(const void* input_bf16,
+                               signed char* output_int8,
+                               float* row_scales,
+                               int m,
+                               int k,
+                               cudaStream_t stream) {
+    if (m <= 0 || k <= 0) {
+        throw std::invalid_argument("activation dimensions M and K must be positive");
+    }
+    if (!input_bf16 || !output_int8 || !row_scales) {
+        throw std::invalid_argument("quantize_bf16_to_int8_raw requires non-null pointers");
+    }
+    quantize_rows_kernel<<<m, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input_bf16),
+        output_int8,
+        row_scales,
+        k);
+    check_cuda(cudaGetLastError(), "launch BF16-to-INT8 activation quantization");
 }
 
 }  // namespace homeengine::cuda

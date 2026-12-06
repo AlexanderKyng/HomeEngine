@@ -6,20 +6,18 @@ namespace homeengine::looped {
 
 MultiLayerLoopRange::MultiLayerLoopRange(MultiLayerConfig config, bool resident)
     : config_(std::move(config)),
-      resident_(resident),
-      io_pool_(config_.device_id,
-               [&] {
-                   const std::size_t max_m = static_cast<std::size_t>(config_.max_batch_size) *
-                                             static_cast<std::size_t>(config_.effective_max_forward_seq_len());
-                   const std::size_t buf = max_m * static_cast<std::size_t>(config_.hc_count) *
-                                           static_cast<std::size_t>(config_.hidden_size) * sizeof(std::uint16_t);
-                   return std::vector<std::size_t>{buf, buf};
-               }()) {
-    const std::int64_t max_m = static_cast<std::int64_t>(config_.max_batch_size) *
-                               static_cast<std::int64_t>(config_.effective_max_forward_seq_len());
-    const std::int64_t hc_dim = static_cast<std::int64_t>(config_.hc_count) * config_.hidden_size;
-    io_a_ = cuda::DeviceTensor::allocate(io_pool_, safetensors::DType::BF16, {max_m, hc_dim});
-    io_b_ = cuda::DeviceTensor::allocate(io_pool_, safetensors::DType::BF16, {max_m, hc_dim});
+      resident_(resident) {
+    if (config_.num_layers > 1 && !config_.shared_exec_ctx) {
+        const std::size_t max_m_sz = static_cast<std::size_t>(config_.max_batch_size) *
+                                     static_cast<std::size_t>(config_.effective_max_forward_seq_len());
+        const std::size_t buf = max_m_sz * static_cast<std::size_t>(config_.hc_count) *
+                                static_cast<std::size_t>(config_.hidden_size) * sizeof(std::uint16_t);
+        io_pool_.emplace(config_.device_id, std::vector<std::size_t>{buf, buf});
+        const std::int64_t max_m = static_cast<std::int64_t>(max_m_sz);
+        const std::int64_t hc_dim = static_cast<std::int64_t>(config_.hc_count) * config_.hidden_size;
+        io_a_ = cuda::DeviceTensor::allocate(*io_pool_, safetensors::DType::BF16, {max_m, hc_dim});
+        io_b_ = cuda::DeviceTensor::allocate(*io_pool_, safetensors::DType::BF16, {max_m, hc_dim});
+    }
     layers_.reserve(static_cast<std::size_t>(config_.num_layers));
     for (int offset = 0; offset < config_.num_layers; ++offset) {
         MultiLayerConfig layer_cfg = config_;
@@ -81,9 +79,11 @@ void MultiLayerLoopRange::forward(int state_id,
     const int n = static_cast<int>(layers_.size());
     const void* current = input_hyper_bf16;
     for (int i = 0; i < n; ++i) {
+        void* ping_ptr = config_.shared_exec_ctx ? config_.shared_exec_ctx->ping_data() : io_a_.data();
+        void* pong_ptr = config_.shared_exec_ctx ? config_.shared_exec_ctx->pong_data() : io_b_.data();
         void* destination = (i + 1 == n)
             ? output_hyper_bf16
-            : (i % 2 == 0 ? io_a_.data() : io_b_.data());
+            : (i % 2 == 0 ? ping_ptr : pong_ptr);
         auto& layer = *layers_[static_cast<std::size_t>(i)];
         // Resident ranges keep their weights loaded (load() early-outs); only
         // streaming ranges pay load/release per layer, and only one layer of a

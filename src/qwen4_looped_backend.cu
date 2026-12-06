@@ -969,19 +969,19 @@ public:
             static_cast<std::size_t>(max_m) * hidden * 2,                   // embed out
             static_cast<std::size_t>(max_m) * hc_dim * 2,                   // hyper in
             static_cast<std::size_t>(max_m) * hc_dim * 2,                   // hyper out
-            static_cast<std::size_t>(max_m) * hc_dim * 2,                   // final normed
-            static_cast<std::size_t>(max_m) * hc_dim * 2,                   // ple_proj_in (f16)
-            static_cast<std::size_t>(max_m) * hc_lowrank * 2,               // final down out (f16)
-            static_cast<std::size_t>(max_m) * hc_lowrank * 2,               // final down act (bf16)
-            static_cast<std::size_t>(max_m) * hc_dim * 2,                   // final up out (f16)
-            static_cast<std::size_t>(max_m) * hc_dim * 2,                   // final up out (bf16)
-            static_cast<std::size_t>(max_m) * hidden * 2,                   // collapsed
-            static_cast<std::size_t>(max_m) * vocab_ * 2,                   // logits bf16
-            static_cast<std::size_t>(max_m) * hidden * 2,                   // head hadamard
-            static_cast<std::size_t>(max_m) * hidden,                       // head act i8
-            static_cast<std::size_t>(max_m) * sizeof(float),                // head act scales
-            static_cast<std::size_t>(max_m) * vocab_ * sizeof(std::int32_t),  // head accum
-            64ull * mib,                                                    // w8a8 workspace
+            static_cast<std::size_t>(hc_dim) * 2,                           // final normed (m=1)
+            static_cast<std::size_t>(hc_dim) * 2,                           // proj_in (f16, m=1)
+            static_cast<std::size_t>(hc_lowrank) * 2,                       // final down out (f16, m=1)
+            static_cast<std::size_t>(hc_lowrank) * 2,                       // final down act (bf16, m=1)
+            static_cast<std::size_t>(hc_dim) * 2,                           // final up out (f16, m=1)
+            static_cast<std::size_t>(hc_dim) * 2,                           // final up out (bf16, m=1)
+            static_cast<std::size_t>(hidden) * 2,                           // collapsed (m=1)
+            static_cast<std::size_t>(vocab_) * 2,                           // logits bf16 (m=1)
+            static_cast<std::size_t>(hidden) * 2,                           // head hadamard (m=1)
+            static_cast<std::size_t>(hidden),                               // head act i8 (m=1)
+            sizeof(float),                                                  // head act scales (m=1)
+            static_cast<std::size_t>(vocab_) * sizeof(std::int32_t),        // head accum (m=1)
+            32ull * mib,                                                    // w8a8 workspace
             static_cast<std::size_t>(vocab_) * hidden,                      // lm_head prepared i8
             static_cast<std::size_t>(vocab_) * sizeof(float),               // lm_head scales
             static_cast<std::size_t>(hidden) * 2,                           // lm_head suh
@@ -1022,19 +1022,20 @@ public:
         embed_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hidden});
         hyper_in_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
         hyper_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
-        final_normed_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
-        proj_in_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m, hc_dim});
-        down_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m, hc_lowrank});
-        down_act_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_lowrank});
-        up_out_f16_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m, hc_dim});
-        up_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
-        collapsed_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hidden});
-        logits_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, vocab_});
-        head_had_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hidden});
-        head_act_i8_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::I8, {max_m, hidden});
-        head_scales_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_m});
-        head_accum_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {max_m, vocab_});
-        head_ws_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::U8, {64ull * mib});
+        final_normed_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {1, hc_dim});
+        proj_in_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {1, hc_dim});
+        down_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {1, hc_lowrank});
+        down_act_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {1, hc_lowrank});
+        up_out_f16_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {1, hc_dim});
+        up_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {1, hc_dim});
+        collapsed_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {1, hidden});
+        logits_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {1, vocab_});
+        head_had_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {1, hidden});
+        head_act_i8_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::I8, {1, hidden});
+        head_scales_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {1});
+        head_accum_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {1, vocab_});
+        head_ws_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::U8, {32ull * mib});
+        head_logits_host_.reserve(static_cast<std::size_t>(vocab_) * sizeof(std::uint16_t));
         gemm_ = std::make_unique<cuda::CublasBf16Gemm>(cfg_.devices[0], 32ull * mib);
         head_gemm_ = std::make_unique<cuda::W8A8Gemm>(head_ws_.lease());
 
@@ -1048,9 +1049,10 @@ public:
         base.max_batch_size = 1;
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
-        // Each session owns at most max_passes core states per layer. Match the
-        // preallocated pools to that bound instead of reserving an unused slot.
-        base.max_state_slots = loop.max_passes * std::max(1, cfg_.max_sessions);
+        const int max_sessions = std::max(1, cfg_.max_sessions);
+        const int effective_passes = std::clamp(
+            (cfg_.loop_passes > 0) ? cfg_.loop_passes : loop.num_passes, 1, loop.max_passes);
+        base.max_state_slots = effective_passes * max_sessions;
         base.hidden_size = info.hidden_size;
         base.hc_count = info.hc_count;
         base.hc_lowrank = info.hc_lowrank;
@@ -1076,12 +1078,20 @@ public:
         base.shared_expert_intermediate_size = info.shared_expert_intermediate_size;
         base.full_attention_period = info.full_attention_interval;
 
-        // All ranges are resident: each layer owns a private weight pool
-        // (~0.81 GiB EXL3 each, ~32 GiB total across both GPUs) and is loaded
-        // once at startup, so loop passes and decode steps pay no weight-load
-        // cost. This fits 2x24 GiB only with the reduced prefill chunk and
-        // context cap below (per-layer scratch scales with prefill_chunk,
-        // QSA state with max_seq_len).
+        for (int rank = 0; rank < 2; ++rank) {
+            if (rank == 1 && cfg_.devices[1] == cfg_.devices[0]) {
+                shared_exec_ctxs_[1] = shared_exec_ctxs_[0];
+            } else {
+                MultiLayerConfig ctx_cfg = base;
+                ctx_cfg.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
+                shared_exec_ctxs_[static_cast<std::size_t>(rank)] =
+                    runtime::create_shared_layer_execution_context(ctx_cfg);
+            }
+        }
+
+        // All ranges are resident: each layer owns a private weight pool and
+        // its persistent per-pass state slots while sharing one per-device
+        // transient execution context across all layers on that GPU.
         LoopedQwen4Tp2Config tcfg;
         tcfg.loop = loop;
         tcfg.requested_passes = cfg_.loop_passes;
@@ -1090,9 +1100,13 @@ public:
         tcfg.split_layer = cfg_.split_layer;
         tcfg.max_tokens = max_m;
         const int ple_eos_id = read_ple_eos_id(probe.resolved_dir, 248044);
-        tcfg.range_factory = [&, base, ple_eos_id](int rank, int start, int count) -> std::unique_ptr<ILoopRange> {
+        tcfg.range_factory = [&, base, ple_eos_id, max_sessions, effective_passes](
+                                 int rank, int start, int count) -> std::unique_ptr<ILoopRange> {
             MultiLayerConfig rc = base;
             rc.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
+            rc.shared_exec_ctx = shared_exec_ctxs_[static_cast<std::size_t>(rank)];
+            const bool is_core = (start >= loop.core_start && start < loop.core_end);
+            rc.max_state_slots = is_core ? (effective_passes * max_sessions) : max_sessions;
             if (cfg_.enable_ple && info.has_ple && rank == 0 && start == 0 && count >= 2) {
                 MultiLayerConfig c0 = rc;
                 c0.start_layer = 0;
@@ -1110,7 +1124,7 @@ public:
                     info.rms_norm_eps, max_m);
                 auto wrapped = std::make_unique<PlePreludeRange>(
                     std::move(layer0), std::move(rest), std::move(ple),
-                    cfg_.devices[0], max_m, hc_dim, base.max_state_slots, count);
+                    cfg_.devices[0], max_m, hc_dim, rc.max_state_slots, count);
                 ple_prelude_ = wrapped.get();
                 return wrapped;
             }
@@ -1209,18 +1223,26 @@ public:
                 cuda::hc_mix_streams_bf16(up_out_.data(), final_normed_.data(), collapsed_.data(), 1, hc, hidden, stream);
                 cuda::exl3_w8a8_input_transform_bf16(collapsed_.data(), lm_head_.suh.data(), head_had_.data(), 1, hidden,
                                                      stream);
-                cuda::w8a8_linear_prepared(*head_gemm_, head_had_.lease(), head_act_i8_.lease(), head_scales_.lease(),
-                                           lm_head_.w8a8_prepared_i8.lease(), lm_head_.w8a8_scale_f32.lease(),
-                                           head_accum_.lease(), logits_.lease(), 1, vocab_, hidden, stream);
+                cuda::w8a8_linear_prepared_raw(*head_gemm_,
+                                               head_had_.data(),
+                                               head_act_i8_.data_as<signed char>(),
+                                               head_scales_.data_as<float>(),
+                                               lm_head_.w8a8_prepared_i8.data(),
+                                               lm_head_.w8a8_scale_f32.data_as<const float>(),
+                                               head_accum_.data_as<std::int32_t>(),
+                                               logits_.data(),
+                                               1, vocab_, hidden, stream);
                 cuda::exl3_w8a8_output_transform_bf16(logits_.data(), lm_head_.svh.data(), logits_.data(), 1, vocab_,
                                                       stream);
                 last_logits.assign(static_cast<std::size_t>(vocab_), 0.0f);
                 {
-                    std::vector<std::uint16_t> raw(static_cast<std::size_t>(vocab_));
-                    cuda_check(cudaMemcpyAsync(raw.data(), logits_.data(), raw.size() * 2, cudaMemcpyDeviceToHost, stream),
+                    const std::size_t logits_bytes = static_cast<std::size_t>(vocab_) * sizeof(std::uint16_t);
+                    cuda_check(cudaMemcpyAsync(head_logits_host_.data(), logits_.data(), logits_bytes,
+                                               cudaMemcpyDeviceToHost, stream),
                                "d2h logits");
                     cuda_check(cudaStreamSynchronize(stream), "sync logits");
-                    for (std::size_t i = 0; i < raw.size(); ++i) {
+                    const auto* raw = head_logits_host_.as<const std::uint16_t>();
+                    for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_); ++i) {
                         std::uint32_t bits = static_cast<std::uint32_t>(raw[i]) << 16;
                         float f;
                         std::memcpy(&f, &bits, 4);
@@ -1238,6 +1260,8 @@ private:
     std::shared_ptr<LoopedQwen4Adapter> adapter_;
     std::shared_ptr<CheckpointStore> store_;
     std::optional<cuda::DeviceBufferPool> pool_;
+    std::array<std::shared_ptr<runtime::SharedLayerExecutionContext>, 2> shared_exec_ctxs_;
+    cuda::PinnedHostBuffer head_logits_host_;
     PlePreludeRange* ple_prelude_ = nullptr;
     std::unique_ptr<LoopedQwen4Tp2Executor> executor_;
     int vocab_ = 248320;

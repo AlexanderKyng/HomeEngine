@@ -26,4 +26,13 @@ void quantize_bf16_to_int8(BufferLease& input_bf16,
                            int k,
                            cudaStream_t stream);
 
+// Raw-pointer fast path for persistently owned single-stream buffers.
+// Avoids BufferLease event waits/records and per-call device property queries.
+void quantize_bf16_to_int8_raw(const void* input_bf16,
+                               signed char* output_int8,
+                               float* row_scales,
+                               int m,
+                               int k,
+                               cudaStream_t stream);
+
 }  // namespace homeengine::cuda

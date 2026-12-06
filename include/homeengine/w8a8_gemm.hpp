@@ -71,6 +71,17 @@ public:
                          int k,
                          cudaStream_t stream);
 
+    // Raw-pointer prepared matmul on the GEMM device stream. Skips BufferLease
+    // event waits/records so single-stream persistently owned scratch avoids
+    // per-projection cudaEventRecord overhead and captures cleanly into graphs.
+    void matmul_prepared_raw(const void* a_i8,
+                             const void* prepared_b_i8,
+                             void* c_i32,
+                             int m,
+                             int n,
+                             int k,
+                             cudaStream_t stream);
+
     // Enqueues the prepared INT8 GEMM followed by the FP32-scaled BF16
     // dequantization epilogue on the same stream. c_int32 and output_bf16 are
     // separate pooled leases.
@@ -117,5 +128,14 @@ void dequantize_int32_to_bf16(BufferLease& accumulators,
                               int m,
                               int n,
                               cudaStream_t stream);
+
+// Raw-pointer epilogue for persistently owned single-stream buffers.
+void dequantize_int32_to_bf16_raw(const std::int32_t* accumulators,
+                                  const float* activation_scales,
+                                  const float* weight_scales,
+                                  void* output_bf16,
+                                  int m,
+                                  int n,
+                                  cudaStream_t stream);
 
 }  // namespace homeengine::cuda

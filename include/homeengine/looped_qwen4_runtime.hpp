@@ -15,6 +15,7 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace homeengine::looped {
@@ -70,7 +71,7 @@ private:
     // One 1-layer context per layer in the range; all share config_.shared_weight_pool.
     std::vector<std::unique_ptr<Qwen38FlashNextMultiLayer>> layers_;
     // Ping-pong hyper buffers for intermediate layers (first reads input, last writes output).
-    cuda::DeviceBufferPool io_pool_;
+    std::optional<cuda::DeviceBufferPool> io_pool_;
     cuda::DeviceTensor io_a_;
     cuda::DeviceTensor io_b_;
     std::vector<std::unique_ptr<RangeState>> states_;
