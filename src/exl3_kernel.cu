@@ -2691,7 +2691,7 @@ void exl3_w8a8_moe_imma_kernel(
     const std::int8_t* b = proj->weights_nk_i8 + static_cast<std::size_t>(n_tile * 32) * k;
     constexpr int kWmmaTileElements = 16 * 16;
     constexpr int kWarpsPerBlock = 4;
-    constexpr int kSharedKChunk = 64;
+    constexpr int kSharedKChunk = 128;
     constexpr int kSharedATileElements = 16 * kSharedKChunk;
     const int warp_id = static_cast<int>(threadIdx.x) / warpSize;
     const int lane_id = static_cast<int>(threadIdx.x) % warpSize;
@@ -3639,7 +3639,7 @@ void exl3_w8a8_moe_forward(const void* input_bf16,
 
         const dim3 gemm_grid(static_cast<unsigned int>(n / 32),
                              static_cast<unsigned int>(max_tiles));
-        constexpr int kSharedKChunk = 64;
+        constexpr int kSharedKChunk = 128;
         constexpr int kWarpsPerBlock = 4;
         exl3_w8a8_moe_imma_kernel<<<gemm_grid, 128,
                                     static_cast<std::size_t>(kWarpsPerBlock * 16 * kSharedKChunk), stream>>>(
