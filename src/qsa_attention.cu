@@ -3,15 +3,255 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
 
 namespace homeengine::runtime {
 namespace {
 
 constexpr int kMaxQsaSelected = 2051;
+
+#if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
+thread_local int g_qsa_phase0_pass = -1;
+std::atomic<std::uint64_t> g_qsa_phase0_call{0};
+
+int env_int(const char* name, int fallback) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') {
+        return fallback;
+    }
+    std::size_t consumed = 0;
+    const int value = std::stoi(raw, &consumed);
+    if (raw[consumed] != '\0') {
+        throw std::invalid_argument(std::string("invalid integer in ") + name);
+    }
+    return value;
+}
+
+std::string json_string(const std::string& value) {
+    std::ostringstream escaped;
+    escaped << '"';
+    for (const unsigned char ch : value) {
+        switch (ch) {
+        case '"': escaped << "\\\""; break;
+        case '\\': escaped << "\\\\"; break;
+        case '\b': escaped << "\\b"; break;
+        case '\f': escaped << "\\f"; break;
+        case '\n': escaped << "\\n"; break;
+        case '\r': escaped << "\\r"; break;
+        case '\t': escaped << "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                escaped << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                        << static_cast<int>(ch) << std::dec;
+            } else {
+                escaped << static_cast<char>(ch);
+            }
+        }
+    }
+    escaped << '"';
+    return escaped.str();
+}
+
+template <typename T>
+std::vector<T> copy_device_values(const T* device_ptr, std::size_t count, const char* label) {
+    std::vector<T> values(count);
+    if (count != 0) {
+        cuda::cuda_check(cudaMemcpy(values.data(), device_ptr, count * sizeof(T), cudaMemcpyDeviceToHost),
+                         label);
+    }
+    return values;
+}
+
+template <typename T>
+void write_capture_array(std::ofstream& payload,
+                         std::ofstream& metadata,
+                         const char* name,
+                         const char* dtype,
+                         const std::vector<std::size_t>& shape,
+                         const std::vector<T>& values,
+                         std::uint64_t& offset,
+                         bool final) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    const auto bytes = static_cast<std::uint64_t>(values.size() * sizeof(T));
+    if (bytes != 0) {
+        payload.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(bytes));
+    }
+    metadata << "    " << json_string(name) << ": {\"offset\": " << offset << ", \"dtype\": "
+             << json_string(dtype) << ", \"shape\": [";
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        if (i != 0) metadata << ", ";
+        metadata << shape[i];
+    }
+    metadata << "]}" << (final ? "\n" : ",\n");
+    offset += bytes;
+}
+
+void capture_qsa_phase0(const void* q_bf16,
+                        const void* gate_bf16,
+                        const void* k_cache_bf16,
+                        const void* v_cache_bf16,
+                        const std::int32_t* selected_indices_i32,
+                        const std::int32_t* selected_counts_i32,
+                        const void* attn_out_bf16,
+                        int batch_size,
+                        int seq_len,
+                        int max_seq_len,
+                        int max_selected,
+                        int num_q_heads,
+                        int num_kv_heads,
+                        int head_dim,
+                        int past_len,
+                        int layer_idx,
+                        cudaStream_t stream) {
+    const char* directory_env = std::getenv("QSA_PHASE0_CAPTURE_DIR");
+    if (directory_env == nullptr || *directory_env == '\0') {
+        return;
+    }
+    const int context_tokens = past_len + seq_len;
+    const int min_cache_len = env_int("QSA_PHASE0_MIN_CACHE_LEN", 0);
+    const int decode_every = env_int("QSA_PHASE0_DECODE_EVERY", 1);
+    const char* mode_filter = std::getenv("QSA_PHASE0_CAPTURE_MODE");
+    if (min_cache_len < 0 || decode_every < 1) {
+        throw std::invalid_argument("QSA phase-0 capture filters must be nonnegative and decode interval positive");
+    }
+    if (mode_filter != nullptr && std::string(mode_filter) != "all" &&
+        std::string(mode_filter) != "prefill" && std::string(mode_filter) != "decode") {
+        throw std::invalid_argument("QSA_PHASE0_CAPTURE_MODE must be all, prefill, or decode");
+    }
+    if (mode_filter != nullptr && std::string(mode_filter) != "all" &&
+        ((seq_len == 1) != (std::string(mode_filter) == "decode"))) {
+        return;
+    }
+    if (context_tokens < min_cache_len || (seq_len == 1 && past_len % decode_every != 0)) {
+        return;
+    }
+
+    cuda::cuda_check(cudaStreamSynchronize(stream), "QSA phase-0 capture stream sync");
+    int device = -1;
+    cuda::cuda_check(cudaGetDevice(&device), "QSA phase-0 capture device query");
+    const auto call = g_qsa_phase0_call.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t rows = static_cast<std::size_t>(batch_size) * seq_len;
+    const std::size_t q_width = static_cast<std::size_t>(num_q_heads) * head_dim;
+    const std::size_t cache_width = static_cast<std::size_t>(num_kv_heads) * head_dim;
+    auto q = copy_device_values(static_cast<const std::uint16_t*>(q_bf16), rows * q_width,
+                                "QSA phase-0 copy Q");
+    auto gate = copy_device_values(static_cast<const std::uint16_t*>(gate_bf16), rows * q_width,
+                                   "QSA phase-0 copy gate");
+    auto output = copy_device_values(static_cast<const std::uint16_t*>(attn_out_bf16), rows * q_width,
+                                     "QSA phase-0 copy output");
+    auto selected = copy_device_values(selected_indices_i32, rows * static_cast<std::size_t>(max_selected),
+                                       "QSA phase-0 copy selected indices");
+    auto counts = copy_device_values(selected_counts_i32, rows, "QSA phase-0 copy selected counts");
+
+    std::vector<std::int32_t> cache_positions;
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto count = counts[row];
+        if (count < 0 || count > max_selected) {
+            throw std::runtime_error("QSA phase-0 capture saw selected_count outside configured bounds");
+        }
+        for (int i = 0; i < count; ++i) {
+            const auto position = selected[row * static_cast<std::size_t>(max_selected) + i];
+            if (position < 0 || position >= context_tokens) {
+                throw std::runtime_error("QSA phase-0 capture saw selected index outside the current cache");
+            }
+            cache_positions.push_back(position);
+        }
+    }
+    std::sort(cache_positions.begin(), cache_positions.end());
+    cache_positions.erase(std::unique(cache_positions.begin(), cache_positions.end()), cache_positions.end());
+
+    std::vector<std::uint16_t> k_cache(rows == 0 ? 0 :
+        static_cast<std::size_t>(batch_size) * cache_positions.size() * cache_width);
+    std::vector<std::uint16_t> v_cache(k_cache.size());
+    const auto full_cache_count = static_cast<std::size_t>(context_tokens) * cache_width;
+    for (int batch = 0; batch < batch_size; ++batch) {
+        const auto* batch_k = static_cast<const std::uint16_t*>(k_cache_bf16) +
+            static_cast<std::size_t>(batch) * max_seq_len * cache_width;
+        const auto* batch_v = static_cast<const std::uint16_t*>(v_cache_bf16) +
+            static_cast<std::size_t>(batch) * max_seq_len * cache_width;
+        auto full_k = copy_device_values(batch_k, full_cache_count, "QSA phase-0 copy K cache");
+        auto full_v = copy_device_values(batch_v, full_cache_count, "QSA phase-0 copy V cache");
+        for (std::size_t slot = 0; slot < cache_positions.size(); ++slot) {
+            const auto source = static_cast<std::size_t>(cache_positions[slot]) * cache_width;
+            const auto target = (static_cast<std::size_t>(batch) * cache_positions.size() + slot) * cache_width;
+            std::copy_n(full_k.begin() + static_cast<std::ptrdiff_t>(source), cache_width,
+                        k_cache.begin() + static_cast<std::ptrdiff_t>(target));
+            std::copy_n(full_v.begin() + static_cast<std::ptrdiff_t>(source), cache_width,
+                        v_cache.begin() + static_cast<std::ptrdiff_t>(target));
+        }
+    }
+
+    const std::filesystem::path directory(directory_env);
+    std::filesystem::create_directories(directory);
+    const char* scenario_env = std::getenv("QSA_PHASE0_SCENARIO");
+    const char* run_env = std::getenv("QSA_PHASE0_RUN_ID");
+    const std::string scenario = scenario_env != nullptr ? scenario_env : (run_env != nullptr ? run_env : "unspecified");
+    const std::string run_id = run_env != nullptr ? run_env : "unspecified";
+    const char* mode = seq_len == 1 ? "decode" : "prefill";
+    std::ostringstream stem;
+    stem << "device" << device << "_call" << call << "_layer" << layer_idx
+         << "_pass" << g_qsa_phase0_pass << "_" << mode << "_ctx" << context_tokens;
+    std::ofstream payload(directory / (stem.str() + ".bin"), std::ios::binary);
+    std::ofstream metadata(directory / (stem.str() + ".json"));
+    if (!payload || !metadata) {
+        throw std::runtime_error("cannot create QSA phase-0 capture files under " + directory.string());
+    }
+    metadata << "{\n  \"format\": \"homeengine-qsa-phase0-v1\",\n"
+             << "  \"device\": " << device << ",\n  \"call\": " << call
+             << ",\n  \"layer\": " << layer_idx << ",\n  \"pass\": " << g_qsa_phase0_pass
+             << ",\n  \"mode\": " << json_string(mode)
+             << ",\n  \"scenario\": " << json_string(scenario)
+             << ",\n  \"run_id\": " << json_string(run_id)
+             << ",\n  \"context_tokens\": " << context_tokens
+             << ",\n  \"batch_size\": " << batch_size << ",\n  \"seq_len\": " << seq_len
+             << ",\n  \"cache_len\": " << context_tokens
+             << ",\n  \"cache_positions\": [";
+    for (std::size_t i = 0; i < cache_positions.size(); ++i) {
+        if (i != 0) metadata << ", ";
+        metadata << cache_positions[i];
+    }
+    metadata << "],\n  \"max_selected\": " << max_selected
+             << ",\n  \"num_q_heads\": " << num_q_heads
+             << ",\n  \"num_kv_heads\": " << num_kv_heads
+             << ",\n  \"head_dim\": " << head_dim << ",\n  \"arrays\": {\n";
+    std::uint64_t offset = 0;
+    write_capture_array(payload, metadata, "q", "bf16", {rows, static_cast<std::size_t>(num_q_heads),
+                        static_cast<std::size_t>(head_dim)}, q, offset, false);
+    write_capture_array(payload, metadata, "gate", "bf16", {rows, static_cast<std::size_t>(num_q_heads),
+                        static_cast<std::size_t>(head_dim)}, gate, offset, false);
+    write_capture_array(payload, metadata, "selected_indices", "i32", {rows, static_cast<std::size_t>(max_selected)},
+                        selected, offset, false);
+    write_capture_array(payload, metadata, "selected_counts", "i32", {rows}, counts, offset, false);
+    write_capture_array(payload, metadata, "k_cache", "bf16", {static_cast<std::size_t>(batch_size),
+                        cache_positions.size(), static_cast<std::size_t>(num_kv_heads),
+                        static_cast<std::size_t>(head_dim)}, k_cache, offset, false);
+    write_capture_array(payload, metadata, "v_cache", "bf16", {static_cast<std::size_t>(batch_size),
+                        cache_positions.size(), static_cast<std::size_t>(num_kv_heads),
+                        static_cast<std::size_t>(head_dim)}, v_cache, offset, false);
+    write_capture_array(payload, metadata, "output", "bf16", {rows, static_cast<std::size_t>(num_q_heads),
+                        static_cast<std::size_t>(head_dim)}, output, offset, true);
+    metadata << "  }\n}\n";
+    if (!payload || !metadata) {
+        throw std::runtime_error("failed while writing QSA phase-0 capture files");
+    }
+    std::fprintf(stderr, "QSA phase-0 capture: %s (%zu selected cache slots)\n",
+                 (directory / (stem.str() + ".json")).c_str(), cache_positions.size());
+}
+#endif
 
 template <int kBlockThreads>
 __device__ __forceinline__ float block_sum(float val, float* sh_reduce) {
@@ -1037,6 +1277,12 @@ void dense_causal_gqa_splitkv_reduce_kernel(
 
 }  // namespace
 
+#if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
+void qsa_phase0_set_pass(int pass_index) noexcept {
+    g_qsa_phase0_pass = pass_index;
+}
+#endif
+
 void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
                              int batch,
                              int max_seq,
@@ -1505,6 +1751,8 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    int num_q_heads,
                                    int num_kv_heads,
                                    int head_dim,
+                                   int past_len,
+                                   int layer_idx,
                                    cudaStream_t stream) {
     if (head_dim != 256 || max_selected > kMaxQsaSelected) {
         throw std::invalid_argument(
@@ -1531,6 +1779,16 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
         num_kv_heads,
         head_dim);
     cuda::cuda_check(cudaGetLastError(), "qsa_sparse_gqa_forward_kernel");
+#if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
+    try {
+        capture_qsa_phase0(q_bf16, gate_bf16, k_cache_bf16, v_cache_bf16,
+                           selected_indices_i32, selected_counts_i32, attn_out_bf16,
+                           batch_size, seq_len, max_seq_len, max_selected,
+                           num_q_heads, num_kv_heads, head_dim, past_len, layer_idx, stream);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "QSA phase-0 capture failed: %s\n", error.what());
+    }
+#endif
 }
 
 void launch_dense_causal_gqa_forward(const void* q_bf16,

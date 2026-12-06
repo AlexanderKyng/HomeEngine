@@ -3915,6 +3915,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         local_q_heads,
         local_kv_heads,
         config_.attn.head_dim,
+        past_len,
+        config_.layer_idx,
         stream);
 
     state.current_seq_len = total_kv_len;

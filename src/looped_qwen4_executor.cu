@@ -1,4 +1,5 @@
 #include "homeengine/looped_qwen4_executor.hpp"
+#include "homeengine/qsa_attention.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -173,6 +174,7 @@ void LoopedQwen4Executor::forward(const void* input_hyper_bf16,
     const float eps = 1e-6f;
 
     // Prelude runs once per token; its output is the loop anchor.
+    runtime::qsa_phase0_set_pass(-1);
     prelude_->forward(state.prelude_state, input_hyper_bf16, scratch_anchor_, batch_size, seq_len, stream);
 
     const void* anchor = scratch_anchor_;
@@ -182,6 +184,7 @@ void LoopedQwen4Executor::forward(const void* input_hyper_bf16,
     void* buf_b = scratch_x2_;
 
     for (int p = 0; p < passes; ++p) {
+        runtime::qsa_phase0_set_pass(p);
         const void* cur = anchor;
         if (p > 0) {
             kernels::workspace_entry_bf16(*device_weights_, *kernel_ws_, anchor, m_prev, buf_a, rows, p,
@@ -226,6 +229,7 @@ void LoopedQwen4Executor::forward(const void* input_hyper_bf16,
         head_in = scratch_x_;
     }
 
+    runtime::qsa_phase0_set_pass(-1);
     coda_->forward(state.coda_state, head_in, output_hyper_bf16, batch_size, seq_len, stream);
 }
 

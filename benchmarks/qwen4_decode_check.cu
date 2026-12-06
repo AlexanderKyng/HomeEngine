@@ -8,8 +8,11 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <vector>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 using namespace homeengine;
 
@@ -28,9 +31,20 @@ int main(int argc, char** argv) {
     auto backend = server::create_qwen4_looped_backend(cfg);
     const int vocab = backend->vocab_size();
 
+    std::string prompt_text = "Tell me a short joke.";
+    if (const char* prompt_file = std::getenv("QSA_PHASE0_PROMPT_FILE"); prompt_file && *prompt_file) {
+        std::ifstream input(prompt_file);
+        if (!input) {
+            std::fprintf(stderr, "failed to open QSA phase-0 prompt file: %s\n", prompt_file);
+            return 2;
+        }
+        std::ostringstream contents;
+        contents << input.rdbuf();
+        prompt_text = contents.str();
+    }
     json::Value messages = json::Value::array({json::Value::object({
         {"role", json::Value::string("user")},
-        {"content", json::Value::string("Tell me a short joke.")},
+        {"content", json::Value::string(prompt_text)},
     })});
     auto prompt = backend->apply_chat_template(messages, nullptr, true, false, "");
 
@@ -85,6 +99,28 @@ int main(int argc, char** argv) {
     auto argmax = [&](const std::vector<float>& logits) {
         return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
     };
+
+    if (argc > 3 && std::string(argv[3]) == "phase0") {
+        std::vector<std::int32_t> generated;
+        auto session = backend->create_session();
+        auto logits = backend->forward_last_logits(*session, prompt);
+        for (int step = 0; step < steps; ++step) {
+            const auto token = argmax(logits);
+            generated.push_back(token);
+            if (step + 1 < steps) {
+                logits = backend->forward_last_logits(*session, {token});
+            }
+        }
+        backend->destroy_session(*session);
+        std::string ids;
+        for (const auto token : generated) {
+            ids += std::to_string(token) + ",";
+        }
+        std::printf("phase0 passes=%d generated=%d prompt_tokens=%zu ids=%s\n",
+                    passes, steps, prompt.size(), ids.c_str());
+        std::printf("phase0 text: %s\n", backend->decode(generated, true).c_str());
+        return 0;
+    }
 
     // Stateful: prefill then one token per forward.
     std::vector<std::int32_t> gen_stateful;

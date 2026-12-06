@@ -9,6 +9,12 @@
 
 namespace homeengine::runtime {
 
+#if defined(HOMEENGINE_QSA_PHASE0_CAPTURE)
+void qsa_phase0_set_pass(int pass_index) noexcept;
+#else
+inline void qsa_phase0_set_pass(int) noexcept {}
+#endif
+
 enum class RopeType : std::uint8_t {
     Default = 0,
     Yarn = 1,
@@ -270,6 +276,8 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    int num_q_heads,
                                    int num_kv_heads,
                                    int head_dim,
+                                   int past_len,
+                                   int layer_idx,
                                    cudaStream_t stream);
 
 // Executes dense causal GQA over the KV cache up to past_len + seq_len. q_bf16,
