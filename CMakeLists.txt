@@ -173,6 +173,13 @@ add_executable(qsa_sm86_bench
 set_target_properties(qsa_sm86_bench PROPERTIES CUDA_ARCHITECTURES 86)
 target_link_libraries(qsa_sm86_bench PRIVATE CUDA::cudart)
 
+add_executable(qsa_qwen4_capture_bench
+    benchmarks/qsa_qwen4_capture_bench.cu
+)
+target_include_directories(qsa_qwen4_capture_bench PRIVATE include)
+set_target_properties(qsa_qwen4_capture_bench PROPERTIES CUDA_ARCHITECTURES 86)
+target_link_libraries(qsa_qwen4_capture_bench PRIVATE homeengine_runtime CUDA::cudart)
+
 find_package(OpenMP REQUIRED)
 
 set(HOMEENGINE_CPU_MARCH "native" CACHE STRING
