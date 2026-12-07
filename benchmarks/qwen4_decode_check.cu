@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
             }
         }
         for (int step = 0; step < steps; ++step) {
-            if (logits_file) {
+            if (logits_file.is_open()) {
                 logits_file.write(reinterpret_cast<const char*>(logits.data()),
                                   static_cast<std::streamsize>(logits.size() * sizeof(float)));
                 if (!logits_file) {
@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
         std::printf("phase0 passes=%d generated=%d prompt_tokens=%zu forced=%zu ids=%s\n",
                     passes, steps, prompt.size(), forced_ids.size(), ids.c_str());
         std::printf("phase0 text: %s\n", backend->decode(generated, true).c_str());
-        if (logits_file) {
+        if (logits_file.is_open()) {
             logits_file.flush();
             if (!logits_file) {
                 std::fprintf(stderr, "failed while flushing QSA phase-0 logits output\n");
