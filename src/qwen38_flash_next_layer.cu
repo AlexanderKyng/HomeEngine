@@ -1,5 +1,6 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
 #include "homeengine/runtime_profile.hpp"
+#include "homeengine/qsa_k8v8.hpp"
 
 #include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/exl3_kernel.hpp"
@@ -4639,32 +4640,75 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         stream,
         d_past_ptr);
 
-    launch_qsa_sparse_gqa_forward(
-        qs.q_states.data(),
-        qs.gate_states.data(),
-        state.k_cache.data(),
-        state.v_cache.data(),
-        qs.selected_indices.data_as<std::int32_t>(),
-        qs.selected_counts.data_as<std::int32_t>(),
-        qs.attn_out.data(),
-        batch_size,
-        seq_len,
-        config_.max_seq_len,
-        max_selected,
-        local_q_heads,
-        local_kv_heads,
-        config_.attn.head_dim,
-        past_len,
-        config_.layer_idx,
-        stream,
+    if (qsa_k8v8_enabled()) {
+        // HomeAttention-K8V8 Step 1: opt-in INT8 K/V simulation path. The cache is
+        // quantized at write time from the freshly written BF16 positions, then the
+        // sparse GQA runs over the INT8 caches. Default path is untouched while off.
+        if (!state.k8_cache || !state.k8_scales || !state.v8_cache || !state.v8_scales) {
+            throw std::logic_error("K8V8 enabled but INT8 QSA caches are not allocated");
+        }
+        launch_qsa_k8v8_quant_cache(
+            state.k_cache.data(),
+            state.v_cache.data(),
+            state.k8_cache.data(),
+            state.k8_scales.data(),
+            state.v8_cache.data(),
+            state.v8_scales.data(),
+            batch_size,
+            seq_len,
+            past_len,
+            state.max_seq_len,
+            local_kv_heads,
+            config_.attn.head_dim,
+            stream,
+            d_past_ptr);
+        launch_qsa_k8v8_forward(
+            qs.q_states.data(),
+            qs.gate_states.data(),
+            state.k8_cache.data(),
+            state.k8_scales.data(),
+            state.v8_cache.data(),
+            state.v8_scales.data(),
+            qs.selected_indices.data_as<std::int32_t>(),
+            qs.selected_counts.data_as<std::int32_t>(),
+            qs.attn_out.data(),
+            batch_size,
+            seq_len,
+            config_.max_seq_len,
+            max_selected,
+            local_q_heads,
+            local_kv_heads,
+            config_.attn.head_dim,
+            stream,
+            d_past_ptr);
+    } else {
+        launch_qsa_sparse_gqa_forward(
+            qs.q_states.data(),
+            qs.gate_states.data(),
+            state.k_cache.data(),
+            state.v_cache.data(),
+            qs.selected_indices.data_as<std::int32_t>(),
+            qs.selected_counts.data_as<std::int32_t>(),
+            qs.attn_out.data(),
+            batch_size,
+            seq_len,
+            config_.max_seq_len,
+            max_selected,
+            local_q_heads,
+            local_kv_heads,
+            config_.attn.head_dim,
+            past_len,
+            config_.layer_idx,
+            stream,
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
-        qs.qsa_tc_partial_f32.data(),
-        qs.qsa_tc_partial_f32.byte_size(),
+            qs.qsa_tc_partial_f32.data(),
+            qs.qsa_tc_partial_f32.byte_size(),
 #else
-        nullptr,
-        0,
+            nullptr,
+            0,
 #endif
-        d_past_ptr);
+            d_past_ptr);
+    }
 
     state.current_seq_len = total_kv_len;
     if (use_d_past_decode) {

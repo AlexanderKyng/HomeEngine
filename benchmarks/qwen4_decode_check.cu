@@ -113,6 +113,20 @@ int main(int argc, char** argv) {
         return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
     };
 
+    // QSA_FORCED_IDS: comma-separated token ids used to teacher-force a reference
+    // continuation during phase0 (paired logits comparison between attention
+    // variants). Once the list is exhausted, decoding falls back to argmax.
+    std::vector<std::int32_t> forced_ids;
+    if (const char* forced = std::getenv("QSA_FORCED_IDS"); forced && *forced) {
+        std::stringstream ss(forced);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty()) {
+                forced_ids.push_back(std::stoi(item));
+            }
+        }
+    }
+
     if (argc > 3 && std::string(argv[3]) == "phase0") {
         std::vector<std::int32_t> generated;
         auto session = backend->create_session();
@@ -135,7 +149,12 @@ int main(int argc, char** argv) {
                     return 2;
                 }
             }
-            const auto token = argmax(logits);
+            std::int32_t token;
+            if (static_cast<std::size_t>(step) < forced_ids.size()) {
+                token = forced_ids[step];
+            } else {
+                token = argmax(logits);
+            }
             generated.push_back(token);
             if (step + 1 < steps) {
                 logits = backend->forward_last_logits(*session, {token});
@@ -146,8 +165,8 @@ int main(int argc, char** argv) {
         for (const auto token : generated) {
             ids += std::to_string(token) + ",";
         }
-        std::printf("phase0 passes=%d generated=%d prompt_tokens=%zu ids=%s\n",
-                    passes, steps, prompt.size(), ids.c_str());
+        std::printf("phase0 passes=%d generated=%d prompt_tokens=%zu forced=%zu ids=%s\n",
+                    passes, steps, prompt.size(), forced_ids.size(), ids.c_str());
         std::printf("phase0 text: %s\n", backend->decode(generated, true).c_str());
         if (logits_file) {
             logits_file.flush();

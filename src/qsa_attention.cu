@@ -1,4 +1,5 @@
 #include "homeengine/qsa_attention.hpp"
+#include "homeengine/qsa_k8v8.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1895,6 +1896,18 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         pool, safetensors::DType::U8, {batch, max_seq});
     d_past_len = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::I32, {1});
+    if (qsa_k8v8_enabled()) {
+        k8_cache = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::I8,
+            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
+        k8_scales = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F16, {batch, max_seq, cfg.num_key_value_heads, 4});
+        v8_cache = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::I8,
+            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
+        v8_scales = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F16, {batch, max_seq, cfg.num_key_value_heads, 1});
+    }
     reset(nullptr);
 }
 
@@ -1919,6 +1932,12 @@ void QsaLayerState::reset(cudaStream_t stream) {
     zero_buf(pos_sin, "reset qsa pos_sin");
     zero_buf(valid_mask, "reset qsa valid_mask");
     zero_buf(d_past_len, "reset qsa d_past_len");
+    if (k8_cache) {
+        zero_buf(k8_cache, "reset qsa k8_cache");
+        zero_buf(k8_scales, "reset qsa k8_scales");
+        zero_buf(v8_cache, "reset qsa v8_cache");
+        zero_buf(v8_scales, "reset qsa v8_scales");
+    }
     current_seq_len = 0;
     pooled_blocks_count = 0;
     all_valid_history = true;
