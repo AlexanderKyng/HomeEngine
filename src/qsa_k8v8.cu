@@ -91,6 +91,7 @@ void qsa_k8v8_quant_cache_kernel(const __nv_bfloat16* __restrict__ k_cache,
                                  int max_seq_len,
                                  int num_kv_heads,
                                  bool g64,
+                                 bool quant_k,
                                  int sign_seed,
                                  const int* __restrict__ d_past_len) {
     const int kv_head = static_cast<int>(blockIdx.x);
@@ -114,6 +115,8 @@ void qsa_k8v8_quant_cache_kernel(const __nv_bfloat16* __restrict__ k_cache,
     __shared__ float sh_warp_max[8];
 
     // K: post-RoPE BF16 cache -> FP32 rotation -> INT8 + fp16 group scales.
+    // Skipped entirely in the K16-V8 Plan B (K stays BF16/FP16).
+    if (quant_k) {
     sh_x[tid] = __bfloat162float(k_cache[vec_base + tid]);
     __syncthreads();
     k8v8_rotate_qk(sh_x, sh_rot, tid, g64, sign_seed);
@@ -132,6 +135,8 @@ void qsa_k8v8_quant_cache_kernel(const __nv_bfloat16* __restrict__ k_cache,
     {
         const int g = g64 ? (tid >> 6) : 0;
         k8_cache[vec_base + tid] = static_cast<std::int8_t>(k8v8_quantize(sh_rot[tid], sh_scale[g]));
+    }
+    __syncthreads();
     }
 
     // V: raw BF16 cache -> FP32 H256 rotation -> INT8 + one positive fp16 scale.
@@ -168,6 +173,7 @@ void qsa_k8v8_quant_cache_kernel(const __nv_bfloat16* __restrict__ k_cache,
 __global__ __launch_bounds__(256)
 void qsa_k8v8_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
                              const __nv_bfloat16* __restrict__ gate_states,
+                             const __nv_bfloat16* __restrict__ k_cache_bf16,
                              const std::int8_t* __restrict__ k8_cache,
                              const __half* __restrict__ k8_scales,
                              const std::int8_t* __restrict__ v8_cache,
@@ -182,6 +188,7 @@ void qsa_k8v8_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
                              int num_kv_heads,
                              int q_heads_per_kv,
                              bool g64,
+                             bool plan_b,
                              int sign_seed) {
     const int kv_head = static_cast<int>(blockIdx.x);
     const int t = static_cast<int>(blockIdx.y);
@@ -231,26 +238,31 @@ void qsa_k8v8_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
 
     // Rotate Q with the same signed Hadamard as the K cache (FP32), then quantize
     // INT8 with per-group scales. sh_acc is used as rotation staging here and is
-    // re-initialized as the PV accumulator afterwards.
-    for (int h = 0; h < qh; ++h) {
-        k8v8_rotate_qk(sh_q[h], sh_acc[h], tid, g64, sign_seed);
-    }
-    __syncthreads();
-    const int num_groups = g64 ? 4 : 1;
-    for (int idx = tid; idx < qh * num_groups; idx += 256) {
-        const int h = idx / num_groups;
-        const int g = idx % num_groups;
-        float amax = 0.0f;
-        const int group_dim = g64 ? 64 : 256;
-        for (int i = 0; i < group_dim; ++i) {
-            amax = fmaxf(amax, fabsf(sh_acc[h][g * group_dim + i]));
+    // re-initialized as the PV accumulator afterwards. Plan B (K16-V8) keeps Q in
+    // the original basis (K is unquantized) and skips this entirely.
+    if (!plan_b) {
+        for (int h = 0; h < qh; ++h) {
+            k8v8_rotate_qk(sh_q[h], sh_acc[h], tid, g64, sign_seed);
         }
-        sh_qscale[h][g] = amax > 0.0f ? amax / 127.0f : 1.0f;
+        __syncthreads();
+        const int num_groups = g64 ? 4 : 1;
+        for (int idx = tid; idx < qh * num_groups; idx += 256) {
+            const int h = idx / num_groups;
+            const int g = idx % num_groups;
+            float amax = 0.0f;
+            const int group_dim = g64 ? 64 : 256;
+            for (int i = 0; i < group_dim; ++i) {
+                amax = fmaxf(amax, fabsf(sh_acc[h][g * group_dim + i]));
+            }
+            sh_qscale[h][g] = amax > 0.0f ? amax / 127.0f : 1.0f;
+        }
+        __syncthreads();
+        for (int h = 0; h < qh; ++h) {
+            const int g = g64 ? (tid >> 6) : 0;
+            sh_q8[h][tid] = static_cast<std::int8_t>(k8v8_quantize(sh_acc[h][tid], sh_qscale[h][g]));
+        }
     }
-    __syncthreads();
     for (int h = 0; h < qh; ++h) {
-        const int g = g64 ? (tid >> 6) : 0;
-        sh_q8[h][tid] = static_cast<std::int8_t>(k8v8_quantize(sh_acc[h][tid], sh_qscale[h][g]));
         sh_acc[h][tid] = 0.0f;
     }
     if (tid < qh) {
@@ -272,11 +284,35 @@ void qsa_k8v8_forward_kernel(const __nv_bfloat16* __restrict__ q_states,
         const int tile_keys =
             min(kQsaK8V8TileKeys, static_cast<int>(sel_cnt) - tile_base);
 
-        // Phase 1: INT8 QK dots, exact INT32 accumulation, dequantized in FP32.
+        // Phase 1: QK dots. K8V8: exact INT32 over s8 x s8, dequantized in FP32.
+        // Plan B (K16-V8): FP32 dot of the BF16 K cache against FP32 Q (the
+        // Step-2 kernel uses f16x f16->f32-class MMA; FP16 inputs convert
+        // exactly from BF16 here).
         for (int kk = 0; kk < 4; ++kk) {
             const int s = tile_base + kk * 8 + warp;
             if (s >= sel_cnt) break;
             const int key = sh_sel[s];
+            if (plan_b) {
+                const __nv_bfloat16* k_ptr =
+                    k_cache_bf16 + kv_vec_base +
+                    static_cast<std::size_t>(key) * kv_vec_stride;
+                for (int h = 0; h < qh; ++h) {
+                    float p = 0.0f;
+#pragma unroll
+                    for (int dd = 0; dd < 8; ++dd) {
+                        p = fmaf(sh_q[h][lane * 8 + dd],
+                                 __bfloat162float(k_ptr[lane * 8 + dd]), p);
+                    }
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        p += __shfl_xor_sync(0xffffffffu, p, offset);
+                    }
+                    if (lane == 0) {
+                        sh_logit[h][kk * 8 + warp] = p * score_scale;
+                    }
+                }
+                continue;
+            }
             const std::int8_t* k_ptr =
                 k8_cache + kv_vec_base + static_cast<std::size_t>(key) * kv_vec_stride;
             const __half* k_sc = k8_scales +
@@ -453,14 +489,12 @@ void launch_qsa_k8v8_quant_cache(const void* k_cache_bf16,
           static_cast<std::int64_t>(past_len) + seq_len > max_seq_len))) {
         throw std::invalid_argument("qsa_k8v8_quant_cache requires valid buffers and geometry");
     }
-    if (qsa_k8v8_variant() == QsaK8V8Variant::kK16V8) {
-        throw std::runtime_error("K16-V8 Plan B quantizes V only; use launch_qsa_k8v8_quant_v");
-    }
     const std::int64_t rows = static_cast<std::int64_t>(batch_size) * seq_len;
     if (rows > 65535) {
         throw std::invalid_argument("qsa_k8v8_quant_cache grid exceeds the CUDA y-dimension limit");
     }
     const bool g64 = qsa_k8v8_variant() == QsaK8V8Variant::kH64DG64;
+    const bool quant_k = qsa_k8v8_variant() != QsaK8V8Variant::kK16V8;
     const dim3 grid(static_cast<unsigned int>(num_kv_heads), static_cast<unsigned int>(rows));
     qsa_k8v8_quant_cache_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(k_cache_bf16),
@@ -474,6 +508,7 @@ void launch_qsa_k8v8_quant_cache(const void* k_cache_bf16,
         max_seq_len,
         num_kv_heads,
         g64,
+        quant_k,
         kQsaK8V8SignSeed,
         d_past_len);
     cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_quant_cache_kernel");
@@ -481,6 +516,7 @@ void launch_qsa_k8v8_quant_cache(const void* k_cache_bf16,
 
 void launch_qsa_k8v8_forward(const void* q_bf16,
                              const void* gate_bf16,
+                             const void* k_cache_bf16,
                              const void* k8_cache_i8,
                              const void* k8_scales_f16,
                              const void* v8_cache_i8,
@@ -510,8 +546,9 @@ void launch_qsa_k8v8_forward(const void* q_bf16,
     if (q_heads_per_kv > kQsaK8V8MaxHeadsPerKv) {
         throw std::invalid_argument("qsa_k8v8_forward supports at most 8 Q heads per KV head");
     }
-    if (qsa_k8v8_variant() == QsaK8V8Variant::kK16V8) {
-        throw std::runtime_error("K16-V8 Plan B forward is not implemented yet");
+    const bool plan_b = qsa_k8v8_variant() == QsaK8V8Variant::kK16V8;
+    if (plan_b && k_cache_bf16 == nullptr) {
+        throw std::invalid_argument("qsa_k8v8_forward Plan B requires the BF16 K cache");
     }
     const bool g64 = qsa_k8v8_variant() == QsaK8V8Variant::kH64DG64;
     const dim3 grid(static_cast<unsigned int>(num_kv_heads),
@@ -520,6 +557,7 @@ void launch_qsa_k8v8_forward(const void* q_bf16,
     qsa_k8v8_forward_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_bf16),
         static_cast<const __nv_bfloat16*>(gate_bf16),
+        static_cast<const __nv_bfloat16*>(k_cache_bf16),
         static_cast<const std::int8_t*>(k8_cache_i8),
         static_cast<const __half*>(k8_scales_f16),
         static_cast<const std::int8_t*>(v8_cache_i8),
@@ -534,6 +572,7 @@ void launch_qsa_k8v8_forward(const void* q_bf16,
         num_kv_heads,
         q_heads_per_kv,
         g64,
+        plan_b,
         kQsaK8V8SignSeed);
     cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_forward_kernel");
 }

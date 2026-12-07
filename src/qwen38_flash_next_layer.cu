@@ -4681,6 +4681,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         launch_qsa_k8v8_forward(
             qs.q_states.data(),
             qs.gate_states.data(),
+            state.k_cache.data(),
             state.k8_cache.data(),
             state.k8_scales.data(),
             state.v8_cache.data(),

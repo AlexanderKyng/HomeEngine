@@ -60,9 +60,13 @@ void launch_qsa_k8v8_quant_cache(const void* k_cache_bf16,
 // (s8 x u8 -> INT32), FP32 accumulator, output = inverse H256 rotation of O / l,
 // then the unchanged BF16 sigmoid(gate) fusion. Numerical reference for the K8V8
 // scheme; attention scores use the same 1/sqrt(head_dim) scaling as the BF16 path.
+// Plan B (HOMEENGINE_QSA_K8V8=k16-v8): K stays unquantized — pass the BF16 K
+// cache via k_cache_bf16 (required in that mode, ignored otherwise); QK runs on
+// FP16-precision operands with FP32 accumulation and PV stays fully INT8.
 void launch_qsa_k8v8_forward(const void* q_bf16,
-                              const void* gate_bf16,
-                              const void* k8_cache_i8,
+                             const void* gate_bf16,
+                             const void* k_cache_bf16,
+                             const void* k8_cache_i8,
                               const void* k8_scales_f16,
                               const void* v8_cache_i8,
                               const void* v8_scales_f16,
