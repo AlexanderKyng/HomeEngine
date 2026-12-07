@@ -3771,9 +3771,19 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
                                       sizeof(std::uint16_t);
     const std::size_t pos_bytes = B * S * static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t);
     const std::size_t mask_bytes = B * S * sizeof(std::uint8_t);
+    // K8V8 opt-in state: INT8 K/V caches are half the BF16 size; the fp16 scale
+    // tensors are 4 (K) and 1 (V) values per token per KV head.
+    const std::size_t local_kv_heads =
+        static_cast<std::size_t>(cfg.attn.num_key_value_heads / tp_size);
+    const std::size_t kv_i8_bytes = B * S * local_kv_heads *
+                                     static_cast<std::size_t>(cfg.attn.head_dim) *
+                                     sizeof(std::uint8_t);
+    const std::size_t k8_scales_bytes = B * S * local_kv_heads * 4 * sizeof(std::uint16_t);
+    const std::size_t v8_scales_bytes = B * S * local_kv_heads * 1 * sizeof(std::uint16_t);
+    const bool k8v8 = qsa_k8v8_enabled();
 
     std::vector<std::size_t> caps;
-    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * 8);
+    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * (k8v8 ? 12 : 8));
     for (int i = 0; i < cfg.max_state_slots; ++i) {
         caps.push_back(kv_bytes);
         caps.push_back(kv_bytes);
@@ -3783,6 +3793,12 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
         caps.push_back(pos_bytes);
         caps.push_back(mask_bytes);
         caps.push_back(sizeof(std::int32_t));
+        if (k8v8) {
+            caps.push_back(kv_i8_bytes);
+            caps.push_back(kv_i8_bytes);
+            caps.push_back(k8_scales_bytes);
+            caps.push_back(v8_scales_bytes);
+        }
     }
     return caps;
 }
