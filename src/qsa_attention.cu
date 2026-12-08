@@ -685,7 +685,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
                                     int idx_head_dim,
                                     int block_size,
                                     int topk_blocks,
-                                    const int* __restrict__ d_past_len = nullptr) {
+                                    const int* __restrict__ d_past_len = nullptr,
+                                    bool scores_ready = false) {
     const int t = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -725,7 +726,7 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     const __nv_bfloat16* bk_base = block_keys + static_cast<std::size_t>(b) * max_blocks * idx_head_dim;
     std::uint32_t* scores_row = block_scores_u32 + static_cast<std::size_t>(row) * max_blocks;
 
-    for (int blk = warp_id; blk < nb; blk += 8) {
+    for (int blk = warp_id; !scores_ready && blk < nb; blk += 8) {
         const __nv_bfloat16* bk = bk_base + static_cast<std::size_t>(blk) * idx_head_dim;
         const uint2 k_u2 = *reinterpret_cast<const uint2*>(bk + lane * 4);
         const auto* kb = reinterpret_cast<const __nv_bfloat16*>(&k_u2);
@@ -2225,6 +2226,49 @@ void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream
     cuda::cuda_check(cudaGetLastError(), "qsa_advance_past_len_kernel");
 }
 
+__global__ __launch_bounds__(256)
+void qsa_score_decode_split_kernel(const __nv_bfloat16* idx_q,
+                                   const __nv_bfloat16* block_keys,
+                                   const std::int32_t* vis_prefix,
+                                   std::uint32_t* scores,
+                                   int past_len, int max_seq_len, int max_blocks,
+                                   int block_size, int topk_blocks, int idx_head_dim,
+                                   const int* d_past_len) {
+    const int tid = threadIdx.x;
+    const int b = blockIdx.y;
+    const int eff_past = d_past_len ? *d_past_len : past_len;
+    const int num_vis = vis_prefix ? vis_prefix[static_cast<std::size_t>(b) * max_seq_len + eff_past] : eff_past + 1;
+    const int nb = num_vis / block_size;
+    if (nb <= topk_blocks) return;
+    __shared__ float sh_q[4 * 128];
+    const __nv_bfloat16* q = idx_q + static_cast<std::size_t>(b) * 512;
+    for (int i = tid; i < 512; i += 256) sh_q[i] = __bfloat162float(q[i]);
+    __syncthreads();
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(idx_head_dim));
+    const __nv_bfloat16* keys = block_keys + static_cast<std::size_t>(b) * max_blocks * 128;
+    std::uint32_t* out = scores + static_cast<std::size_t>(b) * max_blocks;
+    for (int blk = static_cast<int>(blockIdx.x) * 8 + warp; blk < nb; blk += static_cast<int>(gridDim.x) * 8) {
+        const uint2 k_u2 = *reinterpret_cast<const uint2*>(keys + static_cast<std::size_t>(blk) * 128 + lane * 4);
+        const auto* kb = reinterpret_cast<const __nv_bfloat16*>(&k_u2);
+        const float k0 = __bfloat162float(kb[0]);
+        const float k1 = __bfloat162float(kb[1]);
+        const float k2 = __bfloat162float(kb[2]);
+        const float k3 = __bfloat162float(kb[3]);
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4 q4 = *reinterpret_cast<const float4*>(sh_q + h * 128 + lane * 4);
+            float dot = q4.x * k0 + q4.y * k1 + q4.z * k2 + q4.w * k3;
+            for (int offset = 16; offset > 0; offset >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            const float s = dot * inv_sqrt_d;
+            if (s > 0.0f) score += s;
+        }
+        if (lane == 0) out[blk] = score > 0.0f ? __float_as_uint(score) : 0u;
+    }
+}
+
 void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     const void* block_keys_bf16,
                                     const std::int32_t* vis_pos_i32,
@@ -2247,6 +2291,14 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
     if (num_idx_heads != 4 || idx_head_dim != 128) {
         throw std::invalid_argument("qsa_score_select_blocks requires num_idx_heads == 4 and idx_head_dim == 128");
     }
+    const bool split_decode = seq_len == 1;
+    if (split_decode) {
+        qsa_score_decode_split_kernel<<<dim3(64, static_cast<unsigned int>(batch_size)), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(idx_q_bf16),
+            static_cast<const __nv_bfloat16*>(block_keys_bf16), vis_prefix_i32,
+            block_scores_u32, past_len, max_seq_len, max_blocks, block_size, topk_blocks, idx_head_dim, d_past_len);
+        cuda::cuda_check(cudaGetLastError(), "qsa_score_decode_split_kernel");
+    }
     const dim3 grid(static_cast<unsigned int>(seq_len), static_cast<unsigned int>(batch_size));
     qsa_score_select_blocks_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(idx_q_bf16),
@@ -2265,7 +2317,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
         idx_head_dim,
         block_size,
         topk_blocks,
-        d_past_len);
+        d_past_len,
+        split_decode);
     cuda::cuda_check(cudaGetLastError(), "qsa_score_select_blocks_kernel");
 }
 
