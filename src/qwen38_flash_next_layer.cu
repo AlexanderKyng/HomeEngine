@@ -15,6 +15,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -26,6 +27,11 @@
 
 namespace homeengine::runtime {
 namespace {
+
+bool qsa_prefill_tc_enabled() {
+    const char* value = std::getenv("HOMEENGINE_QSA_PREFILL_TC");
+    return value && value[0] == '1' && value[1] == '\0';
+}
 
 constexpr std::size_t kW8A8WorkspaceBytes = 32ull * 1024 * 1024;
 constexpr std::size_t kBf16GemmWorkspaceBytes = 8519680ull;
@@ -2247,7 +2253,10 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(M * idx_qk_dim * sizeof(std::uint16_t));
     caps.push_back(M * idx_q_dim * sizeof(std::uint16_t));
     caps.push_back(B * max_blocks * idx_head_dim * sizeof(std::uint16_t));
-    caps.push_back(M * max_blocks * sizeof(std::uint32_t));
+    const std::size_t score_elements = qsa_prefill_tc_enabled()
+        ? std::max(M * std::min<std::size_t>(max_blocks, 4096), B * max_blocks)
+        : M * max_blocks;
+    caps.push_back(score_elements * sizeof(std::uint32_t));
     caps.push_back(B * ((max_blocks + 2047) / 2048) * 512 * sizeof(std::int32_t));
     caps.push_back(M * max_selected * sizeof(std::int32_t));
     caps.push_back(M * sizeof(std::int32_t));
@@ -2298,7 +2307,12 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
     qs.idx_qk_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, idx_qk_dim});
     qs.idx_q_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, idx_q_dim});
     qs.block_keys = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {B, max_blocks, idx_head_dim});
-    qs.block_scores_u32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_blocks});
+    const std::size_t score_elements = qsa_prefill_tc_enabled()
+        ? std::max(static_cast<std::size_t>(M) * std::min(max_blocks, 4096),
+                   static_cast<std::size_t>(B) * max_blocks)
+        : static_cast<std::size_t>(M) * max_blocks;
+    qs.block_scores_u32 = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::I32, {static_cast<std::int64_t>(score_elements)});
     qs.decode_candidates = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32,
         {B, ((max_blocks + 2047) / 2048) * 512});
     qs.selected_indices = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_selected});

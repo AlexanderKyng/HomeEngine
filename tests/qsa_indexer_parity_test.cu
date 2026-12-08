@@ -1,4 +1,5 @@
 #include "homeengine/qsa_attention.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -94,6 +95,59 @@ int main() {
              mode, ctx, na, ok ? "PASS" : "FAIL", score_diff);
     }
   }
+  // Compare the opt-in streaming prefill with the scalar reference and verify
+  // that non-tiled query lengths retain the exact fallback.
+  constexpr int ROWS = 2048, BLOCKS = 16384, CONTEXT = 65536;
+  auto pq = alloc<__nv_bfloat16>((size_t)ROWS * 512);
+  auto pr = alloc<unsigned>((size_t)ROWS * BLOCKS);
+  auto pt = alloc<unsigned>((size_t)ROWS * 4096);
+  auto pi = alloc<int>((size_t)ROWS * S);
+  auto pj = alloc<int>((size_t)ROWS * S);
+  auto pc = alloc<int>(ROWS);
+  auto pd = alloc<int>(ROWS);
+  init<<<(ROWS * 512 + 255) / 256, 256>>>(pq, (size_t)ROWS * 512);
+  for (int rows : {17, ROWS}) {
+    for (int ctx : {2048, 8192, CONTEXT - 1, CONTEXT}) {
+      int p = ctx - rows;
+      unsetenv("HOMEENGINE_QSA_PREFILL_TC");
+      launch_qsa_score_select_blocks(pq, k, nullptr, nullptr, pr, pi, pc, 1, rows,
+                                     p, CONTEXT, BLOCKS, S, 4, 128, 4, 512,
+                                     stream, nullptr, nullptr);
+      setenv("HOMEENGINE_QSA_PREFILL_TC", "1", 1);
+      launch_qsa_score_select_blocks(pq, k, nullptr, nullptr, pt, pj, pd, 1, rows,
+                                     p, CONTEXT, BLOCKS, S, 4, 128, 4, 512,
+                                     stream, nullptr, nullptr);
+      CK(cudaStreamSynchronize(stream));
+      std::vector<int> r((size_t)rows * S), t((size_t)rows * S), cr(rows), ct(rows);
+      CK(cudaMemcpy(r.data(), pi, r.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(t.data(), pj, t.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(cr.data(), pc, rows * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ct.data(), pd, rows * sizeof(int), cudaMemcpyDeviceToHost));
+      long missed = 0;
+      for (int row = 0; row < rows; ++row) {
+        if (cr[row] != ct[row]) { ++failures; continue; }
+        if (rows != ROWS || cr[row] < 2048) {
+          if (!std::equal(r.begin() + (size_t)row * S, r.begin() + (size_t)row * S + cr[row],
+                          t.begin() + (size_t)row * S)) ++failures;
+          continue;
+        }
+        int i = 0, j = 0, same = 0;
+        while (i < 512 && j < 512) {
+          int x = r[(size_t)row * S + i * 4], y = t[(size_t)row * S + j * 4];
+          if (x == y) { ++same; ++i; ++j; } else if (x < y) ++i; else ++j;
+        }
+        missed += 512 - same;
+        for (int tail = 2048; tail < cr[row]; ++tail)
+          if (r[(size_t)row * S + tail] != t[(size_t)row * S + tail]) ++failures;
+      }
+      if (rows == ROWS && missed > (long)rows * 512 / 1000) ++failures;
+      printf("prefill rows=%d ctx=%d missed=%ld fallback=%s\n", rows, ctx, missed,
+             rows == ROWS ? "no" : "yes");
+    }
+  }
+  unsetenv("HOMEENGINE_QSA_PREFILL_TC");
+  CK(cudaFree(pq)); CK(cudaFree(pr)); CK(cudaFree(pt)); CK(cudaFree(pi));
+  CK(cudaFree(pj)); CK(cudaFree(pc)); CK(cudaFree(pd));
   CK(cudaGraphExecDestroy(exec));
   CK(cudaGraphDestroy(graph));
   return failures ? 1 : 0;

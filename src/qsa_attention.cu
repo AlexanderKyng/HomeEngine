@@ -689,8 +689,10 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
                                     int topk_blocks,
                                     const int* __restrict__ d_past_len = nullptr,
                                     bool scores_ready = false,
-                                    const std::int32_t* candidates = nullptr) {
-    const int t = static_cast<int>(blockIdx.x);
+                                    const std::int32_t* candidates = nullptr,
+                                    int query_offset = 0,
+                                    int scratch_rows = 0) {
+    const int t = static_cast<int>(blockIdx.x) + query_offset;
     const int b = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int row = b * seq_len + t;
@@ -732,7 +734,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     const int lane = tid & 31;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(idx_head_dim));
     const __nv_bfloat16* bk_base = block_keys + static_cast<std::size_t>(b) * max_blocks * idx_head_dim;
-    std::uint32_t* scores_row = block_scores_u32 + static_cast<std::size_t>(row) * max_blocks;
+    const int score_row = scratch_rows ? b * scratch_rows + static_cast<int>(blockIdx.x) : row;
+    std::uint32_t* scores_row = block_scores_u32 + static_cast<std::size_t>(score_row) * max_blocks;
 
     for (int blk = warp_id; !scores_ready && blk < nb; blk += 8) {
         const __nv_bfloat16* bk = bk_base + static_cast<std::size_t>(blk) * idx_head_dim;
@@ -902,6 +905,177 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     }
     if (tid == 0) {
         selected_counts[row] = block_tokens + rem;
+    }
+}
+
+constexpr int kIndexerTopBlocks = 512;
+constexpr int kIndexerTileBlocks = 2048;
+
+// Approximate BF16 tensor-core scores for one key tile. The resulting top-k
+// can differ from the scalar FP32 reduction, so this path is opt-in.
+__global__ void qsa_prefill_tc_score_kernel(const __nv_bfloat16 *q, const __nv_bfloat16 *keys, unsigned *out,
+                                            int offset, int head_dim) {
+    using namespace nvcuda;
+    int h = threadIdx.x / 32, row = blockIdx.y * 16, col = blockIdx.x * 16;
+    __shared__ float part[4 * 256];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+    wmma::fill_fragment(c, 0.0f);
+    for (int x = 0; x < 128; x += 16) {
+        wmma::load_matrix_sync(a, q + (size_t)row * 512 + h * 128 + x, 512);
+        wmma::load_matrix_sync(b, keys + (size_t)(offset + col) * 128 + x, 128);
+        wmma::mma_sync(c, a, b, c);
+    }
+    wmma::store_matrix_sync(part + h * 256, c, 16, wmma::mem_row_major);
+    __syncthreads();
+    float scale = rsqrtf((float)head_dim);
+    for (int j = threadIdx.x; j < 256; j += 128) {
+        float val = 0;
+        for (int z = 0; z < 4; z++) {
+            float t = part[z * 256 + j] * scale;
+            if (t > 0) {
+                val += t;
+            }
+        }
+        out[(size_t)(row + j / 16) * kIndexerTileBlocks + col + j % 16] = val > 0 ? __float_as_uint(val) : 0;
+    }
+}
+
+// Merge the prior top-k with this causal tile, keeping ascending block order.
+__global__ void qsa_prefill_tc_select_kernel(const unsigned *tile, const unsigned *in_score,
+                                             const int *in_idx, unsigned *out_score, int *out_idx, int past,
+                                             int base, int width) {
+    int row = blockIdx.x, thread = threadIdx.x, visible_tokens = past + row + 1,
+        visible_blocks = visible_tokens / 4;
+    int previous_count = min(kIndexerTopBlocks, min(base, visible_blocks)),
+        tile_count = max(0, min(width, visible_blocks - base)), count = previous_count + tile_count;
+    __shared__ unsigned histogram[256], prefix, mask;
+    __shared__ int remaining, strict_count, equal_seen, output_count, equal_scan[256], selected_scan[256];
+    const unsigned *previous_scores = in_score + (size_t)row * kIndexerTopBlocks;
+    const int *previous_indices = in_idx + (size_t)row * kIndexerTopBlocks;
+    const unsigned *tile_scores = tile + (size_t)row * kIndexerTileBlocks;
+    unsigned *next_scores = out_score + (size_t)row * kIndexerTopBlocks;
+    int *next_indices = out_idx + (size_t)row * kIndexerTopBlocks;
+    if (count <= kIndexerTopBlocks) {
+        for (int i = thread; i < count; i += 256) {
+            next_scores[i] = i < previous_count ? previous_scores[i] : tile_scores[i - previous_count];
+            next_indices[i] = i < previous_count ? previous_indices[i] : base + i - previous_count;
+        }
+        return;
+    }
+    if (!thread) {
+        prefix = mask = 0;
+        remaining = kIndexerTopBlocks;
+    }
+    __syncthreads();
+    for (int pass = 0; pass < 4; pass++) {
+        int shift = 24 - 8 * pass;
+        histogram[thread] = 0;
+        __syncthreads();
+        unsigned p = prefix, m = mask;
+        for (int j = thread; j < count; j += 256) {
+            unsigned x = j < previous_count ? previous_scores[j] : tile_scores[j - previous_count];
+            if ((x & m) == p) {
+                atomicAdd(&histogram[(x >> shift) & 255], 1);
+            }
+        }
+        __syncthreads();
+        if (!thread) {
+            int acc = 0, chosen = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                int cnt = histogram[bin];
+                if (acc + cnt >= remaining) {
+                    chosen = bin;
+                    break;
+                }
+                acc += cnt;
+            }
+            remaining -= acc;
+            prefix |= (unsigned)chosen << shift;
+            mask |= 255u << shift;
+        }
+        __syncthreads();
+    }
+    unsigned threshold = prefix;
+    int loc = 0;
+    for (int j = thread; j < count; j += 256) {
+        loc += (j < previous_count ? previous_scores[j] : tile_scores[j - previous_count]) > threshold;
+    }
+    equal_scan[thread] = loc;
+    __syncthreads();
+    for (int o = 128; o; o >>= 1) {
+        if (thread < o) {
+            equal_scan[thread] += equal_scan[thread + o];
+        }
+        __syncthreads();
+    }
+    if (!thread) {
+        strict_count = equal_scan[0];
+        equal_seen = output_count = 0;
+    }
+    __syncthreads();
+    int budget = kIndexerTopBlocks - strict_count;
+    for (int start = 0; start < count; start += 256) {
+        int j = start + thread;
+        bool valid = j < count;
+        unsigned val =
+            valid ? (j < previous_count ? previous_scores[j] : tile_scores[j - previous_count]) : 0;
+        bool eq = valid && val == threshold;
+        equal_scan[thread] = eq;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            int add = thread >= off ? equal_scan[thread - off] : 0;
+            __syncthreads();
+            equal_scan[thread] += add;
+            __syncthreads();
+        }
+        int before = thread ? equal_scan[thread - 1] : 0;
+        bool keep = (valid && val > threshold) || (eq && equal_seen + before < budget);
+        selected_scan[thread] = keep;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            int add = thread >= off ? selected_scan[thread - off] : 0;
+            __syncthreads();
+            selected_scan[thread] += add;
+            __syncthreads();
+        }
+        int pos = output_count + (thread ? selected_scan[thread - 1] : 0);
+        if (keep) {
+            next_scores[pos] = val;
+            next_indices[pos] = j < previous_count ? previous_indices[j] : base + j - previous_count;
+        }
+        __syncthreads();
+        if (!thread) {
+            equal_seen += equal_scan[255];
+            output_count += selected_scan[255];
+        }
+        __syncthreads();
+    }
+}
+__global__ void qsa_prefill_tc_emit_kernel(const int *ids, int *selected, int *counts, int past) {
+    int t = blockIdx.x, tid = threadIdx.x, num = past + t + 1, nb = num / 4, rem = num % 4;
+    int *dst = selected + (size_t)t * kMaxQsaSelected;
+    if (nb <= kIndexerTopBlocks) {
+        for (int j = tid; j < num; j += 256) {
+            dst[j] = j;
+        }
+        if (!tid) {
+            counts[t] = num;
+        }
+        return;
+    }
+    for (int j = tid; j < kIndexerTopBlocks; j += 256) {
+        int b = ids[(size_t)t * kIndexerTopBlocks + j];
+        for (int k = 0; k < 4; k++) {
+            dst[j * 4 + k] = 4 * b + k;
+        }
+    }
+    if (tid < rem) {
+        dst[kIndexerTopBlocks * 4 + tid] = nb * 4 + tid;
+    }
+    if (!tid) {
+        counts[t] = kIndexerTopBlocks * 4 + rem;
     }
 }
 
@@ -2366,6 +2540,41 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
     if (num_idx_heads != 4 || idx_head_dim != 128) {
         throw std::invalid_argument("qsa_score_select_blocks requires num_idx_heads == 4 and idx_head_dim == 128");
     }
+    const char* prefill_tc_flag = std::getenv("HOMEENGINE_QSA_PREFILL_TC");
+    const bool prefill_tc_enabled = prefill_tc_flag && prefill_tc_flag[0] == '1' && prefill_tc_flag[1] == '\0';
+    const bool use_prefill_tc = prefill_tc_enabled && batch_size == 1 && seq_len > 1 &&
+        seq_len % 16 == 0 && max_blocks >= 4096 && max_blocks % 16 == 0 &&
+        past_len + seq_len > 2048 && block_size == 4 && topk_blocks == 512 &&
+        max_selected == kMaxQsaSelected && !vis_pos_i32 && !vis_prefix_i32 && !d_past_len;
+    if (use_prefill_tc) {
+        const std::size_t rows = static_cast<std::size_t>(seq_len);
+        auto* tile_scores = block_scores_u32;
+        auto* score0 = tile_scores + rows * kIndexerTileBlocks;
+        auto* score1 = score0 + rows * kIndexerTopBlocks;
+        auto* index0 = reinterpret_cast<std::int32_t*>(score1 + rows * kIndexerTopBlocks);
+        auto* index1 = index0 + rows * kIndexerTopBlocks;
+        const int blocks = (past_len + seq_len) / block_size;
+        int selected = 0;
+        for (int base = 0; base < blocks; base += kIndexerTileBlocks) {
+            const int width = std::min(kIndexerTileBlocks, blocks - base);
+            const dim3 score_grid((width + 15) / 16, seq_len / 16);
+            qsa_prefill_tc_score_kernel<<<score_grid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(idx_q_bf16),
+                static_cast<const __nv_bfloat16*>(block_keys_bf16),
+                tile_scores, base, idx_head_dim);
+            cuda::cuda_check(cudaGetLastError(), "qsa_prefill_tc_score_kernel");
+            qsa_prefill_tc_select_kernel<<<seq_len, 256, 0, stream>>>(
+                tile_scores, selected ? score1 : score0, selected ? index1 : index0,
+                selected ? score0 : score1, selected ? index0 : index1,
+                past_len, base, width);
+            cuda::cuda_check(cudaGetLastError(), "qsa_prefill_tc_select_kernel");
+            selected ^= 1;
+        }
+        qsa_prefill_tc_emit_kernel<<<seq_len, 256, 0, stream>>>(
+            selected ? index1 : index0, selected_indices_i32, selected_counts_i32, past_len);
+        cuda::cuda_check(cudaGetLastError(), "qsa_prefill_tc_indexer");
+        return;
+    }
     const bool split_decode = seq_len == 1;
     if (split_decode) {
         qsa_score_decode_split_kernel<<<dim3(64, static_cast<unsigned int>(batch_size)), 256, 0, stream>>>(
@@ -2381,28 +2590,37 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
             max_blocks, block_size, d_past_len);
         cuda::cuda_check(cudaGetLastError(), "qsa_decode_local_topk_kernel");
     }
-    const dim3 grid(static_cast<unsigned int>(seq_len), static_cast<unsigned int>(batch_size));
-    qsa_score_select_blocks_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(idx_q_bf16),
-        static_cast<const __nv_bfloat16*>(block_keys_bf16),
-        vis_pos_i32,
-        vis_prefix_i32,
-        block_scores_u32,
-        selected_indices_i32,
-        selected_counts_i32,
-        seq_len,
-        past_len,
-        max_seq_len,
-        max_blocks,
-        max_selected,
-        num_idx_heads,
-        idx_head_dim,
-        block_size,
-        topk_blocks,
-        d_past_len,
-        split_decode,
-        local_topk ? decode_candidates_i32 : nullptr);
-    cuda::cuda_check(cudaGetLastError(), "qsa_score_select_blocks_kernel");
+    // The opt-in workspace is bounded; process fallback query rows in batches when needed.
+    const int scratch_rows = prefill_tc_enabled && seq_len > 1 && max_blocks > 4096
+        ? std::max(1, std::min(seq_len, static_cast<int>(static_cast<std::int64_t>(seq_len) * 4096 / max_blocks)))
+        : seq_len;
+    for (int offset = 0; offset < seq_len; offset += scratch_rows) {
+        const dim3 grid(static_cast<unsigned int>(std::min(scratch_rows, seq_len - offset)),
+                        static_cast<unsigned int>(batch_size));
+        qsa_score_select_blocks_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(idx_q_bf16),
+            static_cast<const __nv_bfloat16*>(block_keys_bf16),
+            vis_pos_i32,
+            vis_prefix_i32,
+            block_scores_u32,
+            selected_indices_i32,
+            selected_counts_i32,
+            seq_len,
+            past_len,
+            max_seq_len,
+            max_blocks,
+            max_selected,
+            num_idx_heads,
+            idx_head_dim,
+            block_size,
+            topk_blocks,
+            d_past_len,
+            split_decode,
+            local_topk ? decode_candidates_i32 : nullptr,
+            offset,
+            scratch_rows);
+        cuda::cuda_check(cudaGetLastError(), "qsa_score_select_blocks_kernel");
+    }
 }
 
 void launch_qsa_prep_qkv_rope_cache(const void* q_proj_bf16,
