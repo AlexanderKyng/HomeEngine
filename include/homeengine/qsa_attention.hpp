@@ -221,6 +221,7 @@ void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream
 
 // Scores pooled blocks per query via sum_h(relu(dot(q_h, block_k)) / sqrt(head_dim)), selects Top-512 blocks
 // deterministically, expands blocks into selected_indices [M, max_selected], and appends trailing 0..3 tokens.
+// Optional decode scratch holds batch_size * ceil(max_blocks / 2048) * 512 int32 values.
 void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     const void* block_keys_bf16,
                                     const std::int32_t* vis_pos_i32,
@@ -239,7 +240,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     int block_size,
                                     int topk_blocks,
                                     cudaStream_t stream,
-                                    const int* d_past_len = nullptr);
+                                    const int* d_past_len = nullptr,
+                                    std::int32_t* decode_candidates_i32 = nullptr);
 
 // Splits interleaved q_proj [M, num_q_heads, 2, head_dim] into q_out and gate_out,
 // applies zero-centered q_norm/k_norm + partial RoPE (64/256) using pos_cos/pos_sin

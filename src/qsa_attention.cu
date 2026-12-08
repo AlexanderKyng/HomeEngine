@@ -3,11 +3,13 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cub/block/block_radix_sort.cuh>
 #include <mma.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -686,7 +688,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
                                     int block_size,
                                     int topk_blocks,
                                     const int* __restrict__ d_past_len = nullptr,
-                                    bool scores_ready = false) {
+                                    bool scores_ready = false,
+                                    const std::int32_t* candidates = nullptr) {
     const int t = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -696,12 +699,17 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
     const std::int32_t* vis_pos_b = (vis_pos != nullptr) ? (vis_pos + cache_row_base) : nullptr;
     const int num_vis = (vis_prefix != nullptr) ? vis_prefix[cache_row_base + (eff_past + t)] : (eff_past + t + 1);
-    const int nb = num_vis / block_size;
+    const int num_blocks = num_vis / block_size;
+    const bool use_candidates = candidates && num_blocks > 4096;
+    const int nb = use_candidates ? (num_blocks / 2048) * 512 + min(num_blocks % 2048, 512) : num_blocks;
+    const std::int32_t* candidate_row = use_candidates
+        ? candidates + static_cast<std::size_t>(b) * ((max_blocks + 2047) / 2048) * 512
+        : nullptr;
     const int rem = num_vis % block_size;
     std::int32_t* sel_out = selected_indices + static_cast<std::size_t>(row) * max_selected;
 
     // Exact fast path when visible blocks fit within topk_blocks budget.
-    if (nb <= topk_blocks) {
+    if (num_blocks <= topk_blocks) {
         for (int i = tid; i < num_vis; i += 256) {
             sel_out[i] = vis_pos_b ? vis_pos_b[i] : i;
         }
@@ -780,7 +788,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
         const unsigned int prefix = sh_prefix;
         const unsigned int mask = sh_prefix_mask;
         for (int blk = tid; blk < nb; blk += 256) {
-            const std::uint32_t v = scores_row[blk];
+            const int src_blk = use_candidates ? candidate_row[blk] : blk;
+            const std::uint32_t v = scores_row[src_blk];
             if ((v & mask) == prefix) {
                 atomicAdd(&sh_hist[(v >> shift) & 0xFFu], 1u);
             }
@@ -812,7 +821,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     // Count blocks strictly greater than threshold so tie budget = topk_blocks - strict_gt.
     int local_gt = 0;
     for (int blk = tid; blk < nb; blk += 256) {
-        if (scores_row[blk] > threshold) {
+        const int src_blk = use_candidates ? candidate_row[blk] : blk;
+        if (scores_row[src_blk] > threshold) {
             ++local_gt;
         }
     }
@@ -837,7 +847,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     for (int base = 0; base < nb; base += 256) {
         const int blk = base + tid;
         const bool active = (blk < nb);
-        const std::uint32_t v = active ? scores_row[blk] : 0u;
+        const int src_blk = active && use_candidates ? candidate_row[blk] : blk;
+        const std::uint32_t v = active ? scores_row[src_blk] : 0u;
         const bool is_gt = active && (v > threshold);
         const bool is_eq = active && (v == threshold);
 
@@ -866,12 +877,12 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
             const int out_blk = sh_running_sel + sel_excl;
             std::int32_t* dst_blk = sel_out + static_cast<std::size_t>(out_blk) * block_size;
             if (vis_pos_b != nullptr) {
-                const std::int32_t* src_blk = vis_pos_b + static_cast<std::size_t>(blk) * block_size;
+                const std::int32_t* src_positions = vis_pos_b + static_cast<std::size_t>(src_blk) * block_size;
                 for (int r = 0; r < block_size; ++r) {
-                    dst_blk[r] = src_blk[r];
+                    dst_blk[r] = src_positions[r];
                 }
             } else {
-                const int pos_base = blk * block_size;
+                const int pos_base = src_blk * block_size;
                 for (int r = 0; r < block_size; ++r) {
                     dst_blk[r] = pos_base + r;
                 }
@@ -887,7 +898,7 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
 
     const int block_tokens = sh_running_sel * block_size;
     if (tid < rem) {
-        sel_out[block_tokens + tid] = vis_pos_b ? vis_pos_b[nb * block_size + tid] : (nb * block_size + tid);
+        sel_out[block_tokens + tid] = vis_pos_b ? vis_pos_b[num_blocks * block_size + tid] : (num_blocks * block_size + tid);
     }
     if (tid == 0) {
         selected_counts[row] = block_tokens + rem;
@@ -2269,6 +2280,69 @@ void qsa_score_decode_split_kernel(const __nv_bfloat16* idx_q,
     }
 }
 
+// Every global top-K element is in its tile's top-K. Keep 512 per tile;
+// reducing this budget would discard valid winners in an adversarial tile.
+__global__ __launch_bounds__(256)
+void qsa_decode_local_topk_kernel(const std::uint32_t* scores,
+                                  const std::int32_t* vis_prefix,
+                                  std::int32_t* candidates,
+                                  int past_len, int max_seq_len, int max_blocks,
+                                  int block_size,
+                                  const int* d_past_len) {
+    using Sort = cub::BlockRadixSort<unsigned long long, 256, 8>;
+    __shared__ typename Sort::TempStorage storage;
+    __shared__ int indices[512];
+    const int tid = threadIdx.x;
+    const int b = blockIdx.y;
+    const int past = d_past_len ? *d_past_len : past_len;
+    const int visible = vis_prefix ? vis_prefix[static_cast<std::size_t>(b) * max_seq_len + past] : past + 1;
+    const int nb = visible / block_size;
+    const int start = static_cast<int>(blockIdx.x) * 2048;
+    if (nb <= 4096 || start >= nb) return;
+    const int count = min(2048, nb - start);
+    const int keep = min(512, count);
+    const std::uint32_t* row = scores + static_cast<std::size_t>(b) * max_blocks;
+    unsigned long long keys[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int offset = tid * 8 + j;
+        const int blk = start + offset;
+        keys[j] = offset < count ? (static_cast<unsigned long long>(row[blk]) << 32) |
+                                       (0xffffffffu - static_cast<unsigned int>(blk)) : 0ull;
+    }
+    Sort(storage).SortDescending(keys);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int rank = tid * 8 + j;
+        if (rank < 512) {
+            indices[rank] = rank < keep
+                ? static_cast<int>(0xffffffffu - static_cast<unsigned int>(keys[j])) : INT_MAX;
+        }
+    }
+    __syncthreads();
+    // Restore causal order so the final selector keeps its original tie policy.
+    for (int width = 2; width <= 512; width <<= 1) {
+        for (int stride = width >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < 512; i += 256) {
+                const int peer = i ^ stride;
+                if (peer > i) {
+                    const int a = indices[i], c = indices[peer];
+                    const bool ascending = (i & width) == 0;
+                    if ((a > c) == ascending) {
+                        indices[i] = c;
+                        indices[peer] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const int tiles = (max_blocks + 2047) / 2048;
+    for (int i = tid; i < keep; i += 256) {
+        candidates[(static_cast<std::size_t>(b) * tiles + blockIdx.x) * 512 + i] = indices[i];
+    }
+}
+
 void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     const void* block_keys_bf16,
                                     const std::int32_t* vis_pos_i32,
@@ -2287,7 +2361,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
                                     int block_size,
                                     int topk_blocks,
                                     cudaStream_t stream,
-                                    const int* d_past_len) {
+                                    const int* d_past_len,
+                                    std::int32_t* decode_candidates_i32) {
     if (num_idx_heads != 4 || idx_head_dim != 128) {
         throw std::invalid_argument("qsa_score_select_blocks requires num_idx_heads == 4 and idx_head_dim == 128");
     }
@@ -2298,6 +2373,13 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
             static_cast<const __nv_bfloat16*>(block_keys_bf16), vis_prefix_i32,
             block_scores_u32, past_len, max_seq_len, max_blocks, block_size, topk_blocks, idx_head_dim, d_past_len);
         cuda::cuda_check(cudaGetLastError(), "qsa_score_decode_split_kernel");
+    }
+    const bool local_topk = split_decode && decode_candidates_i32 && topk_blocks == 512;
+    if (local_topk) {
+        qsa_decode_local_topk_kernel<<<dim3((max_blocks + 2047) / 2048, batch_size), 256, 0, stream>>>(
+            block_scores_u32, vis_prefix_i32, decode_candidates_i32, past_len, max_seq_len,
+            max_blocks, block_size, d_past_len);
+        cuda::cuda_check(cudaGetLastError(), "qsa_decode_local_topk_kernel");
     }
     const dim3 grid(static_cast<unsigned int>(seq_len), static_cast<unsigned int>(batch_size));
     qsa_score_select_blocks_kernel<<<grid, 256, 0, stream>>>(
@@ -2318,7 +2400,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
         block_size,
         topk_blocks,
         d_past_len,
-        split_decode);
+        split_decode,
+        local_topk ? decode_candidates_i32 : nullptr);
     cuda::cuda_check(cudaGetLastError(), "qsa_score_select_blocks_kernel");
 }
 

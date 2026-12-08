@@ -2085,6 +2085,7 @@ struct QsaScratch {
     cuda::DeviceTensor idx_q_out;
     cuda::DeviceTensor block_keys;
     cuda::DeviceTensor block_scores_u32;
+    cuda::DeviceTensor decode_candidates;
     cuda::DeviceTensor selected_indices;
     cuda::DeviceTensor selected_counts;
     cuda::DeviceTensor qsa_tc_partial_f32;
@@ -2247,6 +2248,7 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(M * idx_q_dim * sizeof(std::uint16_t));
     caps.push_back(B * max_blocks * idx_head_dim * sizeof(std::uint16_t));
     caps.push_back(M * max_blocks * sizeof(std::uint32_t));
+    caps.push_back(B * ((max_blocks + 2047) / 2048) * 512 * sizeof(std::int32_t));
     caps.push_back(M * max_selected * sizeof(std::int32_t));
     caps.push_back(M * sizeof(std::int32_t));
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
@@ -2297,6 +2299,8 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
     qs.idx_q_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, idx_q_dim});
     qs.block_keys = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {B, max_blocks, idx_head_dim});
     qs.block_scores_u32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_blocks});
+    qs.decode_candidates = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32,
+        {B, ((max_blocks + 2047) / 2048) * 512});
     qs.selected_indices = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_selected});
     qs.selected_counts = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M});
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
@@ -4765,7 +4769,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         config_.attn.indexer_block_size,
         config_.attn.indexer_topk_blocks,
         stream,
-        d_past_ptr);
+        d_past_ptr,
+        qs.decode_candidates.data_as<std::int32_t>());
 
     // 5. Main GQA: split Q/gate, apply zero-centered q/k_norm + partial RoPE, update K/V cache, sparse GQA + sigmoid(gate).
     launch_qsa_prep_qkv_rope_cache(

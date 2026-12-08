@@ -29,7 +29,7 @@ __global__ void init(__nv_bfloat16 *p, size_t n) {
 }
 int main() {
   using namespace homeengine::runtime;
-  constexpr int NB = 16640, S = 2051, MAX = 66560;
+  constexpr int NB = 131072, S = 2051, MAX = 524288;
   auto q = alloc<__nv_bfloat16>(1024);
   auto k = alloc<__nv_bfloat16>((size_t)NB * 128);
   auto a = alloc<unsigned>(NB);
@@ -39,6 +39,7 @@ int main() {
   auto ca = alloc<int>(1);
   auto cb = alloc<int>(2);
   auto past = alloc<int>(1);
+  auto candidates = alloc<int>(((NB + 2047) / 2048) * 512);
   init<<<4, 256>>>(q, 1024);
   init<<<(NB * 128 + 255) / 256, 256>>>(k, (size_t)NB * 128);
   cudaStream_t stream;
@@ -47,44 +48,51 @@ int main() {
   cudaGraphExec_t exec;
   CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
   launch_qsa_score_select_blocks(q, k, nullptr, nullptr, a, ia, ca, 1, 1, 0,
-                                 MAX, NB, S, 4, 128, 4, 512, stream, past);
+                                 MAX, NB, S, 4, 128, 4, 512, stream, past,
+                                 candidates);
   CK(cudaStreamEndCapture(stream, &graph));
   CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   int failures = 0;
-  for (int ctx : {1, 2048, 2049, 8192, 16384, 32768, 65535, 65536}) {
-    int p = ctx - 1;
-    CK(cudaMemcpy(past, &p, sizeof(int), cudaMemcpyHostToDevice));
-    auto candidate = [&] {
-      launch_qsa_score_select_blocks(q, k, nullptr, nullptr, a, ia, ca, 1, 1, p,
-                                     MAX, NB, S, 4, 128, 4, 512, stream, past);
-    };
-    auto ref = [&] {
-      launch_qsa_score_select_blocks(q, k, nullptr, nullptr, b, ib, cb, 1, 2, p,
-                                     MAX, NB, S, 4, 128, 4, 512, stream,
-                                     nullptr);
-    };
-    ref();
-    candidate();
-    CK(cudaGraphLaunch(exec, stream));
-    CK(cudaDeviceSynchronize());
-    int na, nb;
-    CK(cudaMemcpy(&na, ca, sizeof(int), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(&nb, cb, sizeof(int), cudaMemcpyDeviceToHost));
-    std::vector<int> xa(na), xb(nb);
-    CK(cudaMemcpy(xa.data(), ia, na * sizeof(int), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(xb.data(), ib, nb * sizeof(int), cudaMemcpyDeviceToHost));
-    int score_diff = 0;
-    if (ctx / 4 > 512) {
-      std::vector<unsigned> sa(ctx / 4), sb(ctx / 4);
-      CK(cudaMemcpy(sa.data(), a, sa.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(sb.data(), b, sb.size() * 4, cudaMemcpyDeviceToHost));
-      for (size_t i = 0; i < sa.size(); ++i)
-        score_diff += sa[i] != sb[i];
+  for (int mode = 0; mode < 2; ++mode) {
+    if (mode == 1)
+      CK(cudaMemset(q, 0, 1024 * sizeof(__nv_bfloat16)));
+    for (int ctx : {1, 2048, 2049, 8191, 8192, 8193, 16384, 16387, 16388, 32768,
+                    65535, 65536, 524287, 524288}) {
+      int p = ctx - 1;
+      CK(cudaMemcpy(past, &p, sizeof(int), cudaMemcpyHostToDevice));
+      auto candidate = [&] {
+        launch_qsa_score_select_blocks(q, k, nullptr, nullptr, a, ia, ca, 1, 1,
+                                       p, MAX, NB, S, 4, 128, 4, 512, stream,
+                                       past, candidates);
+      };
+      auto ref = [&] {
+        launch_qsa_score_select_blocks(q, k, nullptr, nullptr, b, ib, cb, 1, 2,
+                                       p, MAX, NB, S, 4, 128, 4, 512, stream,
+                                       nullptr);
+      };
+      ref();
+      candidate();
+      CK(cudaGraphLaunch(exec, stream));
+      CK(cudaDeviceSynchronize());
+      int na, nb;
+      CK(cudaMemcpy(&na, ca, sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(&nb, cb, sizeof(int), cudaMemcpyDeviceToHost));
+      std::vector<int> xa(na), xb(nb);
+      CK(cudaMemcpy(xa.data(), ia, na * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(xb.data(), ib, nb * sizeof(int), cudaMemcpyDeviceToHost));
+      int score_diff = 0;
+      if (ctx / 4 > 512) {
+        std::vector<unsigned> sa(ctx / 4), sb(ctx / 4);
+        CK(cudaMemcpy(sa.data(), a, sa.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sb.data(), b, sb.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < sa.size(); ++i)
+          score_diff += sa[i] != sb[i];
+      }
+      bool ok = na == nb && xa == xb && !score_diff;
+      failures += !ok;
+      printf("mode=%d ctx=%d count=%d indices=%s score_diffs=%d graph=yes\n",
+             mode, ctx, na, ok ? "PASS" : "FAIL", score_diff);
     }
-    bool ok = na == nb && xa == xb && !score_diff;
-    failures += !ok;
-    printf("ctx=%d count=%d indices=%s score_diffs=%d graph=yes\n", ctx, na,
-           ok ? "PASS" : "FAIL", score_diff);
   }
   CK(cudaGraphExecDestroy(exec));
   CK(cudaGraphDestroy(graph));
