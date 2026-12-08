@@ -167,7 +167,10 @@ std::vector<std::size_t> build_shared_moe_scratch_capacities(int num_experts,
 
         if (use_w8a8_exl3) {
             const std::size_t max_k = std::max(H, inter);
-            caps.push_back(pairs * max_k * sizeof(std::uint16_t));
+            const std::size_t m1_pair_i8_bytes = std::max<std::size_t>(
+                static_cast<std::size_t>(topk) * H + static_cast<std::size_t>(topk) * sizeof(float),
+                256);
+            caps.push_back(((m1_pair_i8_bytes + 1) / 2) * sizeof(std::uint16_t));
             caps.push_back(pairs * max_k * sizeof(std::int8_t));
             caps.push_back(pairs * sizeof(float));
             caps.push_back(T * sizeof(std::int32_t));
@@ -293,8 +296,11 @@ SharedMoeScratch::SharedMoeScratch(int device_in,
 
         if (use_w8a8_exl3) {
             const int max_k = std::max(hidden_dim, inter_dim);
+            const std::size_t m1_pair_i8_bytes = std::max<std::size_t>(
+                static_cast<std::size_t>(topk) * hidden_dim + static_cast<std::size_t>(topk) * sizeof(float),
+                256);
             d_exl3_w8a8_transformed_bf16 = cuda::DeviceTensor::allocate(
-                pool, safetensors::DType::BF16, {static_cast<std::int64_t>(pairs), max_k});
+                pool, safetensors::DType::BF16, {static_cast<std::int64_t>((m1_pair_i8_bytes + 1) / 2)});
             d_exl3_w8a8_activation_i8 = cuda::DeviceTensor::allocate(
                 pool, safetensors::DType::I8, {static_cast<std::int64_t>(pairs), max_k});
             d_exl3_w8a8_activation_scales_f32 = cuda::DeviceTensor::allocate(
@@ -801,9 +807,12 @@ void HybridMoeExecutor::finalize() {
             }
             const int max_k = std::max(hidden_dim_, inter_dim_);
             if (!d_exl3_w8a8_transformed_bf16_) {
+                const std::size_t m1_pair_i8_bytes = std::max<std::size_t>(
+                    static_cast<std::size_t>(topk_) * hidden_dim_ + static_cast<std::size_t>(topk_) * sizeof(float),
+                    256);
                 d_exl3_w8a8_transformed_bf16_ = cuda::DeviceTensor::allocate(
                     *scratch_pool_, safetensors::DType::BF16,
-                    {static_cast<std::int64_t>(pairs), max_k});
+                    {static_cast<std::int64_t>((m1_pair_i8_bytes + 1) / 2)});
                 d_exl3_w8a8_activation_i8_ = cuda::DeviceTensor::allocate(
                     *scratch_pool_, safetensors::DType::I8,
                     {static_cast<std::int64_t>(pairs), max_k});

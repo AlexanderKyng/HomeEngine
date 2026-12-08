@@ -93,18 +93,26 @@ std::string b64_decode(std::string_view in) {
     return out;
 }
 
-__global__ void embedding_lookup_bf16_kernel(const __nv_bfloat16* __restrict__ embedding,
-                                             const std::int32_t* __restrict__ token_ids,
-                                             __nv_bfloat16* __restrict__ out,
-                                             int seq_len,
-                                             int hidden) {
+__global__ void embedding_lookup_sharded_bf16_kernel(const __nv_bfloat16* __restrict__ embedding,
+                                                     const std::int32_t* __restrict__ token_ids,
+                                                     __nv_bfloat16* __restrict__ out,
+                                                     int seq_len,
+                                                     int hidden,
+                                                     int vocab_begin,
+                                                     int vocab_end) {
     const int row = blockIdx.y;
     if (row >= seq_len) return;
     const std::int32_t id = token_ids[row];
-    const __nv_bfloat16* src = embedding + static_cast<std::size_t>(id) * hidden;
     __nv_bfloat16* dst = out + static_cast<std::size_t>(row) * hidden;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += blockDim.x * gridDim.x)
-        dst[i] = src[i];
+    if (id >= vocab_begin && id < vocab_end) {
+        const __nv_bfloat16* src = embedding + static_cast<std::size_t>(id - vocab_begin) * hidden;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += blockDim.x * gridDim.x)
+            dst[i] = src[i];
+    } else {
+        const __nv_bfloat16 zero = __float2bfloat16_rn(0.0f);
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += blockDim.x * gridDim.x)
+            dst[i] = zero;
+    }
 }
 
 std::vector<std::int32_t> read_eos_ids(const std::filesystem::path& dir) {
@@ -1238,38 +1246,87 @@ public:
         store_ = std::make_shared<CheckpointStore>(probe.resolved_dir);
         const std::size_t mib = 1024ull * 1024ull;
 
+        // Rebalance GPU0/GPU1 VRAM: PLE + hyper_in/out live on GPU0 (~42 MiB + ~180 KiB/max_m).
+        // Shift embedding rows onto GPU1 so both GPUs stay within ~20-50 MiB across chunk sizes.
+        const std::size_t ple_gpu0_bytes = (cfg_.enable_ple && info.has_ple)
+            ? (42ull * mib + static_cast<std::size_t>(max_m) * 180ull * 1024ull)
+            : 0ull;
+        const int extra_rows_gpu1 = static_cast<int>(ple_gpu0_bytes / (static_cast<std::size_t>(hidden) * 2));
+        embed_split_0_ = std::clamp(((vocab_ - extra_rows_gpu1) / 2) & ~255, 0, vocab_);
+        const int embed_count_0 = embed_split_0_;
+        const int embed_count_1 = vocab_ - embed_split_0_;
+
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice");
         std::vector<std::size_t> caps{
-            static_cast<std::size_t>(vocab_) * hidden * 2,           // embedding
-            static_cast<std::size_t>(max_m) * sizeof(std::int32_t),  // token ids
-            static_cast<std::size_t>(max_m) * hidden * 2,            // embed out
-            static_cast<std::size_t>(max_m) * hc_dim * 2,            // hyper in
-            static_cast<std::size_t>(max_m) * hc_dim * 2,            // hyper out
+            static_cast<std::size_t>(std::max(1, embed_count_0)) * hidden * 2,  // embedding shard 0
+            static_cast<std::size_t>(max_m) * sizeof(std::int32_t),             // token ids
+            static_cast<std::size_t>(max_m) * hidden * 2,                       // embed out
+            static_cast<std::size_t>(max_m) * hc_dim * 2,                       // hyper in
+            static_cast<std::size_t>(max_m) * hc_dim * 2,                       // hyper out
         };
         pool_.emplace(cfg_.devices[0], caps);
         auto& pool = *pool_;
 
-        const std::string lm = "model.language_model.";
-        auto load_bf16 = [&](const std::string& key, std::initializer_list<std::uint64_t> shape) {
-            store_->validate_tensor(key, safetensors::DType::BF16, shape);
-            return store_->load_device(key, pool);
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 embed");
+        std::vector<std::size_t> caps1{
+            static_cast<std::size_t>(std::max(1, embed_count_1)) * hidden * 2,  // embedding shard 1
+            static_cast<std::size_t>(max_m) * sizeof(std::int32_t),             // token ids rank 1
+            static_cast<std::size_t>(max_m) * hidden * 2,                       // embed out rank 1
         };
+        pool1_.emplace(cfg_.devices[1], caps1);
+        auto& pool1 = *pool1_;
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+
+        const std::string lm = "model.language_model.";
         if (store_->contains(lm + "embed_tokens.weight")) {
-            embedding_ = load_bf16(lm + "embed_tokens.weight", {static_cast<std::uint64_t>(vocab_),
-                                                                 static_cast<std::uint64_t>(hidden)});
+            store_->validate_tensor(lm + "embed_tokens.weight", safetensors::DType::BF16,
+                                    {static_cast<std::uint64_t>(vocab_), static_cast<std::uint64_t>(hidden)});
+            const std::size_t row_bytes = static_cast<std::size_t>(hidden) * 2;
+            if (embed_count_0 > 0) {
+                embedding_ = store_->load_device_range(
+                    lm + "embed_tokens.weight", safetensors::DType::BF16,
+                    {static_cast<std::int64_t>(embed_count_0), hidden},
+                    0, static_cast<std::uint64_t>(embed_count_0) * row_bytes, pool);
+            }
+            if (embed_count_1 > 0) {
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 load embed");
+                embedding_1_ = store_->load_device_range(
+                    lm + "embed_tokens.weight", safetensors::DType::BF16,
+                    {static_cast<std::int64_t>(embed_count_1), hidden},
+                    static_cast<std::uint64_t>(embed_count_0) * row_bytes,
+                    static_cast<std::uint64_t>(embed_count_1) * row_bytes, pool1);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+            }
         } else {
-            // EXL3 ring-codec embedding: dequant the full table to BF16 on the host once.
+            // EXL3 ring-codec embedding: dequant the full table to BF16 on the host once,
+            // then upload sharded slices across GPU0 and GPU1 for balanced VRAM.
             int groups = 0, k = 0;
             auto bf16 = dequant_exl3_embedding(*store_, vocab_, hidden, &groups, &k);
-            embedding_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16,
-                                                     {static_cast<std::int64_t>(vocab_), hidden});
-            cuda_check(cudaMemcpy(embedding_.data(), bf16.data(), bf16.size() * 2, cudaMemcpyHostToDevice),
-                       "upload dequantized embedding");
+            const std::size_t elems_0 = static_cast<std::size_t>(embed_count_0) * hidden;
+            const std::size_t elems_1 = static_cast<std::size_t>(embed_count_1) * hidden;
+            if (embed_count_0 > 0) {
+                embedding_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16,
+                                                         {static_cast<std::int64_t>(embed_count_0), hidden});
+                cuda_check(cudaMemcpy(embedding_.data(), bf16.data(), elems_0 * 2, cudaMemcpyHostToDevice),
+                           "upload dequantized embedding rank 0");
+            }
+            if (embed_count_1 > 0) {
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 upload embed");
+                embedding_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::BF16,
+                                                           {static_cast<std::int64_t>(embed_count_1), hidden});
+                cuda_check(cudaMemcpy(embedding_1_.data(), bf16.data() + elems_0, elems_1 * 2, cudaMemcpyHostToDevice),
+                           "upload dequantized embedding rank 1");
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+            }
         }
         token_ids_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {max_m});
         embed_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hidden});
         hyper_in_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
         hyper_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 io");
+        token_ids_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::I32, {max_m});
+        embed_out_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::BF16, {max_m, hidden});
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
 
         store_->validate_tensor(lm + "hyper_connection_mixer.hc_norm.weight", safetensors::DType::F16,
                                 {static_cast<std::uint64_t>(hc_dim)});
@@ -1609,14 +1666,37 @@ public:
         if (tokens.size() == 1 && nvlink_all_reduce_ != nullptr &&
             (hc_dim % 128) == 0 && hc_dim <= 32768) {
             cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens.data(), sizeof(std::int32_t),
-                                       cudaMemcpyHostToDevice, stream), "h2d decode token");
+                                       cudaMemcpyHostToDevice, stream), "h2d decode token rank0");
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice h2d decode rank1");
+            cuda_check(cudaMemcpyAsync(token_ids_1_.data(), tokens.data(), sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream1), "h2d decode token rank1");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice decode rank0");
             if (ple_prelude_) {
                 ple_prelude_->prepare_m1_token(qs.state.rank[0].prelude_state, tokens[0], stream);
             }
+            auto launch_sharded_embed_rank = [&](int rank, int m_tok, cudaStream_t s) {
+                const int dev = cfg_.devices[static_cast<std::size_t>(rank)];
+                cuda_check(cudaSetDevice(dev), "setDevice sharded embed");
+                if (rank == 0) {
+                    embedding_lookup_sharded_bf16_kernel<<<dim3(32, m_tok), 256, 0, s>>>(
+                        embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+                        token_ids_.data_as<const std::int32_t>(),
+                        embed_out_.data_as<__nv_bfloat16>(),
+                        m_tok, hidden, 0, embed_split_0_);
+                    nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m_tok, s);
+                } else {
+                    embedding_lookup_sharded_bf16_kernel<<<dim3(32, m_tok), 256, 0, s>>>(
+                        embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+                        token_ids_1_.data_as<const std::int32_t>(),
+                        embed_out_1_.data_as<__nv_bfloat16>(),
+                        m_tok, hidden, embed_split_0_, vocab_);
+                    nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m_tok, s);
+                }
+            };
             if (!qs.decode_warmup_done) {
-                embedding_lookup_bf16_kernel<<<dim3(32, 1), 256, 0, stream>>>(
-                    embedding_.data_as<const __nv_bfloat16>(), token_ids_.data_as<const std::int32_t>(),
-                    embed_out_.data_as<__nv_bfloat16>(), 1, hidden);
+                launch_sharded_embed_rank(0, 1, stream);
+                launch_sharded_embed_rank(1, 1, stream1);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice warmup repeat");
                 cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
                 executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
                 launch_final_all_ranks(0);
@@ -1631,9 +1711,7 @@ public:
                     cuda_check(cudaSetDevice(cfg_.devices[0]), "capture rank0 setDevice");
                     cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
                                "begin capture rank0");
-                    embedding_lookup_bf16_kernel<<<dim3(32, 1), 256, 0, stream>>>(
-                        embedding_.data_as<const __nv_bfloat16>(), token_ids_.data_as<const std::int32_t>(),
-                        embed_out_.data_as<__nv_bfloat16>(), 1, hidden);
+                    launch_sharded_embed_rank(0, 1, stream);
                     cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
                     executor_->forward_rank(0, hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
                     launch_final_hc_and_head(
@@ -1644,6 +1722,7 @@ public:
                     cuda_check(cudaSetDevice(cfg_.devices[1]), "capture rank1 setDevice");
                     cuda_check(cudaStreamBeginCapture(stream1, cudaStreamCaptureModeThreadLocal),
                                "begin capture rank1");
+                    launch_sharded_embed_rank(1, 1, stream1);
                     executor_->forward_rank(1, nullptr, nullptr, 1, 1, qs.state);
                     launch_final_hc_and_head(
                         1, executor_->rank_output_bf16(1), 0, hc_dim, hc, hc_lowrank, hidden,
@@ -1692,11 +1771,25 @@ public:
                 qs.decode_warmup_done = false;
                 qs.max_seen_m = m;
             }
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill embed rank0");
             cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens.data() + off, m * sizeof(std::int32_t),
-                                       cudaMemcpyHostToDevice, stream), "h2d tokens");
-            embedding_lookup_bf16_kernel<<<dim3(32, m), 256, 0, stream>>>(
-                embedding_.data_as<const __nv_bfloat16>(), token_ids_.data_as<const std::int32_t>(),
-                embed_out_.data_as<__nv_bfloat16>(), m, hidden);
+                                       cudaMemcpyHostToDevice, stream), "h2d tokens rank0");
+            embedding_lookup_sharded_bf16_kernel<<<dim3(32, m), 256, 0, stream>>>(
+                embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+                token_ids_.data_as<const std::int32_t>(),
+                embed_out_.data_as<__nv_bfloat16>(), m, hidden, 0, embed_split_0_);
+            nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m, stream);
+
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice prefill embed rank1");
+            cuda_check(cudaMemcpyAsync(token_ids_1_.data(), tokens.data() + off, m * sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream1), "h2d tokens rank1");
+            embedding_lookup_sharded_bf16_kernel<<<dim3(32, m), 256, 0, stream1>>>(
+                embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+                token_ids_1_.data_as<const std::int32_t>(),
+                embed_out_1_.data_as<__nv_bfloat16>(), m, hidden, embed_split_0_, vocab_);
+            nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m, stream1);
+
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill repeat");
             cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), m, hc, hidden, stream);
             if (ple_prelude_) {
                 ple_prelude_->set_active_tokens(tokens.data() + off, m);
@@ -1853,16 +1946,18 @@ private:
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
     std::shared_ptr<PlePeerSync> ple_sync_;
     std::optional<cuda::DeviceBufferPool> pool_;
+    std::optional<cuda::DeviceBufferPool> pool1_;
     std::array<HeadRankState, 2> head_ranks_;
     std::array<std::shared_ptr<runtime::SharedLayerExecutionContext>, 2> shared_exec_ctxs_;
     cuda::PinnedHostBuffer head_logits_host_;
     PlePreludeRange* ple_prelude_ = nullptr;
     int vocab_ = 248320;
+    int embed_split_0_ = 124160;
     int probe_hc_lowrank_ = 256;
     int passes_ = 1;
     std::vector<std::int32_t> eos_;
-    cuda::DeviceTensor embedding_;
-    cuda::DeviceTensor token_ids_, embed_out_, hyper_in_, hyper_out_;
+    cuda::DeviceTensor embedding_, embedding_1_;
+    cuda::DeviceTensor token_ids_, token_ids_1_, embed_out_, embed_out_1_, hyper_in_, hyper_out_;
     std::unique_ptr<LoopedQwen4Tp2Executor> executor_;
     std::unique_ptr<Rank1GraphLauncher> rank1_launcher_;
 };
