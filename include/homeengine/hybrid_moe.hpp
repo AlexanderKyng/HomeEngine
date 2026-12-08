@@ -219,13 +219,15 @@ struct SharedMoeScratch {
                      int inter_dim,
                      int max_tokens,
                      bool use_exl3,
-                     bool use_w8a8_exl3);
+                     bool use_w8a8_exl3,
+                     int shared_inter_dim = -1);
 
     int device = 0;
     int num_experts = 0;
     int topk = 0;
     int hidden_dim = 0;
     int inter_dim = 0;
+    int shared_inter_dim = 0;
     int max_tokens = 0;
     bool use_exl3 = false;
     bool use_w8a8_exl3 = false;
@@ -337,7 +339,10 @@ public:
                       cuda::DeviceBufferPool& weight_pool,
                       cuda::DeviceBufferPool& scratch_pool,
                       std::shared_ptr<HybridMoeWorkspace> shared_workspace = {},
-                      std::shared_ptr<SharedMoeScratch> shared_scratch = {});
+                      std::shared_ptr<SharedMoeScratch> shared_scratch = {},
+                      int shared_inter_dim = -1,
+                      int ep_expert_begin = 0,
+                      int ep_global_num_experts = -1);
     ~HybridMoeExecutor() noexcept;
     HybridMoeExecutor(HybridMoeExecutor&&) noexcept = default;
     HybridMoeExecutor& operator=(HybridMoeExecutor&&) noexcept = default;
@@ -461,6 +466,7 @@ private:
                           int num_tokens,
                           int topk,
                           int num_experts,
+                          int inter_dim,
                           cudaStream_t compute_stream);
 
     void run_gpu_exl3_routed(const void* input_bf16,
@@ -474,6 +480,9 @@ private:
     int topk_ = 10;
     int hidden_dim_ = 2560;
     int inter_dim_ = 640;
+    int shared_inter_dim_ = 640;
+    int ep_expert_begin_ = 0;
+    int ep_global_num_experts_ = 512;
     int max_tokens_ = 1;
     bool finalized_ = false;
     bool has_cpu_experts_ = false;

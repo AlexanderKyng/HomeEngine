@@ -1171,6 +1171,54 @@ HyperConnectionWeights load_hc_weights(const CheckpointStore& store,
     return hc;
 }
 
+struct CommonMoeTopology {
+    int tp_rank = 0;
+    int tp_size = 1;
+    bool use_ep2 = false;
+    int local_num_experts = 0;
+    int ep_expert_begin = 0;
+    int routed_inter = 0;
+    int shared_inter = 0;
+    int routed_n_begin = 0;
+};
+
+CommonMoeTopology resolve_common_moe_topology(
+    int num_experts,
+    int moe_intermediate_size,
+    int shared_expert_intermediate_size,
+    LayerPrecisionMode precision_mode,
+    bool w8a8_exl3,
+    bool has_cpu_experts,
+    int tp_rank,
+    int tp_size) {
+    const int effective_tp = std::max(1, tp_size);
+    const bool use_ep2 =
+        (effective_tp == 2) &&
+        (precision_mode == LayerPrecisionMode::Exl3) &&
+        w8a8_exl3 &&
+        !has_cpu_experts &&
+        ((num_experts % 2) == 0) &&
+        ((moe_intermediate_size % 128) == 0) &&
+        ((shared_expert_intermediate_size / effective_tp) % 128) == 0;
+    CommonMoeTopology t;
+    t.tp_rank = tp_rank;
+    t.tp_size = effective_tp;
+    t.use_ep2 = use_ep2;
+    t.shared_inter = shared_expert_intermediate_size / effective_tp;
+    if (use_ep2) {
+        t.local_num_experts = num_experts / effective_tp;
+        t.ep_expert_begin = tp_rank * t.local_num_experts;
+        t.routed_inter = moe_intermediate_size;
+        t.routed_n_begin = 0;
+    } else {
+        t.local_num_experts = num_experts;
+        t.ep_expert_begin = 0;
+        t.routed_inter = moe_intermediate_size / effective_tp;
+        t.routed_n_begin = tp_rank * t.routed_inter;
+    }
+    return t;
+}
+
 CommonMoeWeights load_common_moe_weights(
     const CheckpointStore& store,
     int layer_idx,
@@ -1187,10 +1235,14 @@ CommonMoeWeights load_common_moe_weights(
     HybridMoeExecutor& moe,
     int tp_rank = 0,
     int tp_size = 1) {
-    const int effective_tp = std::max(1, tp_size);
+    const bool has_cpu_experts = !cpu_exl3_experts.empty() || !cpu_exl3_expert_ids.empty();
+    const CommonMoeTopology topo = resolve_common_moe_topology(
+        num_experts, moe_intermediate_size, shared_expert_intermediate_size,
+        precision_mode, w8a8_exl3, has_cpu_experts, tp_rank, tp_size);
+    const int effective_tp = topo.tp_size;
     const std::uint64_t H = static_cast<std::uint64_t>(hidden_size);
-    const std::uint64_t inter = static_cast<std::uint64_t>(moe_intermediate_size);
-    const std::uint64_t shared_inter = static_cast<std::uint64_t>(shared_expert_intermediate_size);
+    const std::uint64_t inter = static_cast<std::uint64_t>(topo.routed_inter);
+    const std::uint64_t shared_inter = static_cast<std::uint64_t>(topo.shared_inter);
     const bool use_zankich = (precision_mode == LayerPrecisionMode::ZankichQuantized);
     const bool use_exl3 = (precision_mode == LayerPrecisionMode::Exl3);
 
@@ -1198,7 +1250,7 @@ CommonMoeWeights load_common_moe_weights(
         if (!use_exl3 || !w8a8_exl3) {
             throw std::invalid_argument("TP>1 MoE requires EXL3 W8A8 mode");
         }
-        if (!cpu_exl3_experts.empty() || !cpu_exl3_expert_ids.empty()) {
+        if (has_cpu_experts) {
             throw std::invalid_argument("TP>1 MoE does not support CPU-resident EXL3 experts");
         }
         if ((moe_intermediate_size % effective_tp) != 0 ||
@@ -1207,9 +1259,9 @@ CommonMoeWeights load_common_moe_weights(
         }
     }
 
-    const int local_inter = moe_intermediate_size / effective_tp;
-    const int local_shared_inter = shared_expert_intermediate_size / effective_tp;
-    const int inter_begin = tp_rank * local_inter;
+    const int local_inter = topo.routed_inter;
+    const int local_shared_inter = topo.shared_inter;
+    const int inter_begin = topo.routed_n_begin;
     const int shared_inter_begin = tp_rank * local_shared_inter;
     const std::pair<int, int> full_h_range{0, hidden_size};
     const std::pair<int, int> shared_n_range{shared_inter_begin, local_shared_inter};
@@ -1257,17 +1309,18 @@ CommonMoeWeights load_common_moe_weights(
             moe.enable_exl3_shared_expert();
         }
 
-        for (int e = 0; e < num_experts; ++e) {
+        for (int local_e = 0; local_e < topo.local_num_experts; ++local_e) {
+            const int e = topo.ep_expert_begin + local_e;
             auto exl3_it = cpu_exl3_experts.find(e);
             if (exl3_it != cpu_exl3_experts.end()) {
-                if (!moe.has_cpu_exl3_expert(e)) {
-                    moe.set_cpu_exl3_expert(e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
+                if (!moe.has_cpu_exl3_expert(local_e)) {
+                    moe.set_cpu_exl3_expert(local_e, load_exl3_expert(exl3_it->second, hidden_size, moe_intermediate_size));
                 }
                 continue;
             }
             const std::string ep = "mlp.experts." + std::to_string(e) + ".";
             if (cpu_id_set.find(e) != cpu_id_set.end()) {
-                if (!moe.has_cpu_exl3_expert(e)) {
+                if (!moe.has_cpu_exl3_expert(local_e)) {
                     OwnedExl3Expert ex;
                     ex.gate = load_exl3_cpu_proj_from_store(
                         store, layer_idx, ep + "gate_proj", hidden_size, moe_intermediate_size);
@@ -1275,7 +1328,7 @@ CommonMoeWeights load_common_moe_weights(
                         store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size);
                     ex.down = load_exl3_cpu_proj_from_store(
                         store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size);
-                    moe.set_cpu_exl3_expert(e, std::move(ex));
+                    moe.set_cpu_exl3_expert(local_e, std::move(ex));
                 }
                 continue;
             }
@@ -1293,7 +1346,7 @@ CommonMoeWeights load_common_moe_weights(
                     store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size,
                     inter_begin, local_inter, std::span<const std::pair<int, int>>(&full_h_range, 1),
                     weight_pool, load_stream);
-                moe.set_gpu_w8a8_expert(e, std::move(ex));
+                moe.set_gpu_w8a8_expert(local_e, std::move(ex));
             } else {
                 OwnedGpuExl3Expert ex;
                 ex.gate = load_exl3_gpu_proj(
@@ -1302,7 +1355,7 @@ CommonMoeWeights load_common_moe_weights(
                     store, layer_idx, ep + "up_proj", hidden_size, moe_intermediate_size, weight_pool);
                 ex.down = load_exl3_gpu_proj(
                     store, layer_idx, ep + "down_proj", moe_intermediate_size, hidden_size, weight_pool);
-                moe.set_gpu_exl3_expert(e, std::move(ex));
+                moe.set_gpu_exl3_expert(local_e, std::move(ex));
             }
         }
         moe.finalize();
@@ -1770,11 +1823,14 @@ void append_hc_and_moe_weight_capacities(
     const CheckpointStore* store = nullptr,
     int layer_idx = 0,
     int tp_size = 1) {
-    const std::size_t effective_tp = static_cast<std::size_t>(std::max(1, tp_size));
+    const bool has_cpu_experts = !cpu_exl3_experts.empty() || !cpu_exl3_expert_ids.empty();
+    const CommonMoeTopology topo = resolve_common_moe_topology(
+        num_experts, moe_intermediate_size, shared_expert_intermediate_size,
+        precision_mode, w8a8_exl3, has_cpu_experts, 0, tp_size);
     const std::size_t H = static_cast<std::size_t>(hidden_size);
     const std::size_t hc_dim = static_cast<std::size_t>(hc_count) * H;
-    const std::size_t inter = static_cast<std::size_t>(moe_intermediate_size) / effective_tp;
-    const std::size_t shared_inter = static_cast<std::size_t>(shared_expert_intermediate_size) / effective_tp;
+    const std::size_t inter = static_cast<std::size_t>(topo.routed_inter);
+    const std::size_t shared_inter = static_cast<std::size_t>(topo.shared_inter);
     const bool use_zankich = (precision_mode == LayerPrecisionMode::ZankichQuantized);
     const bool use_exl3 = (precision_mode == LayerPrecisionMode::Exl3);
 
@@ -1820,7 +1876,8 @@ void append_hc_and_moe_weight_capacities(
         caps.push_back(H * sizeof(std::uint16_t));
     }
 
-    for (int e = 0; e < num_experts; ++e) {
+    for (int local_e = 0; local_e < topo.local_num_experts; ++local_e) {
+        const int e = topo.ep_expert_begin + local_e;
         if (cpu_exl3_experts.find(e) != cpu_exl3_experts.end() ||
             cpu_id_set.find(e) != cpu_id_set.end()) {
             continue;
@@ -1900,9 +1957,16 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
                                           int num_experts_per_tok,
                                           int moe_intermediate_size,
                                           bool use_exl3 = false,
-                                          bool use_w8a8_exl3 = false) {
+                                          bool use_w8a8_exl3 = false,
+                                          int shared_moe_inter_size = -1,
+                                          int ep_global_num_experts = -1) {
+    const int effective_shared_inter =
+        (shared_moe_inter_size > 0) ? shared_moe_inter_size : moe_intermediate_size;
+    const int router_experts =
+        (ep_global_num_experts > 0) ? ep_global_num_experts : num_experts;
     const std::size_t H = static_cast<std::size_t>(hidden_size);
     const std::size_t inter = static_cast<std::size_t>(moe_intermediate_size);
+    const std::size_t shared_inter = static_cast<std::size_t>(effective_shared_inter);
     const std::size_t pairs = max_tokens * static_cast<std::size_t>(num_experts_per_tok);
 
     // HybridMoeExecutor scratch (10 base tensors: d_mid_bf16 is allocated once below if exl3, else here).
@@ -1920,9 +1984,9 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(max_tokens * H * sizeof(float));
     caps.push_back(max_tokens * H * sizeof(std::uint16_t));
     caps.push_back(max_tokens * H * sizeof(std::uint16_t));
-    caps.push_back(max_tokens * inter * sizeof(std::uint16_t));
-    caps.push_back(max_tokens * inter * sizeof(std::uint16_t));
-    caps.push_back(max_tokens * inter * sizeof(std::uint16_t));
+    caps.push_back(max_tokens * shared_inter * sizeof(std::uint16_t));
+    caps.push_back(max_tokens * shared_inter * sizeof(std::uint16_t));
+    caps.push_back(max_tokens * shared_inter * sizeof(std::uint16_t));
     caps.push_back(max_tokens * H * sizeof(std::uint16_t));
     caps.push_back(max_tokens * sizeof(std::uint16_t));
 
@@ -1931,7 +1995,7 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
         caps.push_back(static_cast<std::size_t>(num_experts) *
                        sizeof(cuda::Exl3W8A8GpuExpertPtrs));
         caps.push_back(sizeof(cuda::Exl3W8A8GpuExpertPtrs));
-        const std::size_t max_k = std::max(H, inter);
+        const std::size_t max_k = std::max({H, inter, shared_inter});
         caps.push_back(pairs * max_k * sizeof(std::uint16_t));
         caps.push_back(pairs * max_k * sizeof(std::int8_t));
         caps.push_back(pairs * sizeof(float));
@@ -1943,7 +2007,7 @@ void append_hc_and_moe_scratch_capacities(std::vector<std::size_t>& caps,
         (use_exl3 && use_w8a8_exl3 && ((hidden_size * hc_count) % 32) == 0 && (hc_lowrank % 32) == 0);
     append_common_hc_moe_router_capacities(
         caps, max_tokens, hidden_size, hc_count, hc_lowrank,
-        num_experts, num_experts_per_tok, use_exl3, use_int8_hc);
+        router_experts, num_experts_per_tok, use_exl3, use_int8_hc);
 
     if (use_exl3) {
         // HybridMoeExecutor GPU EXL3 / W8A8 MoE scratch.
@@ -2548,18 +2612,27 @@ struct SharedLayerExecutionContext::Impl {
           local_v_heads(cfg.linear_num_value_heads / tp_size),
           local_q_heads(cfg.attn.num_attention_heads / tp_size),
           local_kv_heads(cfg.attn.num_key_value_heads / tp_size),
-          local_inter_dim(cfg.moe_intermediate_size / tp_size),
+          moe_topo(resolve_common_moe_topology(
+              cfg.num_experts,
+              cfg.moe_intermediate_size,
+              cfg.shared_expert_intermediate_size,
+              cfg.precision_mode,
+              use_exl3 && cfg.enable_exl3_w8a8_dense,
+              !cfg.cpu_exl3_expert_ids_by_layer.empty() || !cfg.cpu_exl3_experts_by_layer.empty(),
+              cfg.tp_rank,
+              tp_size)),
+          local_inter_dim(moe_topo.routed_inter),
           max_m(cfg.max_batch_size * cfg.effective_max_forward_seq_len()),
           bf16_gemm(std::make_shared<cuda::CublasBf16Gemm>(cfg.device_id, kBf16GemmWorkspaceBytes)),
           cpu_moe_workspace(cfg.shared_cpu_moe_workspace
                                 ? cfg.shared_cpu_moe_workspace
                                 : std::make_shared<HybridMoeWorkspace>(
-                                      max_m, cfg.num_experts_per_tok, cfg.num_experts,
-                                      cfg.hidden_size, local_inter_dim)),
+                                      max_m, cfg.num_experts_per_tok, moe_topo.local_num_experts,
+                                      cfg.hidden_size, moe_topo.routed_inter)),
           moe_scratch(std::make_shared<SharedMoeScratch>(
-              cfg.device_id, cfg.num_experts, cfg.num_experts_per_tok,
-              cfg.hidden_size, local_inter_dim, max_m,
-              use_exl3, use_exl3 && cfg.enable_exl3_w8a8_dense)),
+              cfg.device_id, moe_topo.local_num_experts, cfg.num_experts_per_tok,
+              cfg.hidden_size, moe_topo.routed_inter, max_m,
+              use_exl3, use_exl3 && cfg.enable_exl3_w8a8_dense, moe_topo.shared_inter)),
           shared_pool(cfg.device_id, [&] {
               const std::size_t M = static_cast<std::size_t>(max_m);
               const std::size_t B = static_cast<std::size_t>(cfg.max_batch_size);
@@ -2655,6 +2728,7 @@ struct SharedLayerExecutionContext::Impl {
     int local_v_heads = 0;
     int local_q_heads = 0;
     int local_kv_heads = 0;
+    CommonMoeTopology moe_topo{};
     int local_inter_dim = 0;
     int max_m = 0;
 
@@ -2768,16 +2842,28 @@ struct Qwen38FlashNextLayer0::Impl {
                                : (shared_gemm ? std::move(shared_gemm)
                                               : std::make_shared<cuda::CublasBf16Gemm>(
                                                     cfg.device_id, kBf16GemmWorkspaceBytes))),
-          moe(cfg.device_id,
+          moe_topo(resolve_common_moe_topology(
               cfg.num_experts,
+              cfg.moe_intermediate_size,
+              cfg.shared_expert_intermediate_size,
+              cfg.precision_mode,
+              cfg.enable_exl3_w8a8_gdn_dense,
+              !cfg.cpu_exl3_experts.empty() || !cfg.cpu_exl3_expert_ids.empty(),
+              cfg.tp_rank,
+              std::max(1, cfg.tp_size))),
+          moe(cfg.device_id,
+              moe_topo.local_num_experts,
               cfg.num_experts_per_tok,
               cfg.hidden_size,
-              cfg.moe_intermediate_size / std::max(1, cfg.tp_size),
+              moe_topo.routed_inter,
               cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
               weight_pool,
               scratch_pool,
               shared_ctx ? shared_ctx->impl->cpu_moe_workspace : cfg.shared_cpu_moe_workspace,
-              shared_ctx ? shared_ctx->impl->moe_scratch : nullptr) {
+              shared_ctx ? shared_ctx->impl->moe_scratch : nullptr,
+              moe_topo.shared_inter,
+              moe_topo.ep_expert_begin,
+              cfg.num_experts) {
         if (!shared_ctx &&
             (cfg.precision_mode != LayerPrecisionMode::Exl3 || cfg.enable_exl3_w8a8_gdn_dense)) {
             owned_w8a8_ws_tensor = cuda::DeviceTensor::allocate(
@@ -2789,6 +2875,7 @@ struct Qwen38FlashNextLayer0::Impl {
 
     int device = 0;
     bool loaded = false;
+    CommonMoeTopology moe_topo{};
 
     std::shared_ptr<SharedLayerExecutionContext> shared_ctx;
     std::shared_ptr<cuda::CublasBf16Gemm> bf16_gemm;
@@ -2917,9 +3004,18 @@ std::vector<std::size_t> build_weight_pool_capacities(const Layer0Config& cfg) {
 
 std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) {
     const bool use_exl3 = (cfg.precision_mode == LayerPrecisionMode::Exl3);
+    const CommonMoeTopology moe_topo = resolve_common_moe_topology(
+        cfg.num_experts,
+        cfg.moe_intermediate_size,
+        cfg.shared_expert_intermediate_size,
+        cfg.precision_mode,
+        cfg.enable_exl3_w8a8_gdn_dense,
+        !cfg.cpu_exl3_experts.empty() || !cfg.cpu_exl3_expert_ids.empty(),
+        cfg.tp_rank,
+        std::max(1, cfg.tp_size));
     if (cfg.shared_exec_ctx) {
         return build_moe_table_pool_capacities(
-            cfg.num_experts, use_exl3, cfg.enable_exl3_w8a8_gdn_dense);
+            moe_topo.local_num_experts, use_exl3, cfg.enable_exl3_w8a8_gdn_dense);
     }
     const int tp_size = std::max(1, cfg.tp_size);
     const std::size_t M = static_cast<std::size_t>(cfg.max_batch_size) *
@@ -2930,7 +3026,6 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
     const int key_dim = k_heads * cfg.linear_key_head_dim;
     const int value_dim = v_heads * cfg.linear_value_head_dim;
     const int conv_dim = 2 * key_dim + value_dim;
-    const int local_inter = cfg.moe_intermediate_size / tp_size;
 
     std::vector<std::size_t> caps;
     caps.reserve(64);
@@ -2942,8 +3037,8 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
 
     append_hc_and_moe_scratch_capacities(
         caps, M, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
-        cfg.num_experts, cfg.num_experts_per_tok, local_inter,
-        use_exl3, cfg.enable_exl3_w8a8_gdn_dense);
+        moe_topo.local_num_experts, cfg.num_experts_per_tok, moe_topo.routed_inter,
+        use_exl3, cfg.enable_exl3_w8a8_gdn_dense, moe_topo.shared_inter, cfg.num_experts);
 
     append_gdn_only_scratch_capacities(
         caps, cfg.max_batch_size, cfg.effective_max_forward_seq_len(),
@@ -3587,16 +3682,28 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
           bf16_gemm(shared_ctx ? shared_ctx->impl->bf16_gemm
                                : (shared_gemm ? std::move(shared_gemm)
                                               : std::make_shared<cuda::CublasBf16Gemm>(cfg.device_id, 0ull))),
-          moe(cfg.device_id,
+          moe_topo(resolve_common_moe_topology(
               cfg.num_experts,
+              cfg.moe_intermediate_size,
+              cfg.shared_expert_intermediate_size,
+              cfg.precision_mode,
+              cfg.enable_exl3_w8a8_qsa_dense,
+              !cfg.cpu_exl3_experts.empty() || !cfg.cpu_exl3_expert_ids.empty(),
+              cfg.tp_rank,
+              std::max(1, cfg.tp_size))),
+          moe(cfg.device_id,
+              moe_topo.local_num_experts,
               cfg.num_experts_per_tok,
               cfg.hidden_size,
-              cfg.moe_intermediate_size / std::max(1, cfg.tp_size),
+              moe_topo.routed_inter,
               cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
               weight_pool,
               scratch_pool,
               shared_ctx ? shared_ctx->impl->cpu_moe_workspace : cfg.shared_cpu_moe_workspace,
-              shared_ctx ? shared_ctx->impl->moe_scratch : nullptr) {
+              shared_ctx ? shared_ctx->impl->moe_scratch : nullptr,
+              moe_topo.shared_inter,
+              moe_topo.ep_expert_begin,
+              cfg.num_experts) {
         if (!shared_ctx && cfg.enable_exl3_w8a8_qsa_dense) {
             owned_w8a8_ws_tensor = cuda::DeviceTensor::allocate(
                 scratch_pool, safetensors::DType::U8,
@@ -3607,6 +3714,7 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
 
     int device = 0;
     bool loaded = false;
+    CommonMoeTopology moe_topo{};
 
     std::shared_ptr<SharedLayerExecutionContext> shared_ctx;
     std::shared_ptr<cuda::CublasBf16Gemm> bf16_gemm;
@@ -3732,15 +3840,23 @@ std::vector<std::size_t> build_full_attn_weight_pool_capacities(const FullAttent
 
 std::vector<std::size_t> build_full_attn_scratch_pool_capacities(const FullAttentionConfig& cfg) {
     const bool use_exl3 = (cfg.precision_mode == LayerPrecisionMode::Exl3);
+    const CommonMoeTopology moe_topo = resolve_common_moe_topology(
+        cfg.num_experts,
+        cfg.moe_intermediate_size,
+        cfg.shared_expert_intermediate_size,
+        cfg.precision_mode,
+        cfg.enable_exl3_w8a8_qsa_dense,
+        !cfg.cpu_exl3_experts.empty() || !cfg.cpu_exl3_expert_ids.empty(),
+        cfg.tp_rank,
+        std::max(1, cfg.tp_size));
     if (cfg.shared_exec_ctx) {
         return build_moe_table_pool_capacities(
-            cfg.num_experts, use_exl3, cfg.enable_exl3_w8a8_qsa_dense);
+            moe_topo.local_num_experts, use_exl3, cfg.enable_exl3_w8a8_qsa_dense);
     }
     const int tp_size = std::max(1, cfg.tp_size);
     QsaAttentionConfig local_attn = cfg.attn;
     local_attn.num_attention_heads /= tp_size;
     local_attn.num_key_value_heads /= tp_size;
-    const int local_inter = cfg.moe_intermediate_size / tp_size;
     const std::size_t B = static_cast<std::size_t>(cfg.max_batch_size);
     const std::size_t S = static_cast<std::size_t>(cfg.max_seq_len);
     const std::size_t M = B * static_cast<std::size_t>(cfg.effective_max_forward_seq_len());
@@ -3759,8 +3875,8 @@ std::vector<std::size_t> build_full_attn_scratch_pool_capacities(const FullAtten
 
     append_hc_and_moe_scratch_capacities(
         caps, M, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank,
-        cfg.num_experts, cfg.num_experts_per_tok, local_inter,
-        use_exl3, cfg.enable_exl3_w8a8_qsa_dense);
+        moe_topo.local_num_experts, cfg.num_experts_per_tok, moe_topo.routed_inter,
+        use_exl3, cfg.enable_exl3_w8a8_qsa_dense, moe_topo.shared_inter, cfg.num_experts);
 
     append_qsa_only_scratch_capacities(
         caps, B, S, M, cfg.hidden_size, local_attn,

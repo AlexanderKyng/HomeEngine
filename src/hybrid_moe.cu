@@ -39,6 +39,24 @@ void split_topk_ids_by_residency_kernel(const std::int32_t* __restrict__ topk_id
 }
 
 __global__ __launch_bounds__(256)
+void filter_ep_topk_ids_kernel(const std::int32_t* __restrict__ topk_ids,
+                               std::int32_t* __restrict__ local_ids,
+                               int total_pairs,
+                               int expert_begin,
+                               int local_num_experts,
+                               int global_num_experts) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    const std::int32_t eid = topk_ids[idx];
+    if (eid < 0 || eid >= global_num_experts) {
+        local_ids[idx] = -1;
+        return;
+    }
+    const std::int32_t local_id = eid - expert_begin;
+    local_ids[idx] = (local_id >= 0 && local_id < local_num_experts) ? local_id : -1;
+}
+
+__global__ __launch_bounds__(256)
 void fill_shared_expert_routes_kernel(std::int32_t* ids, float* weights, int count) {
     const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < count) {
@@ -133,9 +151,12 @@ std::vector<std::size_t> build_shared_moe_scratch_capacities(int num_experts,
                                                              int inter_dim,
                                                              int max_tokens,
                                                              bool use_exl3,
-                                                             bool use_w8a8_exl3) {
+                                                             bool use_w8a8_exl3,
+                                                             int shared_inter_dim_in = -1) {
+    const int effective_shared_inter = (shared_inter_dim_in > 0) ? shared_inter_dim_in : inter_dim;
     const std::size_t H = static_cast<std::size_t>(hidden_dim);
     const std::size_t inter = static_cast<std::size_t>(inter_dim);
+    const std::size_t shared_inter = static_cast<std::size_t>(effective_shared_inter);
     const std::size_t pairs = static_cast<std::size_t>(max_tokens) * topk;
     const std::size_t T = static_cast<std::size_t>(max_tokens);
 
@@ -147,9 +168,9 @@ std::vector<std::size_t> build_shared_moe_scratch_capacities(int num_experts,
     caps.push_back(T * H * sizeof(float));
     caps.push_back(T * H * sizeof(std::uint16_t));
     caps.push_back(T * H * sizeof(std::uint16_t));
-    caps.push_back(T * inter * sizeof(std::uint16_t));
-    caps.push_back(T * inter * sizeof(std::uint16_t));
-    caps.push_back(T * inter * sizeof(std::uint16_t));
+    caps.push_back(T * shared_inter * sizeof(std::uint16_t));
+    caps.push_back(T * shared_inter * sizeof(std::uint16_t));
+    caps.push_back(T * shared_inter * sizeof(std::uint16_t));
     caps.push_back(T * H * sizeof(std::uint16_t));
     caps.push_back(T * sizeof(std::uint16_t));
 
@@ -166,7 +187,7 @@ std::vector<std::size_t> build_shared_moe_scratch_capacities(int num_experts,
         caps.push_back(T * sizeof(std::uint16_t));
 
         if (use_w8a8_exl3) {
-            const std::size_t max_k = std::max(H, inter);
+            const std::size_t max_k = std::max({H, inter, shared_inter});
             const std::size_t m1_pair_i8_bytes = std::max<std::size_t>(
                 static_cast<std::size_t>(topk) * H + static_cast<std::size_t>(topk) * sizeof(float),
                 256);
@@ -178,8 +199,8 @@ std::vector<std::size_t> build_shared_moe_scratch_capacities(int num_experts,
         } else {
             caps.push_back(2 * pairs * H * sizeof(std::uint16_t));
             const std::size_t split_c_elems = cuda::exl3_max_split_c_elements(
-                max_tokens, {{hidden_dim, inter_dim}, {inter_dim, hidden_dim}}, 16);
-            caps.push_back(T * std::max(H, inter) * sizeof(std::uint16_t));
+                max_tokens, {{hidden_dim, effective_shared_inter}, {effective_shared_inter, hidden_dim}}, 16);
+            caps.push_back(T * std::max(H, shared_inter) * sizeof(std::uint16_t));
             caps.push_back(split_c_elems * sizeof(float));
         }
     }
@@ -249,19 +270,21 @@ SharedMoeScratch::SharedMoeScratch(int device_in,
                                    int inter_dim_in,
                                    int max_tokens_in,
                                    bool use_exl3_in,
-                                   bool use_w8a8_exl3_in)
+                                   bool use_w8a8_exl3_in,
+                                   int shared_inter_dim_in)
     : device(device_in),
       num_experts(num_experts_in),
       topk(topk_in),
       hidden_dim(hidden_dim_in),
       inter_dim(inter_dim_in),
+      shared_inter_dim(shared_inter_dim_in > 0 ? shared_inter_dim_in : inter_dim_in),
       max_tokens(max_tokens_in),
       use_exl3(use_exl3_in),
       use_w8a8_exl3(use_w8a8_exl3_in),
       pool(device_in,
            build_shared_moe_scratch_capacities(
                num_experts_in, topk_in, hidden_dim_in, inter_dim_in,
-               max_tokens_in, use_exl3_in, use_w8a8_exl3_in)) {
+               max_tokens_in, use_exl3_in, use_w8a8_exl3_in, shared_inter_dim_in)) {
     const std::size_t pairs = static_cast<std::size_t>(max_tokens) * topk;
     d_gpu_topk_ids = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {max_tokens, topk});
     d_cpu_topk_ids = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {max_tokens, topk});
@@ -270,9 +293,9 @@ SharedMoeScratch::SharedMoeScratch(int device_in,
     d_accum_f32 = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_tokens, hidden_dim});
     d_routed_gpu_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
     d_routed_cpu_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
-    d_shared_gate = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, inter_dim});
-    d_shared_up = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, inter_dim});
-    d_shared_mid = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, inter_dim});
+    d_shared_gate = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, shared_inter_dim});
+    d_shared_up = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, shared_inter_dim});
+    d_shared_mid = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, shared_inter_dim});
     d_shared_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
     d_shared_gate_logit = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_tokens, 1});
 
@@ -295,7 +318,7 @@ SharedMoeScratch::SharedMoeScratch(int device_in,
         d_shared_gate_logit_f16 = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_tokens, 1});
 
         if (use_w8a8_exl3) {
-            const int max_k = std::max(hidden_dim, inter_dim);
+            const int max_k = std::max({hidden_dim, inter_dim, shared_inter_dim});
             const std::size_t m1_pair_i8_bytes = std::max<std::size_t>(
                 static_cast<std::size_t>(topk) * hidden_dim + static_cast<std::size_t>(topk) * sizeof(float),
                 256);
@@ -310,9 +333,9 @@ SharedMoeScratch::SharedMoeScratch(int device_in,
             d_exl3_w8a8_shared_weights_f32 = cuda::DeviceTensor::allocate(
                 pool, safetensors::DType::F32, {max_tokens});
         } else {
-            const int k_max = std::max(hidden_dim, inter_dim);
+            const int k_max = std::max(hidden_dim, shared_inter_dim);
             const std::size_t split_c_elems = cuda::exl3_max_split_c_elements(
-                max_tokens, {{hidden_dim, inter_dim}, {inter_dim, hidden_dim}}, 16);
+                max_tokens, {{hidden_dim, shared_inter_dim}, {shared_inter_dim, hidden_dim}}, 16);
             d_exl3_a_had_f16 = cuda::DeviceTensor::allocate(
                 pool, safetensors::DType::F16, {2, static_cast<std::int64_t>(pairs), hidden_dim});
             d_exl3_lin_a_had_f16 = cuda::DeviceTensor::allocate(
@@ -347,12 +370,18 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
                                      cuda::DeviceBufferPool& weight_pool,
                                      cuda::DeviceBufferPool& scratch_pool,
                                      std::shared_ptr<HybridMoeWorkspace> shared_workspace,
-                                     std::shared_ptr<SharedMoeScratch> shared_scratch)
+                                     std::shared_ptr<SharedMoeScratch> shared_scratch,
+                                     int shared_inter_dim,
+                                     int ep_expert_begin,
+                                     int ep_global_num_experts)
     : device_(device),
       num_experts_(num_experts),
       topk_(topk),
       hidden_dim_(hidden_dim),
       inter_dim_(inter_dim),
+      shared_inter_dim_(shared_inter_dim > 0 ? shared_inter_dim : inter_dim),
+      ep_expert_begin_(ep_expert_begin),
+      ep_global_num_experts_(ep_global_num_experts > 0 ? ep_global_num_experts : num_experts),
       max_tokens_(max_tokens),
       weight_pool_(&weight_pool),
       scratch_pool_(&scratch_pool),
@@ -374,12 +403,16 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
     if (num_experts <= 0 || topk <= 0 || max_tokens <= 0) {
         throw std::invalid_argument("HybridMoeExecutor requires positive dimensions");
     }
+    if (ep_expert_begin_ < 0 || ep_expert_begin_ + num_experts_ > ep_global_num_experts_) {
+        throw std::invalid_argument("HybridMoeExecutor invalid EP expert slice range");
+    }
     if (shared_scratch_) {
         if (shared_scratch_->device != device ||
             shared_scratch_->num_experts != num_experts ||
             shared_scratch_->topk != topk ||
             shared_scratch_->hidden_dim != hidden_dim ||
             shared_scratch_->inter_dim != inter_dim ||
+            shared_scratch_->shared_inter_dim != shared_inter_dim_ ||
             shared_scratch_->max_tokens != max_tokens) {
             throw std::invalid_argument("SharedMoeScratch geometry mismatch");
         }
@@ -402,9 +435,9 @@ HybridMoeExecutor::HybridMoeExecutor(int device,
         d_accum_f32_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::F32, {max_tokens, hidden_dim});
         d_routed_gpu_out_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
         d_routed_cpu_out_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
-        d_shared_gate_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, inter_dim});
-        d_shared_up_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, inter_dim});
-        d_shared_mid_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, inter_dim});
+        d_shared_gate_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, shared_inter_dim_});
+        d_shared_up_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, shared_inter_dim_});
+        d_shared_mid_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, shared_inter_dim_});
         d_shared_out_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, hidden_dim});
         d_shared_gate_logit_ = cuda::DeviceTensor::allocate(scratch_pool, safetensors::DType::BF16, {max_tokens, 1});
     }
@@ -553,9 +586,9 @@ void HybridMoeExecutor::enable_exl3_shared_expert() {
 }
 
 void HybridMoeExecutor::set_shared_w8a8_expert(OwnedGpuW8A8Expert expert) {
-    if (expert.gate.k != hidden_dim_ || expert.gate.n != inter_dim_ ||
-        expert.up.k != hidden_dim_ || expert.up.n != inter_dim_ ||
-        expert.down.k != inter_dim_ || expert.down.n != hidden_dim_) {
+    if (expert.gate.k != hidden_dim_ || expert.gate.n != shared_inter_dim_ ||
+        expert.up.k != hidden_dim_ || expert.up.n != shared_inter_dim_ ||
+        expert.down.k != shared_inter_dim_ || expert.down.n != hidden_dim_) {
         throw std::invalid_argument("set_shared_w8a8_expert: expert dimensions mismatch MoE config");
     }
     if (!expert.gate.weights_nk_i8 || !expert.gate.weight_scales_n_f32 ||
@@ -700,6 +733,9 @@ void HybridMoeExecutor::finalize() {
     if (gpu_backend_count > 1) {
         throw std::runtime_error("HybridMoeExecutor cannot mix GPU W4A16, BF16, EXL3, and W8A8 expert backends in one layer");
     }
+    if (has_cpu_experts_ && (ep_expert_begin_ != 0 || ep_global_num_experts_ != num_experts_)) {
+        throw std::logic_error("HybridMoeExecutor EP expert slicing does not support CPU-resident experts");
+    }
 
     if (has_gpu_exl3_experts_) {
         uniform_gpu_exl3_gate_k2_ = same_gate_k2 ? first_gate_k2 : 0;
@@ -805,7 +841,7 @@ void HybridMoeExecutor::finalize() {
                     {static_cast<std::int64_t>(pairs) * static_cast<std::int64_t>(sizeof(cuda::Exl3MoeTile))});
                 d_exl3_num_tiles_ = cuda::DeviceTensor::allocate(*scratch_pool_, safetensors::DType::I32, {1});
             }
-            const int max_k = std::max(hidden_dim_, inter_dim_);
+            const int max_k = std::max({hidden_dim_, inter_dim_, shared_inter_dim_});
             if (!d_exl3_w8a8_transformed_bf16_) {
                 const std::size_t m1_pair_i8_bytes = std::max<std::size_t>(
                     static_cast<std::size_t>(topk_) * hidden_dim_ + static_cast<std::size_t>(topk_) * sizeof(float),
@@ -846,9 +882,9 @@ void HybridMoeExecutor::finalize() {
                     *scratch_pool_, safetensors::DType::F16, {max_tokens_, 1});
             }
             if (exl3_shared_expert_enabled_ && !d_exl3_lin_a_had_f16_) {
-                const int k_max = std::max(hidden_dim_, inter_dim_);
+                const int k_max = std::max(hidden_dim_, shared_inter_dim_);
                 const std::size_t split_c_elems = cuda::exl3_max_split_c_elements(
-                    max_tokens_, {{hidden_dim_, inter_dim_}, {inter_dim_, hidden_dim_}}, 16);
+                    max_tokens_, {{hidden_dim_, shared_inter_dim_}, {shared_inter_dim_, hidden_dim_}}, 16);
                 d_exl3_lin_a_had_f16_ = cuda::DeviceTensor::allocate(
                     *scratch_pool_, safetensors::DType::F16, {max_tokens_, k_max});
                 d_exl3_lin_split_c_f32_ = cuda::DeviceTensor::allocate(
@@ -912,11 +948,12 @@ void HybridMoeExecutor::run_gpu_w8a8_moe(const void* input_bf16,
                                          int num_tokens,
                                          int topk,
                                          int num_experts,
+                                         int inter_dim,
                                          cudaStream_t compute_stream) {
     auto execute = [&] {
         cuda::exl3_w8a8_moe_forward(input_bf16, experts, topk_ids, topk_weights, scratch,
                                     output_bf16, num_tokens, topk, num_experts,
-                                    hidden_dim_, inter_dim_, compute_stream);
+                                    hidden_dim_, inter_dim, compute_stream);
     };
     if (num_tokens != 1) {
         execute();
@@ -956,7 +993,7 @@ void HybridMoeExecutor::run_gpu_w8a8_moe(const void* input_bf16,
     for (const auto& entry : w8a8_moe_graphs_) {
         if (entry.pointers == pointers && entry.stream == compute_stream &&
             entry.topk == topk && entry.num_experts == num_experts &&
-            entry.hidden_dim == hidden_dim_ && entry.inter_dim == inter_dim_) {
+            entry.hidden_dim == hidden_dim_ && entry.inter_dim == inter_dim) {
             cuda::cuda_check(cudaGraphLaunch(entry.executable, compute_stream),
                              "cudaGraphLaunch(W8A8 MoE decode)");
             return;
@@ -1004,7 +1041,7 @@ void HybridMoeExecutor::run_gpu_w8a8_moe(const void* input_bf16,
         w8a8_moe_graphs_.erase(w8a8_moe_graphs_.begin());
     }
     w8a8_moe_graphs_.push_back(W8A8MoeGraphEntry{
-        pointers, compute_stream, topk, num_experts, hidden_dim_, inter_dim_, executable});
+        pointers, compute_stream, topk, num_experts, hidden_dim_, inter_dim, executable});
     cuda::cuda_check(cudaGraphLaunch(executable, compute_stream),
                      "cudaGraphLaunch(W8A8 MoE decode capture)");
 }
@@ -1154,6 +1191,7 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                 num_tokens,
                 topk_,
                 num_experts_,
+                inter_dim_,
                 compute_stream);
         } else {
             cuda::cuda_check(cudaMemsetAsync(s.d_routed_gpu_out.data(), 0, hidden_bytes, compute_stream),
@@ -1168,11 +1206,11 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                               s.d_shared_out, s.d_shared_gate_logit,
                               s.d_shared_in_f16, s.d_shared_gate_logit_f16,
                               s.d_exl3_lin_a_had_f16, s.d_exl3_lin_split_c_f32, 16,
-                              num_tokens, hidden_dim_, inter_dim_, compute_stream);
+                              num_tokens, hidden_dim_, shared_inter_dim_, compute_stream);
             return;
         }
-        const int req_k = std::max(hidden_dim_, inter_dim_);
-        const int req_n = std::max(hidden_dim_, inter_dim_);
+        const int req_k = std::max(hidden_dim_, shared_inter_dim_);
+        const int req_n = std::max(hidden_dim_, shared_inter_dim_);
         if (shared_params.w8a8_gemm != nullptr && shared_params.w8a8_act_i8 != nullptr &&
             shared_params.w8a8_act_scales_f32 != nullptr && shared_params.w8a8_accum_i32 != nullptr &&
             shared_params.w8a8_max_k >= req_k && shared_params.w8a8_max_n >= req_n) {
@@ -1222,7 +1260,7 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
                 run_dense_proj(input_bf16, up_proj, s.d_shared_up.data());
             }
             cuda::swiglu_bf16_raw(s.d_shared_gate.data(), s.d_shared_up.data(), s.d_shared_mid.data(),
-                                  num_tokens * inter_dim_, compute_stream);
+                                  num_tokens * shared_inter_dim_, compute_stream);
             run_dense_proj(s.d_shared_mid.data(), shared_w8a8_expert_.down, s.d_shared_out.data());
             run_shared_expert_gate(bf16_gemm, input_bf16, shared_params,
                                    s.d_shared_gate_logit, s.d_shared_in_f16,
@@ -1243,14 +1281,29 @@ void HybridMoeExecutor::forward(cuda::CublasBf16Gemm& bf16_gemm,
             num_tokens,
             1,
             1,
+            shared_inter_dim_,
             compute_stream);
         run_shared_expert_gate(bf16_gemm, input_bf16, shared_params,
                                s.d_shared_gate_logit, s.d_shared_in_f16,
                                s.d_shared_gate_logit_f16, num_tokens, hidden_dim_, compute_stream);
     };
 
+    const bool has_ep_filter = (ep_expert_begin_ != 0 || ep_global_num_experts_ != num_experts_);
     if (!has_cpu_experts_) {
-        run_gpu_routed(d_topk_ids);
+        const std::int32_t* gpu_topk_ids = d_topk_ids;
+        if (has_ep_filter) {
+            const int blocks = (total_pairs + 255) / 256;
+            filter_ep_topk_ids_kernel<<<blocks, 256, 0, compute_stream>>>(
+                d_topk_ids,
+                s.d_gpu_topk_ids.data_as<std::int32_t>(),
+                total_pairs,
+                ep_expert_begin_,
+                num_experts_,
+                ep_global_num_experts_);
+            cuda::cuda_check(cudaGetLastError(), "filter_ep_topk_ids_kernel");
+            gpu_topk_ids = s.d_gpu_topk_ids.data_as<std::int32_t>();
+        }
+        run_gpu_routed(gpu_topk_ids);
 
         run_shared();
 
