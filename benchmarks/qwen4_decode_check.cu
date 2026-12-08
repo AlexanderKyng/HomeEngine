@@ -6,6 +6,10 @@
 #include "homeengine/openai_server.hpp"
 #include "homeengine/qwen4_looped_backend.hpp"
 
+#include <cuda_runtime.h>
+extern "C" cudaError_t CUDARTAPI cudaProfilerStart(void);
+extern "C" cudaError_t CUDARTAPI cudaProfilerStop(void);
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -21,10 +25,18 @@ int main(int argc, char** argv) {
     const int steps = argc > 2 ? std::atoi(argv[2]) : 24;
 
     server::Qwen4LoopedBackendConfig cfg;
-    cfg.checkpoint_dir = "local/path";
+    if (const char* ckpt_env = std::getenv("QSA_PHASE0_CHECKPOINT"); ckpt_env && *ckpt_env) {
+        cfg.checkpoint_dir = ckpt_env;
+    } else {
+        cfg.checkpoint_dir = "local/path";
+    }
     cfg.adapter_path = ".investigate/looped-qwen4/ckpt_best_alesha_v3.safetensors";
     cfg.adapter_json = ".investigate/looped-qwen4/ckpt_best_alesha_v3.json";
-    cfg.tokenizer_dir = "local/path";
+    if (const char* tok_env = std::getenv("QSA_PHASE0_TOKENIZER"); tok_env && *tok_env) {
+        cfg.tokenizer_dir = tok_env;
+    } else {
+        cfg.tokenizer_dir = cfg.checkpoint_dir / "tokenizer-compat";
+    }
     cfg.model_id = "qwen4-check";
     cfg.loop_passes = passes;
     const bool vanilla = std::getenv("QSA_PHASE0_NO_ADAPTER") != nullptr;
@@ -128,9 +140,17 @@ int main(int argc, char** argv) {
     }
 
     if (argc > 3 && std::string(argv[3]) == "phase0") {
+        if (std::getenv("QSA_PHASE0_WARMUP") != nullptr) {
+            auto ws = backend->create_session();
+            (void)backend->forward_last_logits(*ws, prompt);
+            backend->destroy_session(*ws);
+        }
+        const bool use_profiler = std::getenv("QSA_PHASE0_CUDA_PROFILER") != nullptr;
         std::vector<std::int32_t> generated;
         auto session = backend->create_session();
+        if (use_profiler) cudaProfilerStart();
         auto logits = backend->forward_last_logits(*session, prompt);
+        if (use_profiler) cudaProfilerStop();
         std::ofstream logits_file;
         const char* logits_path = std::getenv("QSA_PHASE0_LOGITS_OUTPUT");
         if (logits_path && *logits_path) {

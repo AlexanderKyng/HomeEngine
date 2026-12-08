@@ -1660,6 +1660,27 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
             static_cast<std::size_t>(m) * num_experts_per_tok * sizeof(float),
             cudaMemcpyDeviceToDevice, stream), "capture MoE top-k weights");
     }
+    if (tp_rank == 0 && m > 1) {
+        static const char* route_hist_path = std::getenv("HOMEENGINE_MOE_ROUTE_HIST_OUT");
+        if (route_hist_path && *route_hist_path) {
+            std::vector<std::int32_t> host_ids(static_cast<std::size_t>(m) * num_experts_per_tok);
+            cuda::cuda_check(cudaMemcpyAsync(host_ids.data(), moe_s.topk_ids.data(),
+                host_ids.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream),
+                "copy MoE topk_ids for histogram");
+            cuda::cuda_check(cudaStreamSynchronize(stream), "sync MoE topk_ids histogram");
+            std::vector<int> counts(static_cast<std::size_t>(num_experts), 0);
+            for (const std::int32_t eid : host_ids) {
+                if (eid >= 0 && eid < num_experts) ++counts[static_cast<std::size_t>(eid)];
+            }
+            static std::ofstream hist_ofs(route_hist_path, std::ios::trunc);
+            if (hist_ofs) {
+                hist_ofs << m << ',' << num_experts;
+                for (int c : counts) hist_ofs << ',' << c;
+                hist_ofs << '\n';
+                hist_ofs.flush();
+            }
+        }
+    }
 
     SharedExpertExecParams shared_params;
     shared_params.use_exl3 = true;
