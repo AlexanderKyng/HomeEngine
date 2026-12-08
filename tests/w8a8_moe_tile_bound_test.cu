@@ -282,7 +282,16 @@ int main() {
         check(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
 
         const auto actual_tiles = num_tiles.download();
-        if (actual_tiles[0] != 3) throw std::runtime_error("expected 3 route tiles for 33 pairs");
+        const auto route_tiles = tiles.download();
+        if (actual_tiles[0] < 1) throw std::runtime_error("expected at least 1 route tile for 33 pairs");
+        int covered_pairs = 0;
+        for (int t = 0; t < actual_tiles[0]; ++t) {
+            covered_pairs += route_tiles[static_cast<std::size_t>(t)].len;
+        }
+        if (covered_pairs != kPairs) {
+            throw std::runtime_error("route tiles covered " + std::to_string(covered_pairs) +
+                                     " pairs, expected " + std::to_string(kPairs));
+        }
         const auto result = output.download();
         for (int token = 0; token < kNumTokens; ++token) {
             bool wrote_nonzero = false;
