@@ -1039,7 +1039,8 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------
     // Per-m configuration state. m values swept; buffers sized for max m.
     // ------------------------------------------------------------------
-    const std::vector<int> m_values = {8, 16, 32, 64, 128};
+    const std::vector<int> m_values = only_m > 0
+        ? std::vector<int>{only_m} : std::vector<int>{8, 16, 32, 64, 128};
     int m_max = m_values.back();
     int r_stride_max = ((m_max + BM - 1) / BM) * BM;
     const int R_pad = n_experts * r_stride_max;
