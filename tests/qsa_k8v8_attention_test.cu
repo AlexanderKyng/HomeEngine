@@ -772,7 +772,7 @@ void run_prefill_profile_case() {
 
 void verify_prefix_dispatch() {
     constexpr int batch = 1, seq = 257, heads = 8, kv_heads = 1, dim = 256;
-    constexpr int max_selected = 4, union_capacity = 4, prefix_cap = 256, cache = 257;
+    constexpr int max_selected = 32, union_capacity = 32, prefix_cap = 256, cache = 257;
     if (homeengine::runtime::qsa_k8v8_prefix_rows(0, seq) != 256 ||
         homeengine::runtime::qsa_k8v8_prefix_rows(255, 4) != 1 ||
         homeengine::runtime::qsa_k8v8_prefix_rows(256, 1) != 0) {
@@ -806,6 +806,9 @@ void verify_prefix_dispatch() {
     Device<float> dgate(gate_f32.size());
     Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(union_capacity),
         ducounts(1);
+    const std::size_t tc_workspace_bytes =
+        homeengine::runtime::qsa_sparse_gqa_tc_workspace_bytes(prefix_cap, max_selected, heads, dim);
+    Device<float> dtc_workspace(tc_workspace_bytes / sizeof(float));
     Device<int> dpast(1);
     Device<std::uint8_t> dmasks(union_capacity);
     Device<__nv_bfloat16> actual(seq * heads * dim), expected_prefix(prefix_cap * heads * dim),
@@ -819,7 +822,7 @@ void verify_prefix_dispatch() {
     homeengine::runtime::launch_qsa_sparse_gqa_forward(
         dq_prefix.p, dgate_prefix.p, dk_prefix.p, dv_prefix.p, dsel.p, dcounts.p,
         expected_prefix.p, 1, prefix_cap, prefix_cap, max_selected, heads, kv_heads, dim,
-        0, 0, stream);
+        0, 0, stream, dtc_workspace.p, tc_workspace_bytes, nullptr, 1);
     homeengine::runtime::launch_qsa_block_union(
         dsel.p + prefix_cap * max_selected, dcounts.p + prefix_cap, dblocks.p, dmasks.p, ducounts.p,
         1, 1, max_selected, union_capacity, stream);
@@ -835,7 +838,7 @@ void verify_prefix_dispatch() {
         prefix, dq8.p, dqs.p, dgate.p, dk8.p, dks.p, dv8.p, dvs.p,
         dsel.p, dcounts.p, dblocks.p, dmasks.p, ducounts.p, actual.p,
         batch, seq, 0, cache, max_selected, union_capacity, heads, kv_heads, dim,
-        0, stream, nullptr, nullptr);
+        0, stream, nullptr, nullptr, dtc_workspace.p, tc_workspace_bytes);
     check(cudaGetLastError());
     check(cudaStreamSynchronize(stream));
 
@@ -864,7 +867,7 @@ void verify_prefix_dispatch() {
         prefix, dq8.p, dqs.p, dgate.p, dk8.p, dks.p, dv8.p, dvs.p,
         dsel.p + 255 * max_selected, dcounts.p + 255, dblocks.p, dmasks.p, ducounts.p, actual.p,
         1, 1, past_at_capture, cache, max_selected, union_capacity, heads, kv_heads, dim,
-        0, stream, dpast.p, nullptr);
+        0, stream, dpast.p, nullptr, dtc_workspace.p, tc_workspace_bytes);
     check(cudaStreamEndCapture(stream, &graph));
     check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
     for (const int past : {254, 255}) {

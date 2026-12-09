@@ -621,7 +621,9 @@ void launch_qsa_k8v8_attention_with_prefix(
     int layer_idx,
     cudaStream_t stream,
     const int* d_past_len,
-    float* decode_partials_f32) {
+    float* decode_partials_f32,
+    void* tc_partial_workspace,
+    std::size_t tc_partial_workspace_bytes) {
     const bool decode_dispatch = seq_len == 1 && decode_partials_f32;
     if (!q8 || !q_scales || !gate_f32 || !k8 || !k_scales || !v8 || !v_scales ||
         !selected_indices || !selected_counts || !output_bf16 || batch_size <= 0 || seq_len <= 0 ||
@@ -655,7 +657,7 @@ void launch_qsa_k8v8_attention_with_prefix(
 
     for (int batch = 0; batch < batch_size; ++batch) {
         const std::size_t row_offset = static_cast<std::size_t>(batch) * seq_len;
-        const std::size_t prefix_query_offset = row_offset * q_dim;
+        const std::size_t prefix_query_offset = static_cast<std::size_t>(batch) * kPrefixBf16Cap * q_dim;
         const std::size_t prefix_kv_offset =
             static_cast<std::size_t>(batch) * kPrefixBf16Cap * kv_dim;
 
@@ -668,7 +670,9 @@ void launch_qsa_k8v8_attention_with_prefix(
             selected_counts + row_offset,
             static_cast<__nv_bfloat16*>(output_bf16) + row_offset * q_dim,
             1, prefix_rows, kPrefixBf16Cap, max_selected, num_q_heads, num_kv_heads, head_dim,
-            past_len, layer_idx, stream, nullptr, 0, prefix_rows == 1 ? d_past_len : nullptr);
+            past_len, layer_idx, stream, tc_partial_workspace, tc_partial_workspace_bytes,
+            prefix_rows == 1 ? d_past_len : nullptr,
+            suffix_rows > 0 && seq_len > 1 ? 1 : 0);
 
         if (suffix_rows == 0) {
             continue;

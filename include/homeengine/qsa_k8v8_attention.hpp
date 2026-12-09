@@ -82,6 +82,8 @@ void launch_qsa_k8v8_attention_with_prefix(
     int layer_idx,
     cudaStream_t stream,
     const int* d_past_len,
-    float* decode_partials_f32);
+    float* decode_partials_f32,
+    void* tc_partial_workspace = nullptr,
+    std::size_t tc_partial_workspace_bytes = 0);
 
 } // namespace homeengine::runtime

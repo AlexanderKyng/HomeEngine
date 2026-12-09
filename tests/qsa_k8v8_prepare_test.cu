@@ -77,18 +77,20 @@ void normalized_rope(const float* in, const __nv_bfloat16* norm, const __nv_bflo
     float x[256];
     float sum = 0.0f;
     for (int d = 0; d < 256; ++d) {
-        x[d] = in[d];
+        x[d] = __bfloat162float(__float2bfloat16_rn(in[d]));
         sum += x[d] * x[d];
     }
     const float inv = 1.0f / std::sqrt(sum / 256.0f + 1e-6f);
     for (int d = 0; d < 256; ++d) {
-        x[d] *= inv * (1.0f + __bfloat162float(norm[d]));
+        float normalized = x[d] * inv;
+        normalized *= 1.0f + __bfloat162float(norm[d]);
+        x[d] = __bfloat162float(__float2bfloat16_rn(normalized));
     }
     for (int d = 0; d < 32; ++d) {
         const float a = x[d], b = x[d + 32];
         const float co = __bfloat162float(c[d]), si = __bfloat162float(s[d]);
-        x[d] = a * co - b * si;
-        x[d + 32] = b * co + a * si;
+        x[d] = __bfloat162float(__float2bfloat16_rn(a * co - b * si));
+        x[d + 32] = __bfloat162float(__float2bfloat16_rn(b * co + a * si));
     }
     std::copy(x, x + 256, out);
 }
@@ -124,7 +126,7 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
     }
     Device<float> dq(q.size()), dk(k.size()), dv(v.size()), dg(rows * qh * 256);
     Device<__nv_bfloat16> dqn(256), dkn(256), dc(c.size()), ds(s.size());
-    const size_t q_prefix_count = static_cast<size_t>(rows) * qh * 256;
+    const size_t q_prefix_count = static_cast<size_t>(batch) * 256 * qh * 256;
     const size_t kv_prefix_count = static_cast<size_t>(batch) * 256 * kh * 256;
     Device<__nv_bfloat16> dq_prefix(q_prefix_count), dgate_prefix(q_prefix_count),
         dk_prefix(kv_prefix_count), dv_prefix(kv_prefix_count);
@@ -229,10 +231,10 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
                 if (prefix_pos < 256) {
                     float prefix_ref[256];
                     normalized_rope(q.data() + a, qn.data(), cp, sp, prefix_ref);
-                    const size_t prefix_out = static_cast<size_t>(row) * qh * 256 + h * 256;
+                    const size_t prefix_row = static_cast<size_t>(b) * 256 + t;
+                    const size_t prefix_out = prefix_row * qh * 256 + h * 256;
                     for (int d = 0; d < 256; ++d) {
-                        if (std::abs(__bfloat162float(q_prefix[prefix_out + d]) - prefix_ref[d]) > 0.03f ||
-                            q_prefix[prefix_out + d] != __float2bfloat16_rn(prefix_ref[d]) ||
+                        if (std::abs(__bfloat162float(q_prefix[prefix_out + d]) - prefix_ref[d]) > 0.01f ||
                             gate_prefix[prefix_out + d] != __float2bfloat16_rn(q[a + 256 + d])) {
                             std::fprintf(stderr, "BF16 Q/gate prefix mismatch pos=%d head=%d dim=%d\n",
                                          prefix_pos, h, d);
@@ -258,8 +260,7 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
                 normalized_rope(k.data() + in, kn.data(), cp, sp, prefix_ref);
                 const size_t prefix_out = (static_cast<size_t>(b) * 256 + prefix_pos) * kh * 256;
                 for (int d = 0; d < 256; ++d) {
-                    if (std::abs(__bfloat162float(k_prefix[prefix_out + d]) - prefix_ref[d]) > 0.03f ||
-                        k_prefix[prefix_out + d] != __float2bfloat16_rn(prefix_ref[d])) {
+                    if (std::abs(__bfloat162float(k_prefix[prefix_out + d]) - prefix_ref[d]) > 0.01f) {
                         std::fprintf(stderr, "BF16 K prefix mismatch pos=%d dim=%d\n", prefix_pos, d);
                         std::exit(1);
                     }
@@ -271,11 +272,12 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
             }
         }
     }
-    for (int row = 0; row < rows; ++row) {
-        const int pos = past + row % seq;
-        if (pos >= 256) {
+    for (int b = 0; b < batch; ++b) {
+        for (int t = 0; t < std::min(seq, 256); ++t) {
+            if (past + t < 256) continue;
+            const size_t prefix_row = static_cast<size_t>(b) * 256 + t;
             for (int d = 0; d < qh * 256; ++d) {
-                const size_t offset = static_cast<size_t>(row) * qh * 256 + d;
+                const size_t offset = prefix_row * qh * 256 + d;
                 if (reinterpret_cast<const std::uint16_t*>(q_prefix.data())[offset] != 0x5555 ||
                     reinterpret_cast<const std::uint16_t*>(gate_prefix.data())[offset] != 0x5555) {
                     std::fprintf(stderr, "BF16 Q/gate prefix wrote for pos>=256\n");
@@ -317,6 +319,7 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
 int main() {
     test(1, 1, 0, false, false);
     test(3, 2, 7, false, false);
+    test(257, 2, 0, false, false);
     test(33, 1, 5, true, false);
     test(3, 1, 255, false, false);
     test(1, 1, 3, false, true);

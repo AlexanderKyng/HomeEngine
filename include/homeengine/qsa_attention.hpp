@@ -331,7 +331,9 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    cudaStream_t stream,
                                    void* tc_partial_workspace = nullptr,
                                    std::size_t tc_partial_workspace_bytes = 0,
-                                   const int* d_past_len = nullptr);
+                                   const int* d_past_len = nullptr,
+                                   // Overrides split count when replaying a subrange of a larger prefill.
+                                   int max_splits_override = 0);
 
 // Executes dense causal GQA over the KV cache up to past_len + seq_len. q_bf16,
 // gate_bf16, and the cache are expected to come from launch_qsa_prep_qkv_rope_cache,

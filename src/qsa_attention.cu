@@ -2814,7 +2814,8 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
                                    cudaStream_t stream,
                                    void* tc_partial_workspace,
                                    std::size_t tc_partial_workspace_bytes,
-                                   const int* d_past_len) {
+                                   const int* d_past_len,
+                                   int max_splits_override) {
     if (head_dim != 256 || max_selected > kMaxQsaSelected) {
         throw std::invalid_argument(
             "qsa_sparse_gqa_forward requires head_dim == 256 and max_selected <= 2051");
@@ -2836,7 +2837,9 @@ void launch_qsa_sparse_gqa_forward(const void* q_bf16,
         const int query_groups = rows * num_kv_heads;
         const int target_splits = fixed_m1_decode
             ? 65
-            : std::max(1, (kQsaTcTargetCtas + query_groups - 1) / query_groups);
+            : (max_splits_override > 0
+                   ? max_splits_override
+                   : std::max(1, (kQsaTcTargetCtas + query_groups - 1) / query_groups));
         const int num_splits = std::min(key_tiles, target_splits);
         const int tiles_per_split = (key_tiles + num_splits - 1) / num_splits;
         const std::size_t required_bytes = static_cast<std::size_t>(rows) * num_splits *

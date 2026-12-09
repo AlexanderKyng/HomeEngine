@@ -83,21 +83,50 @@ __global__ void qsa_k8v8_prepare_kernel(
         ? (static_cast<std::size_t>(row) * q_heads + head) * 256
         : ((static_cast<std::size_t>(batch) * cache_capacity + pos) * kv_heads + kv_head) * 256;
     const std::size_t scale_index = dst / 256;
+    const bool keep_prefix = pos < kPrefixBf16Cap;
     float x[8];
+    float prefix_x[8];
+    float prefix_group_sums[8];
     float sum = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = j * 32 + lane;
         x[j] = is_q ? q_proj[projection + d] : k_proj[projection + d];
         sum += x[j] * x[j];
+        if (keep_prefix) {
+            prefix_x[j] = __bfloat162float(__float2bfloat16_rn(x[j]));
+            prefix_group_sums[j] = prefix_x[j] * prefix_x[j];
+        }
         if (is_q) gate[dst + d] = q_proj[projection + 256 + d];
     }
-    for (int bit = 16; bit; bit >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, bit);
+    for (int bit = 16; bit; bit >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, bit);
+        if (keep_prefix) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                prefix_group_sums[j] += __shfl_xor_sync(0xffffffffu, prefix_group_sums[j], bit);
+            }
+        }
+    }
     const float inv = rsqrtf(sum / 256.0f + eps);
+    float prefix_sum = 0.0f;
+    if (keep_prefix) {
+        prefix_sum = lane < 8 ? prefix_group_sums[lane] : 0.0f;
+        for (int bit = 16; bit; bit >>= 1) {
+            prefix_sum += __shfl_xor_sync(0xffffffffu, prefix_sum, bit);
+        }
+    }
+    const float prefix_inv = keep_prefix ? rsqrtf(prefix_sum / 256.0f + eps) : 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = j * 32 + lane;
-        x[j] *= inv * (1.0f + __bfloat162float(is_q ? q_norm[d] : k_norm[d]));
+        const float norm_weight = 1.0f + __bfloat162float(is_q ? q_norm[d] : k_norm[d]);
+        x[j] *= inv * norm_weight;
+        if (keep_prefix) {
+            float normalized = prefix_x[j] * prefix_inv;
+            normalized *= norm_weight;
+            prefix_x[j] = __bfloat162float(__float2bfloat16_rn(normalized));
+        }
     }
     const std::size_t table = (static_cast<std::size_t>(batch) * rope_capacity + pos) * 32 + lane;
     const float c = __bfloat162float(cos_table[table]);
@@ -105,13 +134,17 @@ __global__ void qsa_k8v8_prepare_kernel(
     const float x0 = x[0], x1 = x[1];
     x[0] = x0 * c - x1 * s;
     x[1] = x1 * c + x0 * s;
-    if (pos < kPrefixBf16Cap) {
+    if (keep_prefix) {
+        const float prefix_x0 = prefix_x[0], prefix_x1 = prefix_x[1];
+        prefix_x[0] = __bfloat162float(__float2bfloat16_rn(prefix_x0 * c - prefix_x1 * s));
+        prefix_x[1] = __bfloat162float(__float2bfloat16_rn(prefix_x1 * c + prefix_x0 * s));
         if (is_q && q_bf16_prefix && gate_bf16_prefix) {
-            const std::size_t prefix_dst = (static_cast<std::size_t>(row) * q_heads + head) * 256;
+            const std::size_t prefix_row = static_cast<std::size_t>(batch) * kPrefixBf16Cap + row % seq_len;
+            const std::size_t prefix_dst = (prefix_row * q_heads + head) * 256;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int d = j * 32 + lane;
-                q_bf16_prefix[prefix_dst + d] = __float2bfloat16_rn(x[j]);
+                q_bf16_prefix[prefix_dst + d] = __float2bfloat16_rn(prefix_x[j]);
                 gate_bf16_prefix[prefix_dst + d] =
                     __float2bfloat16_rn(q_proj[projection + 256 + d]);
             }
@@ -122,7 +155,7 @@ __global__ void qsa_k8v8_prepare_kernel(
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int d = j * 32 + lane;
-                k_bf16_prefix[prefix_dst + d] = __float2bfloat16_rn(x[j]);
+                k_bf16_prefix[prefix_dst + d] = __float2bfloat16_rn(prefix_x[j]);
             }
         }
     }
