@@ -50,6 +50,8 @@ struct Qwen38CheckpointInfo {
     int linear_conv_kernel_dim = 0;
     int full_attention_interval = 0;
     float rms_norm_eps = 0.0f;
+    double partial_rotary_factor = 0.25;
+    double rope_theta = 10000000.0;
     std::vector<Qwen38CheckpointLayerKind> layer_kinds;
     std::string architecture;
     Qwen38WeightFormat weight_format = Qwen38WeightFormat::Unknown;

@@ -12,6 +12,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -251,6 +252,16 @@ bool optional_bool_value(const JsonValue::Object& primary, const JsonValue::Obje
         throw std::runtime_error("config.json field must be a boolean: " + std::string(name));
     }
     return bool_value(secondary, name);
+}
+
+std::optional<double> optional_positive_double(const JsonValue::Object& fields, std::string_view name) {
+    const auto it = fields.find(name);
+    if (it == fields.end()) return std::nullopt;
+    const auto* number = std::get_if<double>(&it->second.value);
+    if (number == nullptr || !std::isfinite(*number) || *number <= 0.0) {
+        throw std::runtime_error("config.json field must be a positive number: " + std::string(name));
+    }
+    return *number;
 }
 
 std::filesystem::path resolve_checkpoint_candidate(const std::filesystem::path& path) {
@@ -850,6 +861,32 @@ void parse_and_validate_config(const std::filesystem::path& config_path,
     report.info.linear_conv_kernel_dim = int_value(text, "linear_conv_kernel_dim");
     report.info.full_attention_interval = int_value(text, "full_attention_interval");
     report.info.rms_norm_eps = float_value(text, "rms_norm_eps");
+    {
+        const JsonValue::Object* rope_params = nullptr;
+        if (const auto it = text.find("rope_parameters"); it != text.end()) {
+            rope_params = &object(it->second, "text_config.rope_parameters");
+        }
+        if (const auto v = optional_positive_double(text, "partial_rotary_factor")) {
+            report.info.partial_rotary_factor = *v;
+        } else if (rope_params != nullptr) {
+            if (const auto rv = optional_positive_double(*rope_params, "partial_rotary_factor")) {
+                report.info.partial_rotary_factor = *rv;
+            }
+        }
+        if (report.info.partial_rotary_factor <= 0.0 || report.info.partial_rotary_factor > 1.0) {
+            throw std::runtime_error("config.json partial_rotary_factor must be in (0, 1]");
+        }
+        if (rope_params != nullptr) {
+            if (const auto rv = optional_positive_double(*rope_params, "rope_theta")) {
+                report.info.rope_theta = *rv;
+            }
+        }
+        if (const auto v = optional_positive_double(text, "rope_theta")) {
+            if (rope_params == nullptr || rope_params->find("rope_theta") == rope_params->end()) {
+                report.info.rope_theta = *v;
+            }
+        }
+    }
     validate_layer_pattern(text, report.info);
 
     if (report.info.family == Qwen38ModelFamily::Qwen38_27B) {
@@ -954,6 +991,11 @@ void parse_and_validate_config(const std::filesystem::path& config_path,
         }
         if (report.info.ple_layer_ids != std::vector<int>{2}) {
             throw std::runtime_error("Qwen4-35B-A3B ple_layer_ids must be [2] (0-based layer 1)");
+        }
+        const int rotary_dim = static_cast<int>(
+            static_cast<double>(report.info.head_dim) * report.info.partial_rotary_factor);
+        if (rotary_dim <= 0 || rotary_dim > report.info.head_dim || (rotary_dim % 2) != 0) {
+            throw std::runtime_error("Qwen4-35B-A3B rotary_dim derived from partial_rotary_factor must be positive, even, and <= head_dim");
         }
         report.info.exl3_h128_aligned = is_qwen36_exl3_h128_aligned(report.info);
         report.info.tp2_compatible = is_qwen36_tp2_compatible(report.info);

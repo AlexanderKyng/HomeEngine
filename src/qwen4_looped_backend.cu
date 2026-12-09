@@ -1472,8 +1472,8 @@ public:
         base.attn.num_attention_heads = info.num_attention_heads;
         base.attn.num_key_value_heads = info.num_key_value_heads;
         base.attn.head_dim = info.head_dim;
-        base.attn.partial_rotary_factor = 0.25;
-        base.attn.rope_theta = 10000000.0;
+        base.attn.partial_rotary_factor = info.partial_rotary_factor;
+        base.attn.rope_theta = info.rope_theta;
         base.attn.indexer_num_heads = info.indexer_n_heads;
         base.attn.indexer_head_dim = info.indexer_head_dim;
         base.attn.indexer_block_size = std::max(1, info.indexer_compress_ratio);

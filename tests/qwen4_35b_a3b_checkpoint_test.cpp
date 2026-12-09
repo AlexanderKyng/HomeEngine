@@ -8,6 +8,8 @@
 #include "homeengine/qwen38_checkpoint.hpp"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -61,7 +63,38 @@ int main(int argc, char** argv) {
         }
         require(info.weight_format == Qwen38WeightFormat::Bf16 || info.weight_format == Qwen38WeightFormat::Exl3,
                 "weight format must be BF16 or EXL3");
+        require(info.partial_rotary_factor == 0.25 && info.rope_theta == 10000000.0,
+                "RoPE parameters read from config.json");
         require(report.schema_valid && report.loadable, "schema valid + loadable");
+
+        // Verify non-default partial_rotary_factor and rope_theta are parsed from config.json.
+        {
+            namespace fs = std::filesystem;
+            const fs::path tmp = fs::temp_directory_path() / "homeengine_qwen4_rope_cfg_test";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            {
+                std::ifstream src(fs::path(dir) / "config.json");
+                std::string text((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+                const auto replace_all = [&](const std::string& from, const std::string& to) {
+                    std::size_t pos = 0;
+                    while ((pos = text.find(from, pos)) != std::string::npos) {
+                        text.replace(pos, from.size(), to);
+                        pos += to.size();
+                    }
+                };
+                replace_all("\"partial_rotary_factor\": 0.25", "\"partial_rotary_factor\": 0.5");
+                replace_all("\"rope_theta\": 10000000", "\"rope_theta\": 5000000");
+                std::ofstream dst(tmp / "config.json");
+                dst << text;
+            }
+            const auto custom = probe_qwen38_checkpoint(tmp);
+            fs::remove_all(tmp);
+            require(custom.family_detected && custom.info.family == Qwen38ModelFamily::Qwen4_35B_A3B,
+                    "custom config family");
+            require(custom.info.partial_rotary_factor == 0.5 && custom.info.rope_theta == 5000000.0,
+                    "custom partial_rotary_factor / rope_theta from config.json");
+        }
         // The full text runtime for qwen4_moe is being wired on the experiment branch;
         // ready_for_inference stays false until the EXL3 path lands (LIN-59).
         std::cout << "QWEN4_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
