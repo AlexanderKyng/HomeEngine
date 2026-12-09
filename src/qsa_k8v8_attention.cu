@@ -65,12 +65,127 @@ struct Shared {
 };
 static_assert(sizeof(Shared) <= 48 * 1024);
 
+__global__ void qsa_k8v8_decode_vscale_kernel(const std::int32_t* selected,
+                                               const std::int32_t* counts,
+                                               const __half* v_scales,
+                                               float* query_vscale,
+                                               const int* d_past,
+                                               int past_len,
+                                               int cache_capacity,
+                                               int max_selected) {
+    __shared__ float warp_max[4];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int batch = static_cast<int>(blockIdx.x);
+    const int count = min(max(counts[batch], 0), max_selected);
+    const int causal_end = d_past ? *d_past : past_len;
+    float local_max = 0.0f;
+    for (int i = tid; i < count; i += blockDim.x) {
+        const int position = selected[static_cast<std::size_t>(batch) * max_selected + i];
+        if (position < 0 || position >= cache_capacity || position > causal_end) {
+            continue;
+        }
+        local_max = fmaxf(local_max, __half2float(v_scales[static_cast<std::size_t>(batch) * cache_capacity + position]));
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, offset));
+    }
+    if (lane == 0) {
+        warp_max[warp] = local_max;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        local_max = lane < 4 ? warp_max[lane] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, offset));
+        }
+        if (lane == 0) {
+            query_vscale[batch] = local_max;
+        }
+    }
+}
+
+__global__ void qsa_k8v8_decode_reduce_kernel(const float* partials,
+                                              const float* gate,
+                                              __nv_bfloat16* output,
+                                              const std::int32_t* counts,
+                                              int split_count,
+                                              bool force_decode_split) {
+    __shared__ float global_max;
+    __shared__ float global_sum;
+    __shared__ float storage_a[256];
+    __shared__ float storage_b[256];
+    const int batch = static_cast<int>(blockIdx.y);
+    const int head = static_cast<int>(blockIdx.x);
+    const int dim = static_cast<int>(threadIdx.x);
+    if (!force_decode_split && counts[batch] < 256) {
+        return;
+    }
+    const std::size_t batch_base = static_cast<std::size_t>(batch) * split_count * 8 * 258;
+    if (dim == 0) {
+        float max_value = -CUDART_INF_F;
+        for (int split = 0; split < split_count; ++split) {
+            const std::size_t row = batch_base + static_cast<std::size_t>(split) * 8 * 258 + head * 258;
+            if (partials[row + 1] > 0.0f) {
+                max_value = fmaxf(max_value, partials[row]);
+            }
+        }
+        float sum = 0.0f;
+        if (max_value != -CUDART_INF_F) {
+            for (int split = 0; split < split_count; ++split) {
+                const std::size_t row = batch_base + static_cast<std::size_t>(split) * 8 * 258 + head * 258;
+                const float weight = partials[row + 1];
+                if (weight > 0.0f) {
+                    sum += weight * expf(partials[row] - max_value);
+                }
+            }
+        }
+        global_max = max_value;
+        global_sum = sum;
+    }
+    __syncthreads();
+
+    float value = 0.0f;
+    if (global_sum > 0.0f) {
+        for (int split = 0; split < split_count; ++split) {
+            const std::size_t row = batch_base + static_cast<std::size_t>(split) * 8 * 258 + head * 258;
+            const float weight = partials[row + 1];
+            if (weight > 0.0f) {
+                value += partials[row + 2 + dim] * expf(partials[row] - global_max);
+            }
+        }
+        value /= global_sum;
+    }
+
+    storage_a[dim] = value;
+    __syncthreads();
+    float* src = storage_a;
+    float* dst = storage_b;
+    for (int offset = 1; offset < 256; offset <<= 1) {
+        const float own = src[dim];
+        const float other = src[dim ^ offset];
+        dst[dim] = (dim & offset) ? other - own : own + other;
+        __syncthreads();
+        float* tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    const std::size_t output_row = (static_cast<std::size_t>(batch) * 8 + head) * 256;
+    const float gated = global_sum > 0.0f
+        ? (src[dim] * 0.0625f) / (1.0f + expf(-gate[output_row + dim]))
+        : 0.0f;
+    output[output_row + dim] = __float2bfloat16(gated);
+}
+
 __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
     const std::int8_t* q8, const __half* qs, const float* gate, const std::int8_t* k8,
     const __half* ks, const std::int8_t* v8, const __half* vs, const std::int32_t* selected,
     const std::int32_t* counts, const std::int32_t* blocks, const std::uint8_t* masks,
     const std::int32_t* union_counts, __nv_bfloat16* output, int seq_len, int past_len, int cache_capacity,
     int max_selected, int union_capacity, int groups_per_batch, const int* d_past, bool pv_u16,
+    bool adaptive_decode, bool force_decode_split, int split_count,
+    const float* decode_vscale, float* decode_partials,
     float* debug_logits,
     float* debug_prob, std::uint8_t* debug_weights, int debug_tiles, std::int32_t* debug_qk,
     std::int32_t* debug_pv) {
@@ -79,12 +194,30 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const int group_id = lane >> 2, sub = lane & 3;
-    const int batch = static_cast<int>(blockIdx.y), group = static_cast<int>(blockIdx.x);
+    const int batch = static_cast<int>(blockIdx.y);
+    const int current_selected_count = adaptive_decode
+        ? min(max(counts[batch], 0), max_selected)
+        : 0;
+    const bool decode_split = adaptive_decode && (force_decode_split || current_selected_count >= 256);
+    if (adaptive_decode && !decode_split && blockIdx.x != 0) {
+        return;
+    }
+    const int split_id = decode_split ? static_cast<int>(blockIdx.x) : 0;
+    const int group = adaptive_decode ? 0 : static_cast<int>(blockIdx.x);
     const int group_index = batch * groups_per_batch + group;
     const int past = d_past ? *d_past : past_len;
-    const int union_count = union_counts[group_index];
+    const int selected_count = current_selected_count;
+    if (decode_split && split_id * kQsaK8V8DecodeKeysPerSplit >= selected_count) {
+        float* partial = decode_partials +
+                         (static_cast<std::size_t>(batch) * split_count + split_id) * 8 * 258;
+        for (int i = tid; i < 8 * 258; i += blockDim.x) {
+            partial[i] = (i % 258 == 0) ? -CUDART_INF_F : 0.0f;
+        }
+        return;
+    }
+    const int union_count = decode_split ? 0 : union_counts[group_index];
     const int union_tiles = (union_count + 7) / 8;
-    const int tiles = union_tiles + 1;
+    const int tiles = decode_split ? 1 : union_tiles + 1;
 
     for (int i = tid; i < 32 * 256; i += 128) {
         const int qr = i / 256, dim = i % 256;
@@ -104,7 +237,11 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
     // tile boundaries when neighboring queries select different blocks, so a
     // per-tile maximum would make the scale depend on those neighbors. Since
     // p_tilde <= 1, the query's maximum selected s_V bounds the whole row.
-    if (warp == 0) {
+    if (warp == 0 && decode_split) {
+        if (lane < 4) {
+            sh.query_vscale[lane] = lane == 0 ? decode_vscale[batch] : 0.0f;
+        }
+    } else if (warp == 0) {
         float row_max[4] = {};
         for (int slot = lane; slot < union_count; slot += 32) {
             const std::size_t offset =
@@ -156,7 +293,13 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
         if (tid < 32) {
             int position = -1;
             unsigned int mask = 0;
-            if (tile < union_tiles) {
+            if (decode_split) {
+                const int slot = split_id * kQsaK8V8DecodeKeysPerSplit + tid;
+                if (slot < selected_count) {
+                    position = selected[static_cast<std::size_t>(batch) * max_selected + slot];
+                    mask = 1u;
+                }
+            } else if (tile < union_tiles) {
                 const int block_slot = tile * 8 + tid / 4;
                 if (block_slot < union_count) {
                     const std::size_t offset =
@@ -175,6 +318,10 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
                         mask = 1u << token_in_group;
                     }
                 }
+            }
+            if (position < 0 || position >= cache_capacity) {
+                position = -1;
+                mask = 0;
             }
             sh.positions[tid] = position;
             sh.masks[tid] = mask;
@@ -345,6 +492,30 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
         __syncthreads();
     }
 
+    if (decode_split) {
+        if (warp == 0) {
+            float* partial = decode_partials +
+                             (static_cast<std::size_t>(batch) * split_count + split_id) * 8 * 258;
+            if ((lane & 3) == 0) {
+                const int head = lane >> 2;
+                partial[head * 258] = running_max;
+                partial[head * 258 + 1] = running_sum;
+            }
+            const int group_id = lane >> 2;
+            const int sub = lane & 3;
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int head = 2 * sub + (j & 1);
+                    const int dim = 16 * dt + group_id + (j >= 2 ? 8 : 0);
+                    partial[head * 258 + 2 + dim] = accum[dt][j];
+                }
+            }
+        }
+        return;
+    }
+
     if (group * 4 + warp >= seq_len) {
         return;
     }
@@ -400,7 +571,8 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
                                int cache_capacity, int max_selected, int union_capacity, cudaStream_t stream,
                                const int* d_past_len, float* debug_logits, float* debug_probabilities,
                                std::uint8_t* debug_weights, int debug_tiles, std::int32_t* debug_qk_i32,
-                               std::int32_t* debug_pv_i32) {
+                               std::int32_t* debug_pv_i32, float* decode_partials_f32,
+                               float* decode_vscale_f32, bool force_decode_split) {
     if (!q8 || !q_scales || !gate_f32 || !k8 || !k_scales || !v8 || !v_scales || !selected_indices ||
         !selected_counts || !union_blocks || !union_masks || !union_counts || !output_bf16 ||
         batch_size <= 0 || batch_size > 65535 || seq_len <= 0 || seq_len > INT_MAX - 3 ||
@@ -411,17 +583,42 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
         throw std::invalid_argument("qsa_k8v8_attention requires valid buffers and Qwen4 geometry");
     }
     const int groups = (seq_len + 3) / 4;
-    const dim3 grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch_size));
     const bool pv_u16 = qsa_k8v8_pv_u16_enabled();
     const std::size_t dynamic_shared_bytes = pv_u16 ? 32 * 32 * sizeof(std::uint8_t) : 0;
-    qsa_k8v8_attention_kernel<<<grid, 128, dynamic_shared_bytes, stream>>>(
-        q8, static_cast<const __half*>(q_scales), gate_f32, k8,
-        static_cast<const __half*>(k_scales), v8, static_cast<const __half*>(v_scales), selected_indices,
-        selected_counts, union_blocks, union_masks, union_counts, static_cast<__nv_bfloat16*>(output_bf16),
-        seq_len, past_len, cache_capacity, max_selected, union_capacity, groups, d_past_len,
-        pv_u16, debug_logits,
-        debug_probabilities, debug_weights, debug_tiles, debug_qk_i32, debug_pv_i32);
-    cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_attention_kernel");
+    const bool decode_dispatch = seq_len == 1 && decode_partials_f32 && decode_vscale_f32 &&
+                                 !debug_logits && !debug_probabilities && !debug_weights &&
+                                 !debug_qk_i32 && !debug_pv_i32;
+    if (decode_dispatch) {
+        qsa_k8v8_decode_vscale_kernel<<<static_cast<unsigned int>(batch_size), 128, 0, stream>>>(
+            selected_indices, selected_counts, static_cast<const __half*>(v_scales), decode_vscale_f32,
+            d_past_len, past_len, cache_capacity, max_selected);
+        cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_decode_vscale_kernel");
+        const dim3 split_grid(kQsaK8V8DecodeSplitCount, static_cast<unsigned int>(batch_size));
+        qsa_k8v8_attention_kernel<<<split_grid, 128, dynamic_shared_bytes, stream>>>(
+            q8, static_cast<const __half*>(q_scales), gate_f32, k8,
+            static_cast<const __half*>(k_scales), v8, static_cast<const __half*>(v_scales), selected_indices,
+            selected_counts, union_blocks, union_masks, union_counts, static_cast<__nv_bfloat16*>(output_bf16),
+            seq_len, past_len, cache_capacity, max_selected, union_capacity, groups, d_past_len,
+            pv_u16, true, force_decode_split, kQsaK8V8DecodeSplitCount,
+            decode_vscale_f32, decode_partials_f32,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr);
+        cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_attention_kernel_split_decode");
+        const dim3 reduce_grid(8, static_cast<unsigned int>(batch_size));
+        qsa_k8v8_decode_reduce_kernel<<<reduce_grid, 256, 0, stream>>>(
+            decode_partials_f32, gate_f32, static_cast<__nv_bfloat16*>(output_bf16),
+            selected_counts, kQsaK8V8DecodeSplitCount, force_decode_split);
+        cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_decode_reduce_kernel");
+    } else {
+        const dim3 grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch_size));
+        qsa_k8v8_attention_kernel<<<grid, 128, dynamic_shared_bytes, stream>>>(
+            q8, static_cast<const __half*>(q_scales), gate_f32, k8,
+            static_cast<const __half*>(k_scales), v8, static_cast<const __half*>(v_scales), selected_indices,
+            selected_counts, union_blocks, union_masks, union_counts, static_cast<__nv_bfloat16*>(output_bf16),
+            seq_len, past_len, cache_capacity, max_selected, union_capacity, groups, d_past_len,
+            pv_u16, false, false, 0, nullptr, nullptr, debug_logits,
+            debug_probabilities, debug_weights, debug_tiles, debug_qk_i32, debug_pv_i32);
+        cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_attention_kernel");
+    }
 }
 
 } // namespace homeengine::runtime

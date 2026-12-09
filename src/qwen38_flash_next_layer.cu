@@ -2101,6 +2101,8 @@ struct QsaScratch {
     cuda::DeviceTensor union_blocks;
     cuda::DeviceTensor union_masks;
     cuda::DeviceTensor union_counts;
+    cuda::DeviceTensor k8v8_decode_partials;
+    cuda::DeviceTensor k8v8_decode_vscale;
     cuda::DeviceTensor qsa_tc_partial_f32;
     cuda::DeviceTensor vis_pos;
     cuda::DeviceTensor vis_prefix;
@@ -2279,6 +2281,8 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
         caps.push_back(groups * union_capacity * sizeof(std::int32_t));
         caps.push_back(groups * union_capacity);
         caps.push_back(groups * sizeof(std::int32_t));
+        caps.push_back(B * kQsaK8V8DecodePartialFloats * sizeof(float));
+        caps.push_back(B * sizeof(float));
     }
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
     if (!qsa_kv_k8v8_enabled()) {
@@ -2358,6 +2362,11 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
         qs.union_masks = cuda::DeviceTensor::allocate(
             pool, safetensors::DType::U8, {groups, union_capacity});
         qs.union_counts = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {groups});
+        qs.k8v8_decode_partials = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F32,
+            {static_cast<std::int64_t>(B) *
+             static_cast<std::int64_t>(kQsaK8V8DecodePartialFloats)});
+        qs.k8v8_decode_vscale = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {B});
     }
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
     if (!qsa_kv_k8v8_enabled()) {
@@ -4903,7 +4912,9 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             qs.selected_indices.data_as<std::int32_t>(), qs.selected_counts.data_as<std::int32_t>(),
             qs.union_blocks.data_as<std::int32_t>(), qs.union_masks.data_as<std::uint8_t>(),
             qs.union_counts.data_as<std::int32_t>(), qs.attn_out.data(), batch_size, seq_len, past_len,
-            state.max_seq_len, max_selected, union_capacity, stream, d_past_ptr);
+            state.max_seq_len, max_selected, union_capacity, stream, d_past_ptr,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+            qs.k8v8_decode_partials.data_as<float>(), qs.k8v8_decode_vscale.data_as<float>());
     } else {
         launch_qsa_prep_qkv_rope_cache(
             qs.q_proj_out.data(),

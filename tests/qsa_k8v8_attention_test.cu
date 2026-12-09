@@ -1,10 +1,12 @@
 #include "homeengine/qsa_k8v8_attention.hpp"
+#include "homeengine/qsa_block_union.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -475,11 +477,307 @@ void verify_union_invariance() {
         }
     }
 }
+
+std::vector<float> decode_split_reference(const std::vector<std::int8_t>& q,
+                                          const std::vector<__half>& qs,
+                                          const std::vector<float>& gate,
+                                          const std::vector<std::int8_t>& k,
+                                          const std::vector<__half>& ks,
+                                          const std::vector<std::int8_t>& v,
+                                          const std::vector<__half>& vs,
+                                          const std::vector<int>& selected,
+                                          int count,
+                                          int past,
+                                          int cache,
+                                          bool pv_u16) {
+    constexpr int heads = 8, dim = 256, tile_keys = homeengine::runtime::kQsaK8V8DecodeKeysPerSplit;
+    float max_vscale = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        if (selected[i] >= 0 && selected[i] < cache && selected[i] <= past) {
+            max_vscale = std::max(max_vscale, __half2float(vs[selected[i]]));
+        }
+    }
+    const float weight_scale = max_vscale > 0.0f ? max_vscale / 255.0f : 1.0f;
+    std::vector<float> output(heads * dim, 0.0f);
+    for (int head = 0; head < heads; ++head) {
+        std::vector<float> scores(count, -std::numeric_limits<float>::infinity());
+        for (int i = 0; i < count; ++i) {
+            const int position = selected[i];
+            if (position < 0 || position >= cache || position > past) continue;
+            float score = 0.0f;
+            for (int band = 0; band < 4; ++band) {
+                int dot = 0;
+                for (int d = 0; d < 64; ++d) {
+                    dot += int(q[head * dim + band * 64 + d]) *
+                           int(k[position * dim + band * 64 + d]);
+                }
+                score += dot * __half2float(qs[head * 4 + band]) *
+                         __half2float(ks[position * 4 + band]) * 0.0625f;
+            }
+            scores[i] = score;
+        }
+
+        struct Partial {
+            float max = -std::numeric_limits<float>::infinity();
+            float sum = 0.0f;
+            std::vector<float> output = std::vector<float>(dim, 0.0f);
+        };
+        std::vector<Partial> partials;
+        for (int begin = 0; begin < count; begin += tile_keys) {
+            const int end = std::min(count, begin + tile_keys);
+            Partial part;
+            for (int i = begin; i < end; ++i) part.max = std::max(part.max, scores[i]);
+            if (part.max != -std::numeric_limits<float>::infinity()) {
+                std::vector<int> high(dim, 0), low(pv_u16 ? dim : 0, 0);
+                for (int i = begin; i < end; ++i) {
+                    if (!std::isfinite(scores[i])) continue;
+                    const float probability = std::exp(scores[i] - part.max);
+                    part.sum += probability;
+                    const float scaled = std::clamp(
+                        probability * __half2float(vs[selected[i]]) / weight_scale, 0.0f, 255.0f);
+                    const int high_weight = pv_u16
+                        ? std::clamp(static_cast<int>(std::floor(scaled)), 0, 255)
+                        : std::clamp(static_cast<int>(std::nearbyint(scaled)), 0, 255);
+                    const int low_weight = pv_u16
+                        ? std::clamp(static_cast<int>(std::nearbyint((scaled - high_weight) * 255.0f)), 0, 255)
+                        : 0;
+                    for (int d = 0; d < dim; ++d) {
+                        high[d] += int(v[selected[i] * dim + d]) * high_weight;
+                        if (pv_u16) low[d] += int(v[selected[i] * dim + d]) * low_weight;
+                    }
+                }
+                for (int d = 0; d < dim; ++d) {
+                    part.output[d] = high[d] * weight_scale +
+                                     (pv_u16 ? low[d] * (weight_scale / 255.0f) : 0.0f);
+                }
+            }
+            partials.push_back(std::move(part));
+        }
+
+        float global_max = -std::numeric_limits<float>::infinity();
+        for (const auto& part : partials) {
+            if (part.sum > 0.0f) global_max = std::max(global_max, part.max);
+        }
+        float denom = 0.0f;
+        std::vector<float> rotated(dim, 0.0f);
+        if (global_max != -std::numeric_limits<float>::infinity()) {
+            for (const auto& part : partials) {
+                if (part.sum == 0.0f) continue;
+                const float factor = std::exp(part.max - global_max);
+                denom += part.sum * factor;
+                for (int d = 0; d < dim; ++d) rotated[d] += part.output[d] * factor;
+            }
+            for (float& x : rotated) x /= denom;
+        }
+        for (int d = 0; d < dim; ++d) {
+            float value = 0.0f;
+            for (int j = 0; j < dim; ++j) {
+                value += (__builtin_parity(static_cast<unsigned>(d & j)) ? -1.0f : 1.0f) * rotated[j];
+            }
+            const float g = gate[head * dim + d];
+            output[head * dim + d] = denom > 0.0f ? (value * 0.0625f) / (1.0f + std::exp(-g)) : 0.0f;
+        }
+    }
+    return output;
+}
+
+void verify_decode_split_graph(bool force_decode_split) {
+    constexpr int heads = 8, dim = 256, cache = 2112, maxsel = 2051, unioncap = 2048;
+    std::mt19937 rng(11029);
+    std::vector<std::int8_t> q(heads * dim), k(cache * dim), v(cache * dim);
+    std::vector<__half> qs(heads * 4), ks(cache * 4), vs(cache);
+    std::vector<float> gate(heads * dim);
+    for (auto& x : q) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : k) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : v) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : qs) x = __float2half(0.005f + (rng() % 20) * 0.0007f);
+    for (auto& x : ks) x = __float2half(0.004f + (rng() % 20) * 0.0006f);
+    for (int i = 0; i < cache; ++i) {
+        vs[i] = __float2half(0.002f + (i % 37) * 0.0004f);
+    }
+    vs[2050] = __float2half(0.08f); // A late selected-scale outlier must bound every split.
+    for (auto& x : gate) x = (static_cast<int>(rng() % 101) - 50) * 0.02f;
+
+    std::vector<std::int32_t> indices(maxsel, -1), counts(1, 0), blocks(unioncap, -1), union_counts(1, 0);
+    std::vector<std::uint8_t> masks(unioncap, 0);
+    Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
+    Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
+    Device<float> dgate(gate.size()), partials(homeengine::runtime::kQsaK8V8DecodePartialFloats), dscale(1);
+    Device<__nv_bfloat16> dout(gate.size());
+    Device<std::int32_t> dsel(indices.size()), dcounts(1), dblocks(blocks.size()), ducounts(1), dpast(1);
+    Device<std::uint8_t> dmasks(masks.size());
+    dq.put(q); dk.put(k); dv.put(v); dqs.put(qs); dks.put(ks); dvs.put(vs); dgate.put(gate);
+    dblocks.put(blocks); dmasks.put(masks); ducounts.put(union_counts);
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    auto launch = [&]() {
+        homeengine::runtime::launch_qsa_block_union(
+            dsel.p, dcounts.p, dblocks.p, dmasks.p, ducounts.p, 1, 1, maxsel, unioncap, stream);
+        homeengine::runtime::launch_qsa_k8v8_attention(
+            dq.p, dqs.p, dgate.p, dk.p, dks.p, dv.p, dvs.p, dsel.p, dcounts.p, dblocks.p, dmasks.p,
+            ducounts.p, dout.p, 1, 1, 2048, cache, maxsel, unioncap, stream, dpast.p,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr, partials.p, dscale.p, force_decode_split);
+    };
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch();
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+
+    const bool pv_u16 = pv_u16_enabled();
+    const std::vector<int> replay_counts = force_decode_split
+        ? std::vector<int>{2051, 2048, 2051, 1, 0, 2051, 3, 4, 31, 32, 33, 63, 64, 65,
+                           255, 256, 2047, 2049, 2050}
+        : std::vector<int>{0, 1, 3, 4, 31, 32, 33, 63, 64, 65, 255, 256,
+                           2047, 2048, 2049, 2050, 2051};
+    std::vector<__nv_bfloat16> future_scale_high_output;
+    for (std::size_t replay = 0; replay < replay_counts.size(); ++replay) {
+        const int count = replay_counts[replay];
+        const int past = (count == 1 || count == 0) ? 0 : 2048;
+        std::fill(indices.begin(), indices.end(), -1);
+        for (int i = 0; i < count; ++i) indices[i] = i;
+        counts[0] = count;
+        check(cudaMemcpyAsync(dsel.p, indices.data(), indices.size() * sizeof(std::int32_t),
+                              cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(dcounts.p, counts.data(), sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(dpast.p, &past, sizeof(int), cudaMemcpyHostToDevice, stream));
+        check(cudaGraphLaunch(executable, stream));
+        check(cudaStreamSynchronize(stream));
+        const auto actual = dout.get(gate.size());
+        const auto expected = decode_split_reference(q, qs, gate, k, ks, v, vs, indices, count, past,
+                                                     cache, pv_u16);
+        if (!force_decode_split && count == 2051 && past == 2048) {
+            future_scale_high_output = actual;
+        }
+        float max_error = 0.0f;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const float got = __bfloat162float(actual[i]);
+            const float error = std::abs(got - expected[i]);
+            max_error = std::max(max_error, error);
+            if (error > 0.003f + std::abs(expected[i]) * 0.005f) {
+                std::fprintf(stderr, "decode split mismatch replay=%zu count=%d i=%zu actual=%g expected=%g error=%g\n",
+                             replay, count, i, got, expected[i], error);
+                std::exit(1);
+            }
+        }
+        if (count == 2051 && max_error > 0.003f) {
+            std::fprintf(stderr, "decode split long case error=%g\n", max_error);
+            std::exit(1);
+        }
+    }
+    if (!force_decode_split) {
+        if (future_scale_high_output.size() != gate.size()) {
+            std::fprintf(stderr, "adaptive decode graph did not capture the causal outlier case\n");
+            std::exit(1);
+        }
+        vs[2050] = __float2half(0.002f + (2050 % 37) * 0.0004f);
+        dvs.put(vs);
+        std::fill(indices.begin(), indices.end(), -1);
+        for (int i = 0; i < 2051; ++i) indices[i] = i;
+        counts[0] = 2051;
+        const int past = 2048;
+        check(cudaMemcpyAsync(dsel.p, indices.data(), indices.size() * sizeof(std::int32_t),
+                              cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(dcounts.p, counts.data(), sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(dpast.p, &past, sizeof(int), cudaMemcpyHostToDevice, stream));
+        check(cudaGraphLaunch(executable, stream));
+        check(cudaStreamSynchronize(stream));
+        const auto future_scale_low_output = dout.get(gate.size());
+        for (std::size_t i = 0; i < future_scale_low_output.size(); ++i) {
+            if (__bfloat162float(future_scale_low_output[i]) !=
+                __bfloat162float(future_scale_high_output[i])) {
+                std::fprintf(stderr, "future V scale changed causal decode output at element %zu\n", i);
+                std::exit(1);
+            }
+        }
+    }
+    std::vector<int> invalid_indices(maxsel, -1);
+    for (int i = 0; i < 2051; ++i) invalid_indices[i] = i;
+    invalid_indices[2050] = cache + 17;
+    counts[0] = 2051;
+    const int past = cache + 17;
+    check(cudaMemcpyAsync(dsel.p, invalid_indices.data(), invalid_indices.size() * sizeof(std::int32_t),
+                          cudaMemcpyHostToDevice, stream));
+    check(cudaMemcpyAsync(dcounts.p, counts.data(), sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+    check(cudaMemcpyAsync(dpast.p, &past, sizeof(int), cudaMemcpyHostToDevice, stream));
+    check(cudaGraphLaunch(executable, stream));
+    check(cudaStreamSynchronize(stream));
+    const auto invalid_index_output = dout.get(gate.size());
+    const auto invalid_index_expected = decode_split_reference(
+        q, qs, gate, k, ks, v, vs, invalid_indices, 2051, past, cache, pv_u16);
+    for (std::size_t i = 0; i < invalid_index_output.size(); ++i) {
+        const float got = __bfloat162float(invalid_index_output[i]);
+        const float error = std::abs(got - invalid_index_expected[i]);
+        if (error > 0.003f + std::abs(invalid_index_expected[i]) * 0.005f) {
+            std::fprintf(stderr, "invalid selected index mismatch at element %zu: got=%g expected=%g\n",
+                         i, got, invalid_index_expected[i]);
+            std::exit(1);
+        }
+    }
+    check(cudaGraphExecDestroy(executable));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(stream));
+}
+
+void run_prefill_profile_case() {
+    constexpr int batch = 1, seq = 2048, heads = 8, dim = 256, cache = 2112;
+    constexpr int maxsel = 2051, unioncap = 2048, groups = (seq + 3) / 4;
+    std::mt19937 rng(17381);
+    std::vector<std::int8_t> q(batch * seq * heads * dim), k(batch * cache * dim), v(batch * cache * dim);
+    std::vector<__half> qs(batch * seq * heads * 4), ks(batch * cache * 4), vs(batch * cache);
+    std::vector<float> gate(batch * seq * heads * dim, 0.0f);
+    std::vector<std::int32_t> indices(batch * seq * maxsel, -1), counts(batch * seq, 2048);
+    std::vector<std::int32_t> blocks(batch * groups * unioncap, -1), union_counts(batch * groups, 0);
+    std::vector<std::uint8_t> masks(batch * groups * unioncap, 0);
+    for (auto& x : q) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : k) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : v) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : qs) x = __float2half(0.005f + (rng() % 20) * 0.0007f);
+    for (auto& x : ks) x = __float2half(0.004f + (rng() % 20) * 0.0006f);
+    for (auto& x : vs) x = __float2half(0.002f + (rng() % 20) * 0.0004f);
+    for (int row = 0; row < batch * seq; ++row) {
+        for (int i = 0; i < 2048; ++i) indices[row * maxsel + i] = i;
+    }
+
+    Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
+    Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
+    Device<float> dgate(gate.size());
+    Device<__nv_bfloat16> dout(gate.size());
+    Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(blocks.size()),
+        ducounts(union_counts.size());
+    Device<std::uint8_t> dmasks(masks.size());
+    dq.put(q); dk.put(k); dv.put(v); dqs.put(qs); dks.put(ks); dvs.put(vs); dgate.put(gate);
+    dsel.put(indices); dcounts.put(counts); dblocks.put(blocks); dmasks.put(masks); ducounts.put(union_counts);
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    homeengine::runtime::launch_qsa_block_union(dsel.p, dcounts.p, dblocks.p, dmasks.p, ducounts.p,
+                                                batch, seq, maxsel, unioncap, stream);
+    homeengine::runtime::launch_qsa_k8v8_attention(
+        dq.p, dqs.p, dgate.p, dk.p, dks.p, dv.p, dvs.p, dsel.p, dcounts.p, dblocks.p, dmasks.p,
+        ducounts.p, dout.p, batch, seq, 0, cache, maxsel, unioncap, stream);
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+    check(cudaStreamDestroy(stream));
+}
 } // namespace
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--decode-split-only") == 0) {
+        verify_decode_split_graph(true);
+        verify_decode_split_graph(false);
+        std::puts("QSA K8V8 decode split and adaptive CUDA Graph parity PASS");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--prefill-profile-only") == 0) {
+        run_prefill_profile_case();
+        std::puts("QSA K8V8 prefill profile case PASS");
+        return 0;
+    }
     verify<false>(false);
     verify<false>(true);
     verify<true>(false);
     verify_union_invariance();
+    verify_decode_split_graph(true);
+    verify_decode_split_graph(false);
     std::puts("QSA K8V8 attention intermediate CPU parity PASS");
 }

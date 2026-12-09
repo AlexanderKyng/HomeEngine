@@ -1,9 +1,16 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace homeengine::runtime {
+
+inline constexpr int kQsaK8V8DecodeKeysPerSplit = 32;
+inline constexpr int kQsaK8V8DecodeSplitCount = (2051 + kQsaK8V8DecodeKeysPerSplit - 1) /
+                                                kQsaK8V8DecodeKeysPerSplit;
+inline constexpr std::size_t kQsaK8V8DecodePartialFloats =
+    static_cast<std::size_t>(kQsaK8V8DecodeSplitCount) * 8 * 258;
 
 // Standalone QSA prefill reference kernel using SM86 integer MMA. Q is laid
 // out [B, seq, 8, 256], K/V [B, cache_capacity, 1, 256], with FP16 scales
@@ -19,6 +26,12 @@ namespace homeengine::runtime {
 // debug_qk_i32 has [B, groups, debug_tiles, 4, 32, 32] signed dot products
 // before rescaling, and debug_pv_i32 has [B, groups, debug_tiles, 32, 256].
 // For device past length, caller must keep all positions within cache capacity.
+// For decode (seq_len=1), supplying both decode workspaces enables graph-safe
+// adaptive INT8 dispatch: counts below 256 use the existing single-CTA path;
+// larger counts use 65 fixed CTAs, each handling up to 32 selected positions.
+// Split FP32 partials are merged before one inverse H256 and gate. The partial
+// buffer needs batch_size * kQsaK8V8DecodePartialFloats floats; vscale needs batch_size.
+// `force_decode_split` is intended for parity tests of split counts below 256.
 void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, const float* gate_f32,
                                const std::int8_t* k8, const void* k_scales, const std::int8_t* v8,
                                const void* v_scales, const std::int32_t* selected_indices,
@@ -29,6 +42,9 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
                                const int* d_past_len = nullptr, float* debug_logits = nullptr,
                                float* debug_probabilities = nullptr, std::uint8_t* debug_weights = nullptr,
                                int debug_tiles = 0, std::int32_t* debug_qk_i32 = nullptr,
-                               std::int32_t* debug_pv_i32 = nullptr);
+                               std::int32_t* debug_pv_i32 = nullptr,
+                               float* decode_partials_f32 = nullptr,
+                               float* decode_vscale_f32 = nullptr,
+                               bool force_decode_split = false);
 
 } // namespace homeengine::runtime
