@@ -1,0 +1,336 @@
+#include "homeengine/qsa_k8v8_attention.hpp"
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <random>
+#include <vector>
+
+namespace {
+void check(cudaError_t s) {
+    if (s != cudaSuccess) {
+        std::fprintf(stderr, "CUDA %s\n", cudaGetErrorString(s));
+        std::exit(1);
+    }
+}
+template <class T> struct Device {
+    T* p = nullptr;
+    explicit Device(std::size_t n) {
+        check(cudaMalloc(&p, n * sizeof(T)));
+    }
+    ~Device() {
+        cudaFree(p);
+    }
+    void put(const std::vector<T>& h) {
+        check(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    std::vector<T> get(std::size_t n) {
+        std::vector<T> h(n);
+        check(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return h;
+    }
+};
+template <bool Long> void verify(bool graph) {
+    constexpr int batch = 2, seq = 5, heads = 8, dim = 256;
+    constexpr int past = Long ? 2048 : 64, cache = Long ? 2112 : 80, maxsel = Long ? 2051 : 67,
+                  unioncap = Long ? 2048 : 64;
+    constexpr int groups = (seq + 3) / 4, debug_tiles = Long ? 70 : 4;
+    std::mt19937 rng(1549);
+    std::vector<std::int8_t> q(batch * seq * heads * dim), k(batch * cache * dim), v(batch * cache * dim);
+    std::vector<__half> qs(batch * seq * heads * 4), ks(batch * cache * 4), vs(batch * cache);
+    std::vector<__nv_bfloat16> gate(batch * seq * heads * dim);
+    for (auto& x : q) {
+        x = static_cast<int>(rng() % 61) - 30;
+    }
+    for (auto& x : k) {
+        x = static_cast<int>(rng() % 61) - 30;
+    }
+    for (auto& x : v) {
+        x = static_cast<int>(rng() % 61) - 30;
+    }
+    for (auto& x : qs) {
+        x = __float2half(0.005f + (rng() % 20) * 0.0007f);
+    }
+    for (auto& x : ks) {
+        x = __float2half(0.004f + (rng() % 20) * 0.0006f);
+    }
+    for (auto& x : vs) {
+        x = __float2half(0.002f + (rng() % 20) * 0.0004f);
+    }
+    for (auto& x : gate) {
+        x = __float2bfloat16((static_cast<int>(rng() % 101) - 50) * 0.02f);
+    }
+    std::vector<std::int32_t> indices(batch * seq * maxsel, -5), counts(batch * seq, 0),
+        blocks(batch * groups * unioncap, -1), ucounts(batch * groups);
+    std::vector<std::uint8_t> masks(batch * groups * unioncap, 0);
+    for (int row = 0; row < batch * seq; ++row) {
+        int t = row % seq;
+        if (t == 0) {
+            continue;
+        }
+        std::vector<int> selected;
+        for (int b = 0; b < (Long ? 512 : 16); ++b) {
+            if ((Long && t == 2) || (b + t) % 3 != 0) {
+                selected.push_back(b);
+            }
+        }
+        if (!Long && t == 1) {
+            selected.push_back(16);
+        }
+        int n = 0;
+        for (int b : selected) {
+            for (int j = 0; j < 4; ++j) {
+                indices[row * maxsel + n++] = b * 4 + j;
+            }
+        }
+        const int tail = (past + t + 1) % 4;
+        for (int j = 0; j < tail; ++j) {
+            indices[row * maxsel + n++] = (past + t + 1) / 4 * 4 + j;
+        }
+        counts[row] = n;
+    }
+    if (Long) {
+        for (int b = 0; b < batch; ++b) {
+            for (int d = 0; d < dim; ++d) {
+                k[(b * cache + 2047) * dim + d] = 127;
+            }
+            for (int h = 0; h < heads; ++h) {
+                for (int d = 0; d < dim; ++d) {
+                    q[((b * seq + 2) * heads + h) * dim + d] = 127;
+                }
+            }
+        }
+    }
+    for (int b = 0; b < batch; ++b) {
+        for (int g = 0; g < groups; ++g) {
+            int gi = b * groups + g;
+            std::map<int, unsigned> union_map;
+            for (int j = 0; j < 4 && 4 * g + j < seq; ++j) {
+                int t = b * seq + 4 * g + j;
+                for (int i = 0; i < counts[t] / 4; ++i) {
+                    union_map[indices[t * maxsel + 4 * i] / 4] |= 1u << j;
+                }
+            }
+            int u = 0;
+            for (auto [b, m] : union_map) {
+                blocks[gi * unioncap + u] = b;
+                masks[gi * unioncap + u] = m;
+                ++u;
+            }
+            ucounts[gi] = u;
+        }
+    }
+    Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
+    Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
+    Device<__nv_bfloat16> dgate(gate.size()), dout(gate.size());
+    Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(blocks.size()),
+        ducounts(ucounts.size()), dpast(1);
+    Device<std::uint8_t> dmasks(masks.size());
+    constexpr std::size_t db_count = batch * groups * debug_tiles * 32 * 32;
+    constexpr std::size_t qk_count = db_count * 4, pv_count = batch * groups * debug_tiles * 32 * 256;
+    Device<float> dlog(db_count), dprob(db_count);
+    Device<std::uint8_t> dweights(db_count);
+    Device<std::int32_t> dqk(qk_count), dpv(pv_count);
+    dq.put(q);
+    dk.put(k);
+    dv.put(v);
+    dqs.put(qs);
+    dks.put(ks);
+    dvs.put(vs);
+    dgate.put(gate);
+    dsel.put(indices);
+    dcounts.put(counts);
+    dblocks.put(blocks);
+    dmasks.put(masks);
+    ducounts.put(ucounts);
+    std::vector<int> hpast{past};
+    dpast.put(hpast);
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    auto launch = [&]() {
+        homeengine::runtime::launch_qsa_k8v8_attention(
+            dq.p, dqs.p, dgate.p, dk.p, dks.p, dv.p, dvs.p, dsel.p, dcounts.p, dblocks.p, dmasks.p,
+            ducounts.p, dout.p, batch, seq, past, cache, maxsel, unioncap, stream, graph ? dpast.p : nullptr,
+            dlog.p, dprob.p, dweights.p, debug_tiles, dqk.p, dpv.p);
+    };
+    if (graph) {
+        cudaGraph_t g;
+        cudaGraphExec_t e;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        launch();
+        check(cudaStreamEndCapture(stream, &g));
+        check(cudaGraphInstantiate(&e, g, nullptr, nullptr, 0));
+        int first_past = 0;
+        check(cudaMemcpyAsync(dpast.p, &first_past, sizeof(int), cudaMemcpyHostToDevice, stream));
+        check(cudaGraphLaunch(e, stream));
+        check(cudaMemcpyAsync(dpast.p, &past, sizeof(int), cudaMemcpyHostToDevice, stream));
+        check(cudaGraphLaunch(e, stream));
+        check(cudaStreamSynchronize(stream));
+        check(cudaGraphExecDestroy(e));
+        check(cudaGraphDestroy(g));
+    } else {
+        launch();
+        check(cudaStreamSynchronize(stream));
+    }
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    auto out = dout.get(gate.size());
+    auto log = dlog.get(db_count);
+    auto prob = dprob.get(db_count);
+    auto weights = dweights.get(db_count);
+    auto qk = dqk.get(qk_count);
+    auto pv = dpv.get(pv_count);
+    for (int b = 0; b < batch; ++b) {
+        for (int g = 0; g < groups; ++g) {
+            const int gi = b * groups + g;
+            int nt = (ucounts[gi] + 7) / 8, tiles = nt + 1;
+            float accum[32][256] = {}, m[32], l[32] = {};
+            std::fill(m, m + 32, -std::numeric_limits<float>::infinity());
+            for (int tile = 0; tile < tiles; ++tile) {
+                int pos[32];
+                unsigned mask[32];
+                for (int key = 0; key < 32; ++key) {
+                    pos[key] = -1;
+                    mask[key] = 0;
+                    if (tile < nt) {
+                        int slot = tile * 8 + key / 4;
+                        if (slot < ucounts[gi]) {
+                            pos[key] = blocks[gi * unioncap + slot] * 4 + key % 4;
+                            mask[key] = masks[gi * unioncap + slot];
+                        }
+                    } else if (key < 12) {
+                        int r = key / 3, t = g * 4 + r, j = key % 3;
+                        if (t < seq) {
+                            int row = b * seq + t;
+                            int tail = counts[row] % 4;
+                            if (j < tail) {
+                                pos[key] = indices[row * maxsel + counts[row] - tail + j];
+                                mask[key] = 1u << r;
+                            }
+                        }
+                    }
+                }
+                for (int qr = 0; qr < 32; ++qr) {
+                    int token = g * 4 + qr / 8, head = qr % 8;
+                    float scores[32], localmax = -std::numeric_limits<float>::infinity();
+                    for (int key = 0; key < 32; ++key) {
+                        float score = 0;
+                        for (int band = 0; band < 4; ++band) {
+                            int sum = 0;
+                            for (int d = 0; d < 64; ++d) {
+                                if (token < seq && pos[key] >= 0) {
+                                    sum += int(q[((b * seq + token) * 8 + head) * 256 + band * 64 + d]) *
+                                           int(k[(b * cache + pos[key]) * 256 + band * 64 + d]);
+                                }
+                            }
+                            const auto qi = (((gi * debug_tiles + tile) * 4 + band) * 32 + qr) * 32 + key;
+                            if (qk[qi] != sum) {
+                                std::fprintf(stderr,
+                                             "QK mismatch g=%d tile=%d q=%d k=%d band=%d actual=%d ref=%d\n",
+                                             g, tile, qr, key, band, qk[qi], sum);
+                                std::exit(1);
+                            }
+                            if (token < seq && pos[key] >= 0) {
+                                score += sum * __half2float(qs[((b * seq + token) * 8 + head) * 4 + band]) *
+                                         __half2float(ks[(b * cache + pos[key]) * 4 + band]) * 0.0625f;
+                            }
+                        }
+                        bool valid = token < seq && pos[key] >= 0 && pos[key] <= past + token &&
+                                     (mask[key] & (1u << (qr / 8)));
+                        scores[key] = valid ? score : -std::numeric_limits<float>::infinity();
+                        localmax = std::max(localmax, scores[key]);
+                        const auto di = ((gi * debug_tiles + tile) * 32 + qr) * 32 + key;
+                        if ((valid && std::abs(log[di] - score) > 2e-5f) ||
+                            (!valid && !std::isinf(log[di]))) {
+                            std::fprintf(stderr, "score mismatch\n");
+                            std::exit(1);
+                        }
+                    }
+                    const float newmax = std::max(m[qr], localmax);
+                    const float alpha = l[qr] == 0 ? 0 : std::exp(m[qr] - newmax);
+                    float ps[32], sum = 0, wmax = 0;
+                    for (int key = 0; key < 32; ++key) {
+                        ps[key] = std::isfinite(scores[key]) ? std::exp(scores[key] - newmax) : 0;
+                        sum += ps[key];
+                        if (pos[key] >= 0) {
+                            wmax = std::max(wmax, ps[key] * __half2float(vs[b * cache + pos[key]]));
+                        }
+                    }
+                    float scale = wmax > 0 ? wmax / 255.f : 1.f;
+                    for (int key = 0; key < 32; ++key) {
+                        const auto di = ((gi * debug_tiles + tile) * 32 + qr) * 32 + key;
+                        if (std::abs(prob[di] - ps[key]) > 2e-6f) {
+                            std::fprintf(stderr, "prob mismatch\n");
+                            std::exit(1);
+                        }
+                        int ref =
+                            pos[key] >= 0
+                                ? std::max(
+                                      0, std::min(255, int(std::nearbyint(
+                                                           ps[key] * __half2float(vs[b * cache + pos[key]]) /
+                                                           scale))))
+                                : 0;
+                        if (std::abs(int(weights[di]) - ref) > 1) {
+                            std::fprintf(stderr, "weights mismatch\n");
+                            std::exit(1);
+                        }
+                    }
+                    for (int d = 0; d < 256; ++d) {
+                        int p = 0;
+                        for (int key = 0; key < 32; ++key) {
+                            if (pos[key] >= 0) {
+                                p += int(v[(b * cache + pos[key]) * 256 + d]) *
+                                     int(weights[((gi * debug_tiles + tile) * 32 + qr) * 32 + key]);
+                            }
+                        }
+                        const auto pi = ((gi * debug_tiles + tile) * 32 + qr) * 256 + d;
+                        if (pv[pi] != p) {
+                            std::fprintf(stderr, "PV mismatch g=%d tile=%d q=%d d=%d actual=%d ref=%d\n", g,
+                                         tile, qr, d, pv[pi], p);
+                            std::exit(1);
+                        }
+                        accum[qr][d] = accum[qr][d] * alpha + p * scale;
+                    }
+                    l[qr] = l[qr] * alpha + sum;
+                    m[qr] = newmax;
+                }
+            }
+            for (int qr = 0; qr < 32; ++qr) {
+                int token = g * 4 + qr / 8;
+                if (token >= seq) {
+                    continue;
+                }
+                for (int d = 0; d < 256; ++d) {
+                    double sum = 0;
+                    for (int j = 0; j < 256; ++j) {
+                        sum += (__builtin_parity(unsigned(d & j)) ? -1 : 1) *
+                               (l[qr] > 0 ? accum[qr][j] / l[qr] : 0);
+                    }
+                    float expected =
+                        (sum / 16) /
+                        (1 + std::exp(-__bfloat162float(gate[((b * seq + token) * 8 + qr % 8) * 256 + d])));
+                    float actual = __bfloat162float(out[((b * seq + token) * 8 + qr % 8) * 256 + d]);
+                    if (std::abs(actual - expected) > 0.003f + std::abs(expected) * 0.005f) {
+                        std::fprintf(stderr, "output mismatch t=%d h=%d d=%d actual=%g expected=%g\n", token,
+                                     qr % 8, d, actual, expected);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+    }
+    check(cudaStreamDestroy(stream));
+}
+} // namespace
+int main() {
+    verify<false>(false);
+    verify<false>(true);
+    verify<true>(false);
+    std::puts("QSA K8V8 attention intermediate CPU parity PASS");
+}
