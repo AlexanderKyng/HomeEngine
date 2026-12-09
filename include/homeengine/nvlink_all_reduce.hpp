@@ -52,7 +52,9 @@ public:
                          const void* residual = nullptr,
                          const void* norm_weight = nullptr,
                          float rms_norm_eps = 1e-6f,
-                         void* pre_norm_output = nullptr);
+                         void* pre_norm_output = nullptr,
+                         const void* hc_inject = nullptr,
+                         int hc_count = 0);
 
     // Gathers equal-width vocab shards to contiguous [tokens, 2 * shard_width]
     // BF16 logits on both ranks. Shard order follows communicator rank order.
@@ -61,6 +63,13 @@ public:
                     int tokens,
                     int shard_width,
                     const std::array<cudaStream_t, 2>& streams);
+
+    // Self-synchronizing rank-0 -> rank-1 NVLink broadcast for up to 32768 BF16 elements
+    // (128-element aligned), capture-safe for per-rank decode CUDA graphs.
+    void broadcast_from_rank0(int rank,
+                              void* src_or_dst_bf16,
+                              int elements,
+                              cudaStream_t stream);
 
     [[nodiscard]] const NvlinkAllReduceConfig& config() const noexcept;
 

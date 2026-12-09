@@ -1,6 +1,10 @@
 #include "homeengine/qwen38_flash_next_model.hpp"
 #include "homeengine/qwen38_text_runtime.hpp"
 #include "homeengine/incremental_text.hpp"
+#include "homeengine/looped_qwen4.hpp"
+#include "homeengine/mock_backend.hpp"
+#include "homeengine/openai_server.hpp"
+#include "homeengine/qwen4_looped_backend.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,11 +28,16 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <atomic>
+#include <csignal>
+#include <thread>
 #include <vector>
 
 int run_probe();
 int run_p2p_benchmark();
 int run_memory_benchmark();
+int run_looped_qwen4_info(int argc, char** argv);
+int run_serve(int argc, char** argv);
 
 namespace {
 
@@ -50,7 +59,22 @@ void print_usage(std::ostream& out) {
         << "  --n-cpu-moe N         Flash-Next only: place routed MoE layers [0,N) on CPU (0..48; default 0)\n"
         << "  --gpu-memory-limit-mib N  Maximum device memory used by inference (default: available VRAM)\n"
         << "  --max-new-tokens N    Greedy decode steps (default 1)\n"
-        << "  --help                Show this help\n";
+        << "  --help                Show this help\n\n"
+        << "  homeengine looped-qwen4-info --adapter PATH.safetensors [--json PATH.json] [--passes N]\n"
+        << "      Inspect a native Looped Qwen4 recurrent-depth adapter: loop geometry,\n"
+        << "      tensor inventory, pass-gate folding and a deterministic FP32 self-check.\n\n"
+        << "  homeengine serve --backend mock|qwen4 [--port N] [options]\n"
+        << "      OpenAI-compatible HTTP server (GET /v1/models, GET /healthz,\n"
+        << "      POST /v1/chat/completions with streaming SSE). Default port: 8645.\n"
+        << "      (8=H, 6=O, 4=M, 5=E -> HOME). Override with --port N.\n"
+        << "      --backend qwen4: --checkpoint EXL3_DIR --tokenizer DIR [--adapter A.safetensors]\n"
+        << "      --loop-passes T (defaults to T=1 without an adapter; recurrent passes require one)\n"
+        << "      --loop-cd-omega W (override LoopCD omega, e.g. 0.15; default from adapter JSON)\n"
+        << "      --ple / --no-ple (enable/disable INT8 PLE/Engram layer; default enabled)\n"
+        << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
+        << "      --default-max-tokens N (max_tokens when the request omits it; default 512)\n"
+        << "      --max-sessions N       concurrent sessions; sizes per-layer state pools (default 1)\n"
+        << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n";
 }
 
 void print_generate_usage(std::ostream& out) {
@@ -1416,6 +1440,210 @@ int run_chat(int argc, char** argv) {
 
 } // namespace
 
+int run_looped_qwen4_info(int argc, char** argv) {
+    std::string adapter_path, json_path;
+    int passes = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        auto next = [&](const char* name) -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + name);
+            return argv[++i];
+        };
+        if (arg == "--adapter") adapter_path = next("--adapter");
+        else if (arg == "--json") json_path = next("--json");
+        else if (arg == "--passes") passes = std::stoi(next("--passes"));
+        else if (arg == "--help") {
+            std::cout << "Usage: homeengine looped-qwen4-info --adapter PATH.safetensors [--json PATH.json] [--passes N]\n";
+            return 0;
+        } else {
+            throw std::runtime_error("unknown option: " + std::string(arg));
+        }
+    }
+    if (adapter_path.empty()) throw std::runtime_error("--adapter is required");
+
+    auto adapter = homeengine::looped::LoopedQwen4Adapter::load(adapter_path,
+                                                                json_path.empty()
+                                                                    ? std::filesystem::path{}
+                                                                    : std::filesystem::path(json_path));
+    const auto& lc = adapter.loop_config();
+    std::cout << "LOOPED_QWEN4_INFO_STATUS: PASS\n"
+              << "adapter: " << adapter_path << "\n"
+              << "num_tensors: " << adapter.num_tensors() << "\n"
+              << "num_parameters: " << adapter.parameter_count() << "\n"
+              << "zero_lora_only: " << (adapter.zero_lora_only() ? 1 : 0) << "\n"
+              << "num_hidden_layers: " << lc.num_hidden_layers << "\n"
+              << "core_start: " << lc.core_start << "\n"
+              << "core_end: " << lc.core_end << "\n"
+              << "num_passes: " << lc.num_passes << "\n"
+              << "max_passes: " << lc.max_passes << "\n"
+              << "max_trained_passes: " << lc.max_trained_passes << "\n"
+              << "hc_count: " << lc.hc_count << "\n"
+              << "hidden_size: " << lc.hidden_size << "\n"
+              << "entry_rank: " << lc.entry_rank << "\n"
+              << "mixer_rank: " << lc.mixer_rank << "\n"
+              << "mixer_layers:";
+    for (int l : lc.mixer_layers) std::cout << " " << l;
+    std::cout << "\nmixer_source: " << lc.mixer_source << "\n"
+              << "s_hat_mode: " << lc.s_hat_mode << "\n"
+              << "delta_rms_match: " << (lc.delta_rms_match ? 1 : 0) << "\n"
+              << "per_pass_conditioning: " << (lc.per_pass_conditioning ? 1 : 0) << "\n"
+              << "loop_cd_omega: " << lc.loop_cd_omega << "\n"
+              << "loop_cd_ref: " << lc.loop_cd_ref << "\n"
+              << "loop_cd_rms_match: " << (lc.loop_cd_rms_match ? 1 : 0) << "\n"
+              << "loop_cd_rms_mode: " << lc.loop_cd_rms_mode << "\n";
+
+    const int requested = passes > 0 ? passes : lc.num_passes;
+    const auto sched = homeengine::looped::LoopedQwen4Schedule::plan(lc, requested);
+    std::cout << "requested_passes: " << requested << "\n"
+              << "effective_passes: " << sched.passes << "\n"
+              << "clamped_to_trained: " << (sched.clamped ? 1 : 0) << "\n"
+              << "entry_passes:";
+    for (int p : sched.entry_passes) std::cout << " " << p;
+    std::cout << "\napply_loop_cd: " << (sched.apply_loop_cd ? 1 : 0) << "\n";
+
+    // Deterministic FP32 self-check on a fixed pattern so an external reference
+    // (e.g. NumPy over the same adapter) can reproduce these numbers.
+    const int rows = 2;
+    const int total = lc.hc_count * lc.hidden_size;
+    std::vector<float> anchor(static_cast<std::size_t>(rows) * total),
+        s_prev(static_cast<std::size_t>(rows) * total), x(static_cast<std::size_t>(rows) * total),
+        m_prev(static_cast<std::size_t>(rows) * total);
+    for (std::size_t i = 0; i < anchor.size(); ++i) {
+        anchor[i] = 0.01f * static_cast<float>((i * 2654435761u) % 1000u) - 5.0f;
+        s_prev[i] = 0.02f * static_cast<float>((i * 40503u) % 997u) - 4.0f;
+        x[i] = anchor[i] * 0.5f + 0.25f;
+        m_prev[i] = s_prev[i] * 0.75f - 0.125f;
+    }
+    auto print_stats = [](const char* name, const std::vector<float>& v) {
+        double sum = 0.0, sumsq = 0.0;
+        for (float f : v) {
+            sum += f;
+            sumsq += static_cast<double>(f) * f;
+        }
+        std::cout << name << " sum=" << std::fixed << std::setprecision(9) << sum
+                  << " sumsq=" << sumsq << " first=" << v[0] << " last=" << v.back() << "\n";
+    };
+    for (int p = 1; p < sched.passes; ++p) {
+        std::vector<float> out(static_cast<std::size_t>(rows) * total);
+        adapter.workspace_entry_f32(anchor.data(), s_prev.data(), rows, p, sched.passes, out.data());
+        print_stats(("workspace_entry p=" + std::to_string(p)).c_str(), out);
+        for (int slot = 0; slot < static_cast<int>(lc.mixer_layers.size()); ++slot) {
+            std::vector<float> mout(static_cast<std::size_t>(rows) * total);
+            adapter.cross_pass_mixer_f32(slot, x.data(), m_prev.data(), rows, p, sched.passes,
+                                         mout.data());
+            print_stats(("mixer slot=" + std::to_string(slot) + " p=" + std::to_string(p)).c_str(), mout);
+        }
+    }
+    if (sched.passes > 1) {
+        std::vector<float> cd(static_cast<std::size_t>(rows) * total);
+        adapter.loop_cd_hidden_f32(anchor.data(), s_prev.data(), rows, lc.loop_cd_omega, cd.data());
+        print_stats("loop_cd omega=adapter", cd);
+        adapter.loop_cd_hidden_f32(anchor.data(), s_prev.data(), rows, 0.15, cd.data());
+        print_stats("loop_cd omega=0.15", cd);
+    }
+    return 0;
+}
+
+
+int run_serve(int argc, char** argv) {
+    homeengine::server::OpenaiServerConfig cfg;
+    cfg.port = 8645;  // default HomeEngine endpoint port (8645 = HOME); --port overrides
+    std::string backend = "mock";
+    std::string model_id;
+    std::filesystem::path checkpoint, adapter, adapter_json, tokenizer;
+    homeengine::server::Qwen4LoopedBackendConfig q4;
+    homeengine::server::MockBackendConfig mock;
+    int workers = 8;
+    bool no_thinking = false;
+    std::string reasoning_effort;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::invalid_argument(arg + " expects a value");
+            return argv[++i];
+        };
+        if (arg == "--help") { print_usage(std::cout); return 0; }
+        else if (arg == "--backend") backend = next();
+        else if (arg == "--port") cfg.port = parse_int(next(), "--port");
+        else if (arg == "--model-id") { model_id = next(); }
+        else if (arg == "--workers") workers = parse_int(next(), "--workers");
+        else if (arg == "--metrics-log") cfg.metrics_log_path = next();
+        else if (arg == "--default-max-tokens") cfg.default_max_tokens = parse_int(next(), "--default-max-tokens");
+        else if (arg == "--max-sessions") q4.max_sessions = parse_int(next(), "--max-sessions");
+        else if (arg == "--no-thinking") no_thinking = true;
+        else if (arg == "--reasoning-effort") reasoning_effort = next();
+        else if (arg == "--checkpoint") checkpoint = next();
+        else if (arg == "--adapter") adapter = next();
+        else if (arg == "--adapter-json") adapter_json = next();
+        else if (arg == "--tokenizer") tokenizer = next();
+        else if (arg == "--loop-passes") q4.loop_passes = parse_int(next(), "--loop-passes");
+        else if (arg == "--loop-cd-omega") q4.loop_cd_omega = std::stod(next());
+        else if (arg == "--ple") q4.enable_ple = true;
+        else if (arg == "--no-ple") q4.enable_ple = false;
+        else if (arg == "--max-context") q4.max_context = parse_int(next(), "--max-context");
+        else if (arg == "--prefill-chunk") q4.prefill_chunk = parse_int(next(), "--prefill-chunk");
+        else if (arg == "--split-layer") q4.split_layer = parse_int(next(), "--split-layer");
+        else if (arg == "--gpu-memory-limit-mib") q4.gpu_memory_limit_mib = static_cast<std::size_t>(parse_int(next(), "--gpu-memory-limit-mib"));
+        else throw std::invalid_argument("unknown serve option: " + arg);
+    }
+    cfg.worker_threads = workers;
+    cfg.enable_thinking_default = !no_thinking;
+    cfg.reasoning_effort_default = reasoning_effort;
+
+    if (backend == "mock") {
+        mock.model_id = model_id.empty() ? "homeengine-mock" : model_id;
+        if (!tokenizer.empty()) mock.tokenizer_dir = tokenizer;
+        cfg.backend = homeengine::server::create_mock_backend(mock);
+    } else if (backend == "qwen4") {
+        if (checkpoint.empty() || tokenizer.empty())
+            throw std::invalid_argument("serve --backend qwen4 requires --checkpoint and --tokenizer");
+        if (adapter.empty() && !adapter_json.empty())
+            throw std::invalid_argument("serve --backend qwen4 --adapter-json requires --adapter");
+        q4.checkpoint_dir = checkpoint;
+        q4.adapter_path = adapter;
+        q4.adapter_json = adapter_json;
+        q4.tokenizer_dir = tokenizer;
+        q4.model_id = model_id.empty()
+            ? (adapter.empty() ? "Qwen4-35B-A3B" : "Qwen4-35B-A3B-looped")
+            : model_id;
+        cfg.backend = homeengine::server::create_qwen4_looped_backend(q4);
+    } else {
+        throw std::invalid_argument("unknown --backend: " + backend + " (expected mock|qwen4)");
+    }
+
+    std::string backend_name = cfg.backend->backend_name();
+    std::string served_model = cfg.backend->model_id();
+    homeengine::server::OpenaiServer server(std::move(cfg));
+    std::atomic<bool> stop_flag{false};
+    auto on_signal = [](int) { /* handled via stop_flag below */ };
+    (void)on_signal;
+    std::thread runner([&] { server.run(); });
+    // wait for bind
+    int port = 0;
+    for (int i = 0; i < 200; ++i) {
+        port = server.port();
+        if (port > 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (port <= 0) throw std::runtime_error("serve: server failed to bind");
+    std::cout << "homeengine serve: backend=" << backend_name
+              << " model=" << served_model
+              << " listening on 0.0.0.0:" << port
+              << " (OpenAI-compatible: GET /v1/models, GET /healthz, POST /v1/chat/completions)"
+              << std::endl;
+    // block until SIGINT/SIGTERM
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    int sig = 0;
+    while (sigwait(&set, &sig) != 0) {}
+    std::cout << "homeengine serve: shutting down (signal " << sig << ")" << std::endl;
+    server.stop();
+    runner.join();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "probe") {
         return run_probe();
@@ -1430,6 +1658,8 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string_view(argv[1]) == "qwen38-exl3") return run_qwen38_exl3(argc, argv);
         if (argc >= 2 && std::string_view(argv[1]) == "generate") return run_generate(argc, argv);
         if (argc >= 2 && std::string_view(argv[1]) == "chat") return run_chat(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "looped-qwen4-info") return run_looped_qwen4_info(argc, argv);
+        if (argc >= 2 && std::string_view(argv[1]) == "serve") return run_serve(argc, argv);
         print_usage(std::cerr);
         return 2;
     } catch (const std::exception& e) {

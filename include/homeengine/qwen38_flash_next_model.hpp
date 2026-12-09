@@ -13,6 +13,24 @@
 
 namespace homeengine::runtime {
 
+// Loads an EXL3 projection (mul1/trellis/suh/svh) and prepares its W8A8 INT8 form.
+// Shared with the Qwen4-MoE looped serving backend.
+cuda::LoadedExl3Projection load_exl3_projection(const CheckpointStore& store,
+                                                const std::string& base,
+                                                int k,
+                                                int n,
+                                                cuda::DeviceBufferPool& pool);
+
+// Loads an OutputN-sliced EXL3 projection ([n_begin, n_begin + n_len)) prepared
+// for W8A8 INT8 execution on a TP rank. Both n_begin and n_len must be multiples of 128.
+cuda::LoadedExl3Projection load_exl3_projection_sliced(const CheckpointStore& store,
+                                                       const std::string& base,
+                                                       int full_k,
+                                                       int full_n,
+                                                       int n_begin,
+                                                       int n_len,
+                                                       cuda::DeviceBufferPool& pool);
+
 struct Qwen38FlashNextTextModelConfig {
     MultiLayerConfig layers;
     std::filesystem::path ngram_file;

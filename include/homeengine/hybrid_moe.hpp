@@ -10,10 +10,16 @@
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
+
+namespace homeengine::cuda {
+class W8A8Gemm;
+}
 
 namespace homeengine::runtime {
 
@@ -164,6 +170,15 @@ struct SharedExpertExecParams {
     cuda::Exl3GpuPtrs exl3_up{};
     cuda::Exl3GpuPtrs exl3_down{};
     const void* f16_expert_gate_w = nullptr;
+
+    cuda::W8A8Gemm* w8a8_gemm = nullptr;
+    std::int8_t* w8a8_act_i8 = nullptr;
+    float* w8a8_act_scales_f32 = nullptr;
+    std::int8_t* w8a8_act_i8_pair = nullptr;
+    float* w8a8_act_scales_pair_f32 = nullptr;
+    std::int32_t* w8a8_accum_i32 = nullptr;
+    int w8a8_max_k = 0;
+    int w8a8_max_n = 0;
 };
 
 struct MoeExecutionStats {
@@ -193,6 +208,67 @@ struct HybridMoeWorkspace {
 
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 };
+
+// Device-resident transient routing and activation scratch shared across all MoE
+// layers executing serially on the same CUDA device/stream.
+struct SharedMoeScratch {
+    SharedMoeScratch(int device,
+                     int num_experts,
+                     int topk,
+                     int hidden_dim,
+                     int inter_dim,
+                     int max_tokens,
+                     bool use_exl3,
+                     bool use_w8a8_exl3,
+                     int shared_inter_dim = -1);
+
+    int device = 0;
+    int num_experts = 0;
+    int topk = 0;
+    int hidden_dim = 0;
+    int inter_dim = 0;
+    int shared_inter_dim = 0;
+    int max_tokens = 0;
+    bool use_exl3 = false;
+    bool use_w8a8_exl3 = false;
+    cuda::DeviceBufferPool pool;
+
+    cuda::DeviceTensor d_gpu_topk_ids;
+    cuda::DeviceTensor d_cpu_topk_ids;
+    cuda::DeviceTensor d_mid_bf16;
+    cuda::DeviceTensor d_accum_f32;
+    cuda::DeviceTensor d_routed_gpu_out;
+    cuda::DeviceTensor d_routed_cpu_out;
+    cuda::DeviceTensor d_shared_gate;
+    cuda::DeviceTensor d_shared_up;
+    cuda::DeviceTensor d_shared_mid;
+    cuda::DeviceTensor d_shared_out;
+    cuda::DeviceTensor d_shared_gate_logit;
+
+    cuda::DeviceTensor d_exl3_exp_counts;
+    cuda::DeviceTensor d_exl3_exp_offsets;
+    cuda::DeviceTensor d_exl3_sorted_pairs;
+    cuda::DeviceTensor d_exl3_tiles;
+    cuda::DeviceTensor d_exl3_num_tiles;
+    cuda::DeviceTensor d_exl3_a_had_f16;
+    cuda::DeviceTensor d_exl3_gate_bf16;
+    cuda::DeviceTensor d_exl3_up_bf16;
+    cuda::DeviceTensor d_exl3_pair_out_bf16;
+    cuda::DeviceTensor d_exl3_w8a8_transformed_bf16;
+    cuda::DeviceTensor d_exl3_w8a8_activation_i8;
+    cuda::DeviceTensor d_exl3_w8a8_activation_scales_f32;
+    cuda::DeviceTensor d_exl3_w8a8_shared_ids_i32;
+    cuda::DeviceTensor d_exl3_w8a8_shared_weights_f32;
+    cuda::DeviceTensor d_exl3_lin_a_had_f16;
+    cuda::DeviceTensor d_exl3_lin_split_c_f32;
+    cuda::DeviceTensor d_shared_in_f16;
+    cuda::DeviceTensor d_shared_gate_logit_f16;
+};
+
+[[nodiscard]] std::vector<std::size_t> build_moe_table_pool_capacities(
+    int num_experts,
+    bool use_exl3,
+    bool use_w8a8_exl3);
 
 struct HybridMoeRoutedOnlyState {
     bool finalized = false;
@@ -262,7 +338,14 @@ public:
                       int max_tokens,
                       cuda::DeviceBufferPool& weight_pool,
                       cuda::DeviceBufferPool& scratch_pool,
-                      std::shared_ptr<HybridMoeWorkspace> shared_workspace = {});
+                      std::shared_ptr<HybridMoeWorkspace> shared_workspace = {},
+                      std::shared_ptr<SharedMoeScratch> shared_scratch = {},
+                      int shared_inter_dim = -1,
+                      int ep_expert_begin = 0,
+                      int ep_global_num_experts = -1);
+    ~HybridMoeExecutor() noexcept;
+    HybridMoeExecutor(HybridMoeExecutor&&) noexcept = default;
+    HybridMoeExecutor& operator=(HybridMoeExecutor&&) noexcept = default;
 
     void set_w4a16_expert(int expert_id, OwnedW4A16Expert expert);
     void set_bf16_expert(int expert_id, OwnedBf16Expert expert);
@@ -364,6 +447,28 @@ public:
     [[nodiscard]] bool has_gpu_w8a8_experts() const noexcept { return has_gpu_w8a8_experts_; }
 
 private:
+    struct W8A8MoeGraphEntry {
+        std::array<const void*, 16> pointers{};
+        cudaStream_t stream = nullptr;
+        int topk = 0;
+        int num_experts = 0;
+        int hidden_dim = 0;
+        int inter_dim = 0;
+        cudaGraphExec_t executable = nullptr;
+    };
+
+    void run_gpu_w8a8_moe(const void* input_bf16,
+                          const cuda::Exl3W8A8GpuExpertPtrs* experts,
+                          const std::int32_t* topk_ids,
+                          const float* topk_weights,
+                          const cuda::Exl3W8A8MoeScratch& scratch,
+                          void* output_bf16,
+                          int num_tokens,
+                          int topk,
+                          int num_experts,
+                          int inter_dim,
+                          cudaStream_t compute_stream);
+
     void run_gpu_exl3_routed(const void* input_bf16,
                              const std::int32_t* active_topk_ids,
                              const float* d_topk_weights_f32,
@@ -375,6 +480,9 @@ private:
     int topk_ = 10;
     int hidden_dim_ = 2560;
     int inter_dim_ = 640;
+    int shared_inter_dim_ = 640;
+    int ep_expert_begin_ = 0;
+    int ep_global_num_experts_ = 512;
     int max_tokens_ = 1;
     bool finalized_ = false;
     bool has_cpu_experts_ = false;
@@ -441,12 +549,19 @@ private:
     cuda::DeviceTensor d_shared_in_f16_;
     cuda::DeviceTensor d_shared_gate_logit_f16_;
 
+    std::unique_ptr<std::mutex> w8a8_moe_graph_mutex_;
+    std::vector<W8A8MoeGraphEntry> w8a8_moe_graphs_;
+
     // Pinned host buffers & transfer stream for CPU EXL3 coordination.
     cuda::CudaStream transfer_stream_;
     cuda::CudaEvent compute_ready_event_;
     cuda::CudaEvent d2h_done_event_;
     cuda::CudaEvent h2d_done_event_;
     std::shared_ptr<HybridMoeWorkspace> workspace_;
+    std::shared_ptr<SharedMoeScratch> shared_scratch_;
+
+    struct TransientScratchRefs;
+    [[nodiscard]] TransientScratchRefs active_scratch() noexcept;
 
     MoeExecutionStats stats_{};
 };

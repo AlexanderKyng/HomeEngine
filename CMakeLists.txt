@@ -20,6 +20,8 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
+option(HOMEENGINE_ENABLE_QSA_BF16_TC "Enable the native BF16 QSA Tensor Core path" ON)
+
 add_executable(homeengine
     src/main.cpp
     src/probe.cu
@@ -119,6 +121,24 @@ add_executable(qwen38_long_context_eval
 target_include_directories(qwen38_long_context_eval PRIVATE include)
 target_link_libraries(qwen38_long_context_eval PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
+add_executable(qwen4_decode_check
+    benchmarks/qwen4_decode_check.cu
+)
+target_include_directories(qwen4_decode_check PRIVATE include)
+target_link_libraries(qwen4_decode_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_decode_check PROPERTIES CUDA_ARCHITECTURES 86)
+
+add_executable(looped_qwen4_bench
+    benchmarks/looped_qwen4_bench.cu
+    src/looped_qwen4.cpp
+    src/looped_qwen4_kernels.cu
+    src/safetensors.cpp
+    src/huam/block_manager.cpp
+)
+target_include_directories(looped_qwen4_bench PRIVATE include)
+set_target_properties(looped_qwen4_bench PROPERTIES CUDA_ARCHITECTURES 86)
+target_link_libraries(looped_qwen4_bench PRIVATE CUDA::cudart CUDA::cublas)
+
 add_executable(qsa_sm86_bench
     benchmarks/qsa_sm86_bench.cu
 )
@@ -168,6 +188,7 @@ add_library(homeengine_runtime STATIC
     src/w4a16_expert.cu
     src/hybrid_moe.cu
     src/qsa_attention.cu
+    src/qsa_k8v8.cu
     src/sage_attention_sm86.cu
     src/paged_kv_cache.cu
     src/kvarn_kv_cache.cu
@@ -186,8 +207,26 @@ add_library(homeengine_runtime STATIC
     src/activation_quantization.cu
     src/w8a8_gemm.cu
     src/w8a8_linear.cu
+    src/looped_qwen4.cpp
+    src/looped_qwen4_kernels.cu
+    src/looped_qwen4_executor.cu
+    src/looped_qwen4_tp2.cu
+    src/looped_qwen4_runtime.cu
+    src/json.cpp
+    src/openai_server.cpp
+    src/mock_backend.cpp
+    src/chat_worker.cpp
+    src/qwen4_looped_backend.cu
 )
 target_include_directories(homeengine_runtime PUBLIC include)
+target_compile_definitions(homeengine_runtime PUBLIC
+    HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+if(HOMEENGINE_ENABLE_QSA_BF16_TC)
+    target_compile_definitions(homeengine_runtime PUBLIC HOMEENGINE_ENABLE_QSA_BF16_TC=1)
+else()
+    target_compile_definitions(homeengine_runtime PUBLIC HOMEENGINE_ENABLE_QSA_BF16_TC=0)
+endif()
 if(HOMEENGINE_NVTX3_INCLUDE_DIR)
     target_include_directories(homeengine_runtime PUBLIC ${HOMEENGINE_NVTX3_INCLUDE_DIR})
 endif()
@@ -195,6 +234,7 @@ target_link_libraries(homeengine_runtime PUBLIC
     homeengine_safetensors
     homeengine_cpu_exl3
     homeengine_moe_placement
+    homeengine_huam_core
     CUDA::cudart
     CUDA::cublas
     CUDA::cublasLt
@@ -312,6 +352,15 @@ if(BUILD_TESTING)
     set_tests_properties(qwen36_35b_a3b_checkpoint_inspection PROPERTIES
         PASS_REGULAR_EXPRESSION "QWEN36_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
         TIMEOUT 60
+    )
+
+    add_executable(qwen4_35b_a3b_checkpoint_test tests/qwen4_35b_a3b_checkpoint_test.cpp)
+    target_include_directories(qwen4_35b_a3b_checkpoint_test PRIVATE include)
+    target_link_libraries(qwen4_35b_a3b_checkpoint_test PRIVATE homeengine_runtime)
+    add_test(NAME qwen4_35b_a3b_checkpoint_inspection COMMAND qwen4_35b_a3b_checkpoint_test)
+    set_tests_properties(qwen4_35b_a3b_checkpoint_inspection PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN4_35B_A3B_CHECKPOINT_TEST_STATUS: PASS"
+        TIMEOUT 120
     )
 
     add_executable(moe_ep_placement_test tests/moe_ep_placement_test.cpp)
@@ -466,6 +515,15 @@ if(BUILD_TESTING)
         TIMEOUT 3600
     )
 
+    add_executable(w8a8_moe_tile_bound_test tests/w8a8_moe_tile_bound_test.cu)
+    target_include_directories(w8a8_moe_tile_bound_test PRIVATE include)
+    target_link_libraries(w8a8_moe_tile_bound_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME w8a8_moe_tile_bound COMMAND w8a8_moe_tile_bound_test)
+    set_tests_properties(w8a8_moe_tile_bound PROPERTIES
+        PASS_REGULAR_EXPRESSION "W8A8_MOE_TILE_BOUND_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(cpu_exl3_expert_test
         tests/cpu_exl3_expert_test.cpp
     )
@@ -522,6 +580,11 @@ if(BUILD_TESTING)
     target_include_directories(qsa_dense_attention_test PRIVATE include)
     target_link_libraries(qsa_dense_attention_test PRIVATE homeengine_runtime CUDA::cudart)
     add_test(NAME qsa_dense_attention COMMAND qsa_dense_attention_test)
+
+    add_executable(qsa_indexer_parity_test tests/qsa_indexer_parity_test.cu)
+    target_include_directories(qsa_indexer_parity_test PRIVATE include)
+    target_link_libraries(qsa_indexer_parity_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME qsa_indexer_parity COMMAND qsa_indexer_parity_test)
     set_tests_properties(qsa_dense_attention PROPERTIES
         PASS_REGULAR_EXPRESSION "QSA_DENSE_ATTENTION_TEST_STATUS: PASS"
         TIMEOUT 120
@@ -567,6 +630,26 @@ if(BUILD_TESTING)
     set_tests_properties(exl3_tp_shard PROPERTIES
         PASS_REGULAR_EXPRESSION "EXL3_TP_SHARD_TEST_STATUS: PASS"
         TIMEOUT 120
+    )
+
+    add_executable(exl3_w8a8_dual_transform_cuda_test
+        tests/exl3_w8a8_dual_transform_cuda_test.cu
+    )
+    target_link_libraries(exl3_w8a8_dual_transform_cuda_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME exl3_w8a8_dual_transform_cuda COMMAND exl3_w8a8_dual_transform_cuda_test)
+    set_tests_properties(exl3_w8a8_dual_transform_cuda PROPERTIES
+        PASS_REGULAR_EXPRESSION "EXL3_W8A8_DUAL_TRANSFORM_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
+    add_executable(qwen4_tp2_parity_test
+        tests/qwen4_tp2_parity_test.cu
+    )
+    target_link_libraries(qwen4_tp2_parity_test PRIVATE homeengine_runtime CUDA::cudart pthread)
+    add_test(NAME qwen4_tp2_parity COMMAND qwen4_tp2_parity_test)
+    set_tests_properties(qwen4_tp2_parity PROPERTIES
+        PASS_REGULAR_EXPRESSION "QWEN4_TP2_PARITY_TEST_STATUS: PASS"
+        TIMEOUT 240
     )
     set_tests_properties(qwen38_flash_next_layer3 PROPERTIES
         PASS_REGULAR_EXPRESSION "QWEN38_FLASH_NEXT_LAYER3_TEST_STATUS: PASS"
@@ -672,6 +755,80 @@ if(BUILD_TESTING)
     add_test(NAME huam_kvarn_kernel_parity COMMAND huam_kvarn_kernel_parity_test)
     set_tests_properties(huam_kvarn_kernel_parity PROPERTIES
         PASS_REGULAR_EXPRESSION "HUAM_KVARN_KERNEL_PARITY_STATUS: PASS"
+        TIMEOUT 180
+    )
+
+    add_executable(looped_qwen4_adapter_test
+        tests/looped_qwen4_adapter_test.cpp
+        src/looped_qwen4.cpp
+        src/safetensors.cpp
+        src/huam/block_manager.cpp
+    )
+    target_include_directories(looped_qwen4_adapter_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(looped_qwen4_adapter_test PRIVATE CUDA::cudart)
+    add_test(NAME looped_qwen4_adapter COMMAND looped_qwen4_adapter_test)
+    set_tests_properties(looped_qwen4_adapter PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_ADAPTER_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
+    add_executable(looped_qwen4_kernel_test
+        tests/looped_qwen4_kernel_test.cu
+        src/looped_qwen4.cpp
+        src/looped_qwen4_kernels.cu
+        src/looped_qwen4_executor.cu
+        src/safetensors.cpp
+        src/huam/block_manager.cpp
+    )
+    target_include_directories(looped_qwen4_kernel_test PRIVATE include)
+    target_compile_options(looped_qwen4_kernel_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(looped_qwen4_kernel_test PRIVATE CUDA::cudart CUDA::cublas)
+    add_test(NAME looped_qwen4_kernel COMMAND looped_qwen4_kernel_test)
+    set_tests_properties(looped_qwen4_kernel PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_KERNEL_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(looped_qwen4_tp2_test
+        tests/looped_qwen4_tp2_test.cu
+        src/looped_qwen4.cpp
+        src/looped_qwen4_kernels.cu
+        src/looped_qwen4_executor.cu
+        src/looped_qwen4_tp2.cu
+        src/nvlink_all_reduce.cu
+        src/cuda_buffer_pool.cu
+        src/tensor.cu
+        src/safetensors.cpp
+        src/huam/block_manager.cpp
+    )
+    target_include_directories(looped_qwen4_tp2_test PRIVATE include)
+    target_compile_options(looped_qwen4_tp2_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+    target_link_libraries(looped_qwen4_tp2_test PRIVATE CUDA::cudart CUDA::cublas pthread)
+    add_test(NAME looped_qwen4_tp2 COMMAND looped_qwen4_tp2_test)
+    set_tests_properties(looped_qwen4_tp2 PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_TP2_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(openai_server_test
+        tests/openai_server_test.cpp
+        src/json.cpp
+        src/openai_server.cpp
+        src/mock_backend.cpp
+        src/chat_worker.cpp
+    )
+    target_include_directories(openai_server_test PRIVATE include)
+    target_compile_definitions(openai_server_test PRIVATE
+        HOMEENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_link_libraries(openai_server_test PRIVATE pthread)
+    add_test(NAME openai_server COMMAND openai_server_test)
+    set_tests_properties(openai_server PROPERTIES
+        PASS_REGULAR_EXPRESSION "OPENAI_SERVER_TEST_STATUS: PASS"
         TIMEOUT 180
     )
 endif()

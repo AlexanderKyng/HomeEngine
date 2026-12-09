@@ -1,0 +1,1971 @@
+#include "homeengine/qwen4_looped_backend.hpp"
+
+#include "homeengine/chat_worker.hpp"
+#include "homeengine/json.hpp"
+#include "homeengine/looped_qwen4.hpp"
+#include "homeengine/looped_qwen4_runtime.hpp"
+#include "homeengine/looped_qwen4_tp2.hpp"
+#include "homeengine/model_loader.hpp"
+#include "homeengine/nvlink_all_reduce.hpp"
+#include "homeengine/ops.hpp"
+#include "homeengine/qwen38_checkpoint.hpp"
+#include "homeengine/qwen38_flash_next_model.hpp"
+#include "homeengine/w8a8_linear.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace homeengine::server {
+
+namespace {
+
+using namespace homeengine;
+using looped::ILoopRange;
+using looped::LoopedQwen4Adapter;
+using looped::LoopedQwen4LoopConfig;
+using looped::LoopedQwen4Tp2Config;
+using looped::LoopedQwen4Tp2Executor;
+using runtime::CheckpointStore;
+using runtime::MultiLayerConfig;
+
+void cuda_check(cudaError_t status, const char* op) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("qwen4_looped_backend CUDA error at ") + op + ": " +
+                                 cudaGetErrorString(status));
+}
+
+std::string b64_encode(std::string_view in) {
+    static const char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (std::size_t i = 0; i < in.size(); i += 3) {
+        const unsigned a = static_cast<unsigned char>(in[i]);
+        const unsigned b = i + 1 < in.size() ? static_cast<unsigned char>(in[i + 1]) : 0;
+        const unsigned c = i + 2 < in.size() ? static_cast<unsigned char>(in[i + 2]) : 0;
+        out.push_back(k[a >> 2]);
+        out.push_back(k[((a & 3) << 4) | (b >> 4)]);
+        out.push_back(i + 1 < in.size() ? k[((b & 15) << 2) | (c >> 6)] : '=');
+        out.push_back(i + 2 < in.size() ? k[c & 63] : '=');
+    }
+    return out;
+}
+
+int b64_value(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+std::string b64_decode(std::string_view in) {
+    std::string out;
+    int acc = 0, bits = 0;
+    for (char c : in) {
+        const int v = b64_value(c);
+        if (v < 0) break;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((acc >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
+__global__ void embedding_lookup_sharded_bf16_kernel(const __nv_bfloat16* __restrict__ embedding,
+                                                     const std::int32_t* __restrict__ token_ids,
+                                                     __nv_bfloat16* __restrict__ out,
+                                                     int seq_len,
+                                                     int hidden,
+                                                     int vocab_begin,
+                                                     int vocab_end) {
+    const int row = blockIdx.y;
+    if (row >= seq_len) return;
+    const std::int32_t id = token_ids[row];
+    __nv_bfloat16* dst = out + static_cast<std::size_t>(row) * hidden;
+    if (id >= vocab_begin && id < vocab_end) {
+        const __nv_bfloat16* src = embedding + static_cast<std::size_t>(id - vocab_begin) * hidden;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += blockDim.x * gridDim.x)
+            dst[i] = src[i];
+    } else {
+        const __nv_bfloat16 zero = __float2bfloat16_rn(0.0f);
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += blockDim.x * gridDim.x)
+            dst[i] = zero;
+    }
+}
+
+std::vector<std::int32_t> read_eos_ids(const std::filesystem::path& dir) {
+    std::vector<std::int32_t> eos{248046, 248044};
+    std::ifstream in(dir / "generation_config.json");
+    if (in) {
+        try {
+            const auto v = json::Value::parse(std::string(std::istreambuf_iterator<char>(in),
+                                                          std::istreambuf_iterator<char>()));
+            const json::Value* e = v.find("eos_token_id");
+            if (e && e->is_number()) eos = {static_cast<std::int32_t>(e->as_integer())};
+            else if (e && e->is_array()) {
+                eos.clear();
+                for (const auto& x : e->as_array())
+                    if (x.is_number()) eos.push_back(static_cast<std::int32_t>(x.as_integer()));
+            }
+        } catch (...) {}
+    }
+    return eos;
+}
+
+
+// ---------------------------------------------------------------------------
+// EXL3 token-embedding decode (ngram ring codec, exllamav3 modules/quant/
+// exl3_lib/ngram_codec.py): each vocab row is `groups` back-to-back 256-wide
+// rings; ring = [f16 scale word, 16*K-bit trellis bitstream]; a position's
+// state stacks the low K bits of the K preceding symbols (tail-biting);
+// group = signs[g] * hadamard256(mul1_codebook[state] * scale).
+// ---------------------------------------------------------------------------
+
+float mul1_codebook_value(std::uint16_t state) {
+    const std::uint32_t prod = (static_cast<std::uint32_t>(state) * 0x83DCD12Du) & 0xFFFFFFFFu;
+    const std::uint32_t bsum = (prod & 255u) + ((prod >> 8) & 255u) + ((prod >> 16) & 255u) + ((prod >> 24) & 255u);
+    const float h = static_cast<float>(1024u + bsum);
+    std::uint16_t ki_bits = 0x1eee, kb_bits = 0xc931;
+    float k_inv, k_bias;
+    std::memcpy(&k_inv, &ki_bits, 2);
+    std::memcpy(&k_bias, &kb_bits, 2);
+    // f16 bit patterns reinterpreted as float
+    auto f16_to_f32 = [](std::uint16_t h) -> float {
+        const std::uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, frac = h & 0x3ff;
+        std::uint32_t bits;
+        if (exp == 0) bits = sign << 31;  // subnormals ~0 for our constants
+        else bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    (void)k_inv; (void)k_bias;
+    return h * f16_to_f32(0x1eee) + f16_to_f32(0xc931);
+}
+
+// Decode one embedding row (groups*256 wide) into BF16 out (hidden wide).
+void dequant_embed_row(const std::int16_t* row_words, int words, const float* signs_g, int groups,
+                       int K, __nv_bfloat16* out, int hidden) {
+    const int words_per_group = 1 + 16 * K;  // dim=256 ring
+    float val[256];
+    for (int g = 0; g < groups && g * 256 < hidden; ++g) {
+        const std::int16_t* ring = row_words + static_cast<std::size_t>(g) * words_per_group;
+        const std::uint16_t scale_bits = static_cast<std::uint16_t>(ring[0]);
+        float scale;
+        {
+            const std::uint32_t sign = (scale_bits >> 15) & 1, exp = (scale_bits >> 10) & 0x1f,
+                                frac = scale_bits & 0x3ff;
+            std::uint32_t bits;
+            if (exp == 0)
+                bits = (sign << 31) | (frac << 13);  // subnormal path (rare for scales)
+            else
+                bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+            std::memcpy(&scale, &bits, 4);
+        }
+        const int stream_words = words_per_group - 1;  // 16*K/16 = K*16 bits... = dim*K/16
+        std::uint16_t sym[256];
+        for (int i = 0; i < 256; ++i) {
+            const int bit = i * K;
+            const std::uint32_t w0 = static_cast<std::uint16_t>(ring[1 + (bit >> 4)]);
+            const std::uint32_t w1 = static_cast<std::uint16_t>(ring[1 + (((bit >> 4) + 1) % stream_words)]);
+            const std::uint32_t window = w0 | (w1 << 16);
+            sym[i] = static_cast<std::uint16_t>((window >> (bit & 15)) & ((1u << K) - 1u));
+        }
+        std::uint16_t state[256];
+        for (int i = 0; i < 256; ++i) {
+            std::uint32_t st = 0;
+            for (int j = 0; j < (15 + K) / K; ++j) {
+                const int src = (i - j + 256) % 256;  // roll(symbols, j): state gets symbol of pos i-j
+                st |= static_cast<std::uint32_t>(sym[src]) << (j * K);
+            }
+            state[i] = static_cast<std::uint16_t>(st & 0xFFFFu);
+        }
+        for (int i = 0; i < 256; ++i) val[i] = mul1_codebook_value(state[i]) * scale;
+        // Walsh-Hadamard butterfly (normalized), matching hadamard_rotate
+        for (int h = 1; h < 256; h *= 2) {
+            for (int base = 0; base < 256; base += 2 * h) {
+                for (int i = 0; i < h; ++i) {
+                    const float a = val[base + i], b = val[base + h + i];
+                    val[base + i] = a + b;
+                    val[base + h + i] = a - b;
+                }
+            }
+        }
+        const float norm = 1.0f / 16.0f;  // 256 ** -0.5
+        for (int i = 0; i < 256 && g * 256 + i < hidden; ++i)
+            out[g * 256 + i] = __float2bfloat16(val[i] * norm * signs_g[static_cast<std::size_t>(g) * 256 + i]);
+    }
+}
+
+// Dequant the full EXL3 embedding table to BF16 [vocab, hidden] on the host.
+std::vector<std::uint16_t> dequant_exl3_embedding(const CheckpointStore& store, int vocab, int hidden,
+                                                  int* groups_out, int* k_out) {
+    const auto trellis = store.load_cpu("model.language_model.embed_tokens.trellis");
+    const auto signs = store.load_cpu("model.language_model.embed_tokens.signs");
+    const auto& tinfo = store.info("model.language_model.embed_tokens.trellis");
+    const auto& sinfo = store.info("model.language_model.embed_tokens.signs");
+    if (tinfo.dtype != safetensors::DType::I16 || tinfo.shape.size() != 2 ||
+        tinfo.shape[0] != static_cast<std::uint64_t>(vocab))
+        throw std::runtime_error("bad EXL3 embedding trellis");
+    const int groups = static_cast<int>(sinfo.shape[0]);
+    const int words = static_cast<int>(tinfo.shape[1]);
+    if (words % groups != 0 || ((words / groups - 1) % 16) != 0)
+        throw std::runtime_error("bad EXL3 embedding ring geometry");
+    const int K = (words / groups - 1) / 16;
+    *groups_out = groups;
+    *k_out = K;
+    // signs as float [groups, 256]
+    std::vector<float> signs_f(static_cast<std::size_t>(groups) * 256);
+    for (std::size_t i = 0; i < signs_f.size(); ++i) {
+        const std::uint16_t h = reinterpret_cast<const std::uint16_t*>(signs.data())[i];
+        const std::uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, frac = h & 0x3ff;
+        std::uint32_t bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+        if (exp == 0) bits = (sign << 31) | (frac << 13);
+        std::memcpy(&signs_f[i], &bits, 4);
+    }
+    const auto* rows = reinterpret_cast<const std::int16_t*>(trellis.data());
+    std::vector<std::uint16_t> out(static_cast<std::size_t>(vocab) * hidden);
+    const int words_per_row = words;
+    #pragma omp parallel for schedule(dynamic, 256)
+    for (int r = 0; r < vocab; ++r) {
+        dequant_embed_row(rows + static_cast<std::size_t>(r) * words_per_row, words_per_row,
+                          signs_f.data(), groups, K,
+                          reinterpret_cast<__nv_bfloat16*>(out.data()) + static_cast<std::size_t>(r) * hidden,
+                          hidden);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4 INT8 PLE/Engram (layers.1.ple + ngram_embedding.safetensors)
+// ---------------------------------------------------------------------------
+
+int read_ple_eos_id(const std::filesystem::path& dir, int fallback) {
+    std::ifstream in(dir / "config.json");
+    if (!in) return fallback;
+    try {
+        const auto v = json::Value::parse(std::string(std::istreambuf_iterator<char>(in),
+                                                      std::istreambuf_iterator<char>()));
+        if (const auto* tc = v.find("text_config")) {
+            if (const auto* e = tc->find("eos_token_id"); e && e->is_number()) {
+                return static_cast<int>(e->as_integer());
+            }
+        }
+        if (const auto* e = v.find("eos_token_id"); e && e->is_number()) {
+            return static_cast<int>(e->as_integer());
+        }
+    } catch (...) {}
+    return fallback;
+}
+
+struct PleNgramMeta {
+    std::vector<std::int64_t> offsets;
+    std::vector<std::int64_t> sizes;
+    std::array<std::int64_t, 3> multipliers{};
+    std::vector<std::string> shard_keys;
+    std::uint64_t rows_per_shard = 0;
+    int ngram_heads = 16;
+    int heads_per_ngram = 8;
+    int row_dim = 128;
+    int record_bytes = 130;
+};
+
+PleNgramMeta load_ple_ngram_meta(const CheckpointStore& store, int hidden) {
+    constexpr const char* base = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    PleNgramMeta m;
+    auto offsets = store.load_cpu(std::string(base) + "head_offsets");
+    auto sizes = store.load_cpu(std::string(base) + "head_vocab_sizes");
+    auto multipliers = store.load_cpu(std::string(base) + "layer_multipliers");
+    if (offsets.size() % sizeof(std::int64_t) != 0 || offsets.size() != sizes.size() ||
+        multipliers.size() != sizeof(m.multipliers)) {
+        throw std::runtime_error("qwen4_looped_backend: invalid PLE hash metadata sizes");
+    }
+    m.ngram_heads = static_cast<int>(offsets.size() / sizeof(std::int64_t));
+    if (m.ngram_heads <= 0 || (m.ngram_heads % 2) != 0 || (hidden % m.ngram_heads) != 0) {
+        throw std::runtime_error("qwen4_looped_backend: invalid PLE ngram_heads geometry");
+    }
+    m.heads_per_ngram = m.ngram_heads / 2;
+    m.row_dim = hidden / m.ngram_heads;
+    m.record_bytes = m.row_dim + 2;
+    m.offsets.resize(static_cast<std::size_t>(m.ngram_heads));
+    m.sizes.resize(static_cast<std::size_t>(m.ngram_heads));
+    std::memcpy(m.offsets.data(), offsets.data(), offsets.size());
+    std::memcpy(m.sizes.data(), sizes.data(), sizes.size());
+    std::memcpy(m.multipliers.data(), multipliers.data(), multipliers.size());
+    for (int h = 0; h < m.ngram_heads; ++h) {
+        if (m.sizes[static_cast<std::size_t>(h)] <= 0 || m.offsets[static_cast<std::size_t>(h)] < 0 ||
+            (h > 0 && m.offsets[static_cast<std::size_t>(h)] <= m.offsets[static_cast<std::size_t>(h - 1)])) {
+            throw std::runtime_error("qwen4_looped_backend: invalid PLE ngram head offsets/sizes");
+        }
+    }
+    for (int shard = 0; ; ++shard) {
+        const std::string key = std::string(base) + "shard_" + std::to_string(shard) + ".int8";
+        if (!store.contains(key)) break;
+        const auto& info = store.info(key);
+        if (info.dtype != safetensors::DType::I8 || info.shape.size() != 2 ||
+            info.shape[1] != static_cast<std::uint64_t>(m.record_bytes)) {
+            throw std::runtime_error("qwen4_looped_backend: invalid INT8 PLE shard shape for " + key);
+        }
+        if (shard == 0) m.rows_per_shard = info.shape[0];
+        if (info.shape[0] != m.rows_per_shard) {
+            throw std::runtime_error("qwen4_looped_backend: inconsistent PLE shard row counts");
+        }
+        m.shard_keys.push_back(key);
+    }
+    if (m.shard_keys.empty() || m.rows_per_shard == 0) {
+        throw std::runtime_error("qwen4_looped_backend: missing INT8 PLE shards in ngram_embedding.safetensors");
+    }
+    return m;
+}
+
+void hash_ngram_rows_qwen4(std::span<const std::int32_t> ids,
+                           int seq_len,
+                           const std::array<std::int64_t, 2>& history,
+                           bool history_initialized,
+                           int eos,
+                           const PleNgramMeta& meta,
+                           std::vector<std::uint64_t>& rows) {
+    rows.resize(static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(meta.ngram_heads));
+    const auto token_at = [&](int p) -> std::int64_t {
+        if (p < 0) {
+            const int h = p + 2;
+            return history_initialized && h >= 0 ? history[static_cast<std::size_t>(h)] : eos;
+        }
+        return ids[static_cast<std::size_t>(p)];
+    };
+    for (int p = 0; p < seq_len; ++p) {
+        int seg_start = p - 2;
+        for (int j = p - 1; j >= 0; --j) {
+            if (ids[static_cast<std::size_t>(j)] == eos) { seg_start = j + 1; break; }
+        }
+        if (history_initialized && seg_start == p - 2) {
+            for (int j = -1; j >= -2; --j) {
+                if (token_at(j) == eos) { seg_start = j + 1; break; }
+            }
+        }
+        std::uint64_t mixed = static_cast<std::uint64_t>(token_at(p)) * static_cast<std::uint64_t>(meta.multipliers[0]);
+        const auto previous = [&](int shift) {
+            const int q = p - shift;
+            if (q < seg_start) return static_cast<std::int64_t>(eos);
+            return token_at(q);
+        };
+        mixed ^= static_cast<std::uint64_t>(previous(1)) * static_cast<std::uint64_t>(meta.multipliers[1]);
+        const std::int64_t signed_bigram = std::bit_cast<std::int64_t>(mixed);
+        for (int h = 0; h < meta.heads_per_ngram; ++h) {
+            const std::int64_t sz = meta.sizes[static_cast<std::size_t>(h)];
+            std::int64_t rem = signed_bigram % sz;
+            if (rem < 0) rem += sz;
+            rows[static_cast<std::size_t>(p) * meta.ngram_heads + h] =
+                static_cast<std::uint64_t>(rem + meta.offsets[static_cast<std::size_t>(h)]);
+        }
+        mixed ^= static_cast<std::uint64_t>(previous(2)) * static_cast<std::uint64_t>(meta.multipliers[2]);
+        const std::int64_t signed_trigram = std::bit_cast<std::int64_t>(mixed);
+        for (int h = meta.heads_per_ngram; h < meta.ngram_heads; ++h) {
+            const std::int64_t sz = meta.sizes[static_cast<std::size_t>(h)];
+            std::int64_t rem = signed_trigram % sz;
+            if (rem < 0) rem += sz;
+            rows[static_cast<std::size_t>(p) * meta.ngram_heads + h] =
+                static_cast<std::uint64_t>(rem + meta.offsets[static_cast<std::size_t>(h)]);
+        }
+    }
+}
+
+__device__ __forceinline__ float ple_warp_sum(float x) {
+    for (int d = 16; d > 0; d >>= 1) x += __shfl_down_sync(0xffffffffu, x, d);
+    return x;
+}
+
+__global__ __launch_bounds__(128)
+void ngram_dequant_int8_rows_kernel(const std::int8_t* __restrict__ records,
+                                    __half* __restrict__ output,
+                                    int row_count,
+                                    int row_dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(threadIdx.x);
+    if (row >= row_count || c >= row_dim) return;
+    const std::int8_t* rec = records + static_cast<std::size_t>(row) * static_cast<std::size_t>(row_dim + 2);
+    const std::uint16_t scale_bits =
+        static_cast<std::uint16_t>(static_cast<std::uint8_t>(rec[row_dim])) |
+        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(rec[row_dim + 1])) << 8);
+    const float scale = __half2float(__ushort_as_half(scale_bits));
+    output[static_cast<std::size_t>(row) * row_dim + c] =
+        __float2half_rn(static_cast<float>(rec[c]) * scale);
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_norm_f16_kernel(const __half* __restrict__ input,
+                            const __nv_bfloat16* __restrict__ norm_weight,
+                            float* __restrict__ output,
+                            int rows,
+                            int hc_count,
+                            int hidden,
+                            float eps) {
+    const int row_group = static_cast<int>(blockIdx.x);
+    const int row = row_group / hc_count;
+    const int group = row_group - row * hc_count;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows) return;
+    const int hc_dim = hc_count * hidden;
+    const std::size_t base = static_cast<std::size_t>(row) * hc_dim + static_cast<std::size_t>(group) * hidden;
+    float sum = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float v = __half2float(input[base + i]);
+        sum += v * v;
+    }
+    sum = ple_warp_sum(sum);
+    __shared__ float warp_sums[8];
+    if ((tid & 31) == 0) warp_sums[tid >> 5] = sum;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int w = 0; w < 8; ++w) total += warp_sums[w];
+        inv_rms = rsqrtf(total / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float w = 1.0f + __bfloat162float(norm_weight[group * hidden + i]);
+        output[base + i] = __half2float(input[base + i]) * inv_rms * w;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_norm_bf16_kernel(const __nv_bfloat16* __restrict__ input,
+                             const __nv_bfloat16* __restrict__ norm_weight,
+                             float* __restrict__ output,
+                             int rows,
+                             int hc_count,
+                             int hidden,
+                             float eps) {
+    const int row_group = static_cast<int>(blockIdx.x);
+    const int row = row_group / hc_count;
+    const int group = row_group - row * hc_count;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows) return;
+    const int hc_dim = hc_count * hidden;
+    const std::size_t base = static_cast<std::size_t>(row) * hc_dim + static_cast<std::size_t>(group) * hidden;
+    float sum = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float v = __bfloat162float(input[base + i]);
+        sum += v * v;
+    }
+    sum = ple_warp_sum(sum);
+    __shared__ float warp_sums[8];
+    if ((tid & 31) == 0) warp_sums[tid >> 5] = sum;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int w = 0; w < 8; ++w) total += warp_sums[w];
+        inv_rms = rsqrtf(total / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float w = 1.0f + __bfloat162float(norm_weight[group * hidden + i]);
+        output[base + i] = __bfloat162float(input[base + i]) * inv_rms * w;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_gate_values_kernel(const float* __restrict__ query,
+                               const float* __restrict__ key,
+                               const __half* __restrict__ value,
+                               float* __restrict__ gated,
+                               int rows,
+                               int hc_count,
+                               int hidden,
+                               float inv_sqrt_hidden) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows) return;
+    const std::size_t base = static_cast<std::size_t>(row) * hidden;
+    float sum = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        sum += query[base + i] * key[base + i];
+    }
+    sum = ple_warp_sum(sum);
+    __shared__ float warp_sums[8];
+    if ((tid & 31) == 0) warp_sums[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int w = 0; w < 8; ++w) total += warp_sums[w];
+        const float v = total * inv_sqrt_hidden;
+        const float signed_root = v == 0.0f ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(v), 1e-6f)), v);
+        warp_sums[0] = 1.0f / (1.0f + expf(-signed_root));
+    }
+    __syncthreads();
+    const float gate = warp_sums[0];
+    const int token_row = row / hc_count;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        gated[base + i] = __half2float(value[static_cast<std::size_t>(token_row) * hidden + i]) * gate;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_norm_conv_input_kernel(const float* __restrict__ gated,
+                                   const __nv_bfloat16* __restrict__ norm_weight,
+                                   __half* __restrict__ normed,
+                                   int rows,
+                                   int hc_count,
+                                   int hidden,
+                                   float eps) {
+    const int row_group = static_cast<int>(blockIdx.x);
+    const int row = row_group / hc_count;
+    const int group = row_group - row * hc_count;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= rows) return;
+    const int hc_dim = hc_count * hidden;
+    const std::size_t base = static_cast<std::size_t>(row) * hc_dim + static_cast<std::size_t>(group) * hidden;
+    float sum = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float v = gated[base + i];
+        sum += v * v;
+    }
+    sum = ple_warp_sum(sum);
+    __shared__ float warp_sums[8];
+    if ((tid & 31) == 0) warp_sums[tid >> 5] = sum;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int w = 0; w < 8; ++w) total += warp_sums[w];
+        inv_rms = rsqrtf(total / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float w = 1.0f + __bfloat162float(norm_weight[group * hidden + i]);
+        normed[base + i] = __float2half_rn(gated[base + i] * inv_rms * w);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_conv_add_kernel(const float* __restrict__ gated,
+                            const __half* __restrict__ normed,
+                            const __half* __restrict__ conv_weight,
+                            const __half* __restrict__ prev_state,
+                            const __nv_bfloat16* __restrict__ streams,
+                            __nv_bfloat16* __restrict__ out,
+                            int rows,
+                            int hc_dim,
+                            int conv_hist,
+                            int dilation) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int total = rows * hc_dim;
+    if (idx >= total) return;
+    const int t = idx / hc_dim;
+    const int c = idx - t * hc_dim;
+    const std::size_t hist_base = static_cast<std::size_t>(c) * conv_hist;
+    float conv = 0.0f;
+    #pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+        const int source = t + tap * dilation;
+        const float x = source < conv_hist
+            ? __half2float(prev_state[hist_base + source])
+            : __half2float(normed[static_cast<std::size_t>(source - conv_hist) * hc_dim + c]);
+        conv += x * __half2float(conv_weight[static_cast<std::size_t>(c) * 4 + tap]);
+    }
+    const float silu = conv / (1.0f + expf(-conv));
+    const float delta = gated[idx] + silu;
+    out[idx] = __float2bfloat16_rn(__bfloat162float(streams[idx]) + delta);
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_update_conv_state_kernel(const __half* __restrict__ old_state,
+                                     const __half* __restrict__ normed,
+                                     __half* __restrict__ new_state,
+                                     int seq_len,
+                                     int hc_dim,
+                                     int conv_hist) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int total = hc_dim * conv_hist;
+    if (idx >= total) return;
+    const int c = idx / conv_hist;
+    const int j = idx - c * conv_hist;
+    if (seq_len >= conv_hist) {
+        const int t = seq_len - conv_hist + j;
+        new_state[idx] = normed[static_cast<std::size_t>(t) * hc_dim + c];
+    } else {
+        const int old_len = conv_hist - seq_len;
+        if (j < old_len) new_state[idx] = old_state[static_cast<std::size_t>(c) * conv_hist + j + seq_len];
+        else new_state[idx] = normed[static_cast<std::size_t>(j - old_len) * hc_dim + c];
+    }
+}
+
+class Qwen4PleModule {
+public:
+    Qwen4PleModule(const std::filesystem::path& ckpt_dir,
+                   const std::shared_ptr<CheckpointStore>& store,
+                   cuda::CublasBf16Gemm* gemm,
+                   int device,
+                   int hidden,
+                   int hc_count,
+                   int ngram_size,
+                   int ple_eos_id,
+                   float rms_norm_eps,
+                   int max_m)
+        : gemm_(gemm),
+          device_(device),
+          hidden_(hidden),
+          hc_count_(hc_count),
+          hc_dim_(hc_count * hidden),
+          dilation_(std::max(1, ngram_size)),
+          conv_hist_(3 * std::max(1, ngram_size)),
+          ple_eos_id_(ple_eos_id),
+          eps_(rms_norm_eps),
+          max_m_(max_m) {
+        const std::filesystem::path ngram_path = ckpt_dir / "ngram_embedding.safetensors";
+        if (!std::filesystem::exists(ngram_path)) {
+            throw std::runtime_error("qwen4_looped_backend: missing PLE table: " + ngram_path.string());
+        }
+        ngram_store_ = std::make_unique<CheckpointStore>(ckpt_dir, std::vector<std::string>{"ngram_embedding.safetensors"});
+        meta_ = load_ple_ngram_meta(*ngram_store_, hidden_);
+        staging_ = cuda::PinnedHostBuffer(
+            static_cast<std::size_t>(max_m_) * meta_.ngram_heads * meta_.record_bytes);
+
+        cuda_check(cudaSetDevice(device_), "ple setDevice");
+        cuda_check(cudaEventCreateWithFlags(&staging_ev_, cudaEventDisableTiming), "ple staging event");
+
+        const std::size_t M = static_cast<std::size_t>(max_m_);
+        const std::size_t H = static_cast<std::size_t>(hidden_);
+        const std::size_t HC = static_cast<std::size_t>(hc_dim_);
+        const std::size_t NH = static_cast<std::size_t>(meta_.ngram_heads);
+        std::vector<std::size_t> caps{
+            HC * H * 2,                          // ple_key_proj (F16)
+            H * H * 2,                           // ple_value_proj (F16)
+            HC * 2, HC * 2, HC * 2,              // ple_norm_key / query / conv (BF16)
+            HC * 4 * 2,                          // ple_conv1d (F16)
+            M * NH * meta_.record_bytes,         // ngram_rows_i8
+            M * NH * meta_.row_dim * 2,          // ngram_emb (F16)
+            M * HC * 2,                          // ple_key_f16
+            M * H * 2,                           // ple_value_f16
+            M * HC * 4,                          // ple_norm_key_f32
+            M * HC * 4,                          // ple_norm_query_f32
+            M * HC * 4,                          // ple_gated_f32
+            M * HC * 2,                          // ple_normed_f16
+            HC * static_cast<std::size_t>(conv_hist_) * 2,  // ple_state_scratch
+        };
+        pool_.emplace(device_, caps);
+        auto& pool = *pool_;
+        auto lp = [](int layer, const char* s) {
+            return "model.language_model.layers." + std::to_string(layer) + "." + s;
+        };
+        store->validate_tensor(lp(1, "ple.key_proj.weight"), safetensors::DType::F16,
+                               {static_cast<std::uint64_t>(hc_dim_), static_cast<std::uint64_t>(hidden_)});
+        store->validate_tensor(lp(1, "ple.value_proj.weight"), safetensors::DType::F16,
+                               {static_cast<std::uint64_t>(hidden_), static_cast<std::uint64_t>(hidden_)});
+        store->validate_tensor(lp(1, "ple.norm_key.weight"), safetensors::DType::BF16,
+                               {static_cast<std::uint64_t>(hc_dim_)});
+        store->validate_tensor(lp(1, "ple.norm_query.weight"), safetensors::DType::BF16,
+                               {static_cast<std::uint64_t>(hc_dim_)});
+        store->validate_tensor(lp(1, "ple.norm_conv.weight"), safetensors::DType::BF16,
+                               {static_cast<std::uint64_t>(hc_dim_)});
+        store->validate_tensor(lp(1, "ple.conv1d.weight"), safetensors::DType::F16,
+                               {static_cast<std::uint64_t>(hc_dim_), 1, 4});
+        key_proj_ = store->load_device(lp(1, "ple.key_proj.weight"), pool);
+        value_proj_ = store->load_device(lp(1, "ple.value_proj.weight"), pool);
+        norm_key_ = store->load_device(lp(1, "ple.norm_key.weight"), pool);
+        norm_query_ = store->load_device(lp(1, "ple.norm_query.weight"), pool);
+        norm_conv_ = store->load_device(lp(1, "ple.norm_conv.weight"), pool);
+        conv_w_ = store->load_device(lp(1, "ple.conv1d.weight"), pool);
+
+        ngram_rows_i8_ = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::I8, {static_cast<std::int64_t>(M * NH), meta_.record_bytes});
+        ngram_emb_ = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F16, {static_cast<std::int64_t>(M * NH), meta_.row_dim});
+        key_f16_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m_, hc_dim_});
+        value_f16_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m_, hidden_});
+        norm_key_f32_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_m_, hc_dim_});
+        norm_query_f32_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_m_, hc_dim_});
+        gated_f32_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_m_, hc_dim_});
+        normed_f16_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m_, hc_dim_});
+        state_scratch_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {hc_dim_, conv_hist_});
+    }
+
+    ~Qwen4PleModule() {
+        if (staging_ev_) {
+            cudaSetDevice(device_);
+            cudaEventDestroy(staging_ev_);
+        }
+    }
+
+    [[nodiscard]] int hc_dim() const noexcept { return hc_dim_; }
+    [[nodiscard]] int conv_hist() const noexcept { return conv_hist_; }
+    [[nodiscard]] int ple_eos_id() const noexcept { return ple_eos_id_; }
+
+    void upload_rows(int seq_len,
+                     std::span<const std::int32_t> token_ids,
+                     std::array<std::int64_t, 2>& token_history,
+                     bool& history_initialized,
+                     cudaStream_t stream,
+                     bool record_staging_event) {
+        if (static_cast<int>(token_ids.size()) != seq_len || seq_len <= 0 || seq_len > max_m_) {
+            throw std::invalid_argument("Qwen4PleModule::upload_rows: invalid token span");
+        }
+        cuda_check(cudaSetDevice(device_), "ple upload setDevice");
+        hash_ngram_rows_qwen4(token_ids, seq_len, token_history, history_initialized, ple_eos_id_, meta_, row_ids_);
+
+        const std::size_t raw_bytes = row_ids_.size() * static_cast<std::size_t>(meta_.record_bytes);
+        if (raw_bytes > staging_.capacity_bytes()) {
+            throw std::runtime_error("Qwen4PleModule: PLE staging capacity exceeded");
+        }
+        if (staging_busy_) {
+            cuda_check(cudaEventSynchronize(staging_ev_), "ple staging sync");
+            staging_busy_ = false;
+        }
+        auto* dst = staging_.as<std::int8_t>();
+        for (std::size_t i = 0; i < row_ids_.size(); ++i) {
+            const std::uint64_t row = row_ids_[i];
+            const std::size_t shard = static_cast<std::size_t>(row / meta_.rows_per_shard);
+            const std::uint64_t row_in_shard = row % meta_.rows_per_shard;
+            if (shard >= meta_.shard_keys.size()) {
+                throw std::runtime_error("Qwen4PleModule: PLE row id exceeds table rows");
+            }
+            ngram_store_->load_cpu_range(
+                meta_.shard_keys[shard],
+                row_in_shard * static_cast<std::uint64_t>(meta_.record_bytes),
+                static_cast<std::size_t>(meta_.record_bytes),
+                dst + i * static_cast<std::size_t>(meta_.record_bytes));
+        }
+        cuda_check(cudaMemcpyAsync(ngram_rows_i8_.data(), dst, raw_bytes, cudaMemcpyHostToDevice, stream),
+                   "ple h2d ngram rows");
+        if (record_staging_event) {
+            cuda_check(cudaEventRecord(staging_ev_, stream), "ple record staging_ev");
+            staging_busy_ = true;
+        }
+        token_history = {
+            seq_len > 1 ? token_ids[static_cast<std::size_t>(seq_len - 2)]
+                        : (history_initialized ? token_history[1] : ple_eos_id_),
+            token_ids.back(),
+        };
+        history_initialized = true;
+    }
+
+    void apply_preuploaded_gpu(void* streams_bf16,
+                               int seq_len,
+                               cuda::DeviceTensor& conv_state,
+                               cudaStream_t stream) {
+        const int row_count = seq_len * meta_.ngram_heads;
+        ngram_dequant_int8_rows_kernel<<<static_cast<unsigned int>(row_count), 128, 0, stream>>>(
+            ngram_rows_i8_.data_as<const std::int8_t>(), ngram_emb_.data_as<__half>(),
+            row_count, meta_.row_dim);
+        cuda_check(cudaGetLastError(), "ngram_dequant_int8_rows_kernel");
+
+        gemm_->linear_f16(ngram_emb_.data(), key_proj_.data(), key_f16_.data(), seq_len, hc_dim_, hidden_, stream);
+        gemm_->linear_f16(ngram_emb_.data(), value_proj_.data(), value_f16_.data(), seq_len, hidden_, hidden_, stream);
+
+        ple_q4_norm_f16_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
+            key_f16_.data_as<const __half>(), norm_key_.data_as<const __nv_bfloat16>(),
+            norm_key_f32_.data_as<float>(), seq_len, hc_count_, hidden_, eps_);
+        ple_q4_norm_bf16_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(streams_bf16), norm_query_.data_as<const __nv_bfloat16>(),
+            norm_query_f32_.data_as<float>(), seq_len, hc_count_, hidden_, eps_);
+        ple_q4_gate_values_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
+            norm_query_f32_.data_as<const float>(), norm_key_f32_.data_as<const float>(),
+            value_f16_.data_as<const __half>(), gated_f32_.data_as<float>(),
+            seq_len * hc_count_, hc_count_, hidden_, 1.0f / std::sqrt(static_cast<float>(hidden_)));
+        ple_q4_norm_conv_input_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
+            gated_f32_.data_as<const float>(), norm_conv_.data_as<const __nv_bfloat16>(),
+            normed_f16_.data_as<__half>(), seq_len, hc_count_, hidden_, eps_);
+        ple_q4_conv_add_kernel<<<(seq_len * hc_dim_ + 255) / 256, 256, 0, stream>>>(
+            gated_f32_.data_as<const float>(), normed_f16_.data_as<const __half>(),
+            conv_w_.data_as<const __half>(), conv_state.data_as<const __half>(),
+            static_cast<const __nv_bfloat16*>(streams_bf16), static_cast<__nv_bfloat16*>(streams_bf16),
+            seq_len, hc_dim_, conv_hist_, dilation_);
+        ple_q4_update_conv_state_kernel<<<(hc_dim_ * conv_hist_ + 255) / 256, 256, 0, stream>>>(
+            conv_state.data_as<const __half>(), normed_f16_.data_as<const __half>(),
+            state_scratch_.data_as<__half>(), seq_len, hc_dim_, conv_hist_);
+        cuda_check(cudaGetLastError(), "ple kernels");
+        cuda_check(cudaMemcpyAsync(conv_state.data(), state_scratch_.data(),
+                                   conv_state.byte_size(), cudaMemcpyDeviceToDevice, stream),
+                   "ple commit conv state");
+    }
+
+    void apply(void* streams_bf16,
+               int seq_len,
+               std::span<const std::int32_t> token_ids,
+               cuda::DeviceTensor& conv_state,
+               std::array<std::int64_t, 2>& token_history,
+               bool& history_initialized,
+               cudaStream_t stream) {
+        upload_rows(seq_len, token_ids, token_history, history_initialized, stream, true);
+        apply_preuploaded_gpu(streams_bf16, seq_len, conv_state, stream);
+    }
+
+private:
+    cuda::CublasBf16Gemm* gemm_ = nullptr;
+    int device_ = 0;
+    int hidden_ = 2048;
+    int hc_count_ = 4;
+    int hc_dim_ = 8192;
+    int dilation_ = 3;
+    int conv_hist_ = 9;
+    int ple_eos_id_ = 248044;
+    float eps_ = 1e-6f;
+    int max_m_ = 256;
+    std::unique_ptr<CheckpointStore> ngram_store_;
+    PleNgramMeta meta_;
+    cuda::PinnedHostBuffer staging_;
+    cudaEvent_t staging_ev_ = nullptr;
+    bool staging_busy_ = false;
+    std::vector<std::uint64_t> row_ids_;
+    std::optional<cuda::DeviceBufferPool> pool_;
+    cuda::DeviceTensor key_proj_, value_proj_, norm_key_, norm_query_, norm_conv_, conv_w_;
+    cuda::DeviceTensor ngram_rows_i8_, ngram_emb_, key_f16_, value_f16_, norm_key_f32_, norm_query_f32_,
+        gated_f32_, normed_f16_, state_scratch_;
+};
+
+struct PlePeerSync {
+    PlePeerSync(int src_dev, int dst_dev) : src_device(src_dev), dst_device(dst_dev) {
+        int prev = -1;
+        (void)cudaGetDevice(&prev);
+        cuda_check(cudaSetDevice(src_device), "PlePeerSync setDevice");
+        cuda_check(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming), "PlePeerSync ev_ready");
+        if (prev >= 0) (void)cudaSetDevice(prev);
+    }
+
+    ~PlePeerSync() {
+        if (ev_ready) {
+            int prev = -1;
+            (void)cudaGetDevice(&prev);
+            (void)cudaSetDevice(src_device);
+            (void)cudaEventDestroy(ev_ready);
+            if (prev >= 0) (void)cudaSetDevice(prev);
+        }
+    }
+
+    PlePeerSync(const PlePeerSync&) = delete;
+    PlePeerSync& operator=(const PlePeerSync&) = delete;
+
+    void publish_ready(const void* ptr, std::size_t bytes_ready, cudaStream_t stream) {
+        cuda_check(cudaEventRecord(ev_ready, stream), "PlePeerSync record ev_ready");
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            src_ptr = ptr;
+            bytes = bytes_ready;
+            ++seq;
+        }
+        cv.notify_all();
+    }
+
+    void abort(std::exception_ptr eptr) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!err) err = std::move(eptr);
+        }
+        cv.notify_all();
+    }
+
+    void wait_ready(std::uint64_t expected_seq, const void** ptr_out, std::size_t* bytes_out) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return err != nullptr || seq >= expected_seq; });
+        if (err) std::rethrow_exception(err);
+        *ptr_out = src_ptr;
+        *bytes_out = bytes;
+    }
+
+    int src_device = 0;
+    int dst_device = 1;
+    cudaEvent_t ev_ready = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::uint64_t seq = 0;
+    const void* src_ptr = nullptr;
+    std::size_t bytes = 0;
+    std::exception_ptr err;
+};
+
+// Wraps prelude layers [0, count) on rank 0, injecting layers.1.ple between layer 0 and layer 1.
+class PlePreludeRange : public ILoopRange {
+public:
+    PlePreludeRange(std::unique_ptr<ILoopRange> layer0,
+                    std::unique_ptr<ILoopRange> rest,
+                    std::unique_ptr<Qwen4PleModule> ple,
+                    int device,
+                    int max_m,
+                    int hc_dim,
+                    int max_state_slots,
+                    int total_layers,
+                    std::shared_ptr<PlePeerSync> peer_sync = nullptr,
+                    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce = nullptr)
+        : layer0_(std::move(layer0)),
+          rest_(std::move(rest)),
+          ple_(std::move(ple)),
+          device_(device),
+          hc_dim_(hc_dim),
+          total_layers_(total_layers),
+          peer_sync_(std::move(peer_sync)),
+          nvlink_all_reduce_(std::move(nvlink_all_reduce)),
+          scratch_pool_(device, {static_cast<std::size_t>(max_m) * hc_dim * 2}),
+          state_pool_(device, [&] {
+              const std::size_t slot_bytes =
+                  static_cast<std::size_t>(ple_->hc_dim()) * ple_->conv_hist() * sizeof(std::uint16_t);
+              return std::vector<std::size_t>(static_cast<std::size_t>(std::max(1, max_state_slots)), slot_bytes);
+          }()) {
+        mid_buf_ = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {max_m, hc_dim});
+    }
+
+    void set_active_tokens(const std::int32_t* ids, int count) {
+        active_tokens_.assign(ids, ids + count);
+        pre_uploaded_state_id_ = -1;
+    }
+
+    void prepare_m1_token(int state_id, std::int32_t token_id, cudaStream_t upload_stream) {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
+            throw std::runtime_error("PlePreludeRange::prepare_m1_token: invalid state id");
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        active_tokens_.assign(1, token_id);
+        ple_->upload_rows(1, active_tokens_, st.token_history, st.history_initialized, upload_stream, false);
+        pre_uploaded_state_id_ = state_id;
+    }
+
+    [[nodiscard]] int start_layer() const override { return 0; }
+    [[nodiscard]] int layer_count() const override { return total_layers_; }
+
+    [[nodiscard]] int create_state(int batch_size) override {
+        auto st = std::make_unique<State>();
+        st->s0 = layer0_->create_state(batch_size);
+        st->s1 = rest_->create_state(batch_size);
+        st->conv_state = cuda::DeviceTensor::allocate(
+            state_pool_, safetensors::DType::F16, {ple_->hc_dim(), ple_->conv_hist()});
+        cuda_check(cudaSetDevice(device_), "ple create_state setDevice");
+        cuda_check(cudaMemset(st->conv_state.data(), 0, st->conv_state.byte_size()), "zero ple conv_state");
+        st->token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
+        st->history_initialized = false;
+        for (int i = 0; i < static_cast<int>(states_.size()); ++i) {
+            if (!states_[static_cast<std::size_t>(i)]) {
+                states_[static_cast<std::size_t>(i)] = std::move(st);
+                return i;
+            }
+        }
+        states_.push_back(std::move(st));
+        return static_cast<int>(states_.size()) - 1;
+    }
+
+    void destroy_state(int state_id) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            throw std::runtime_error("PlePreludeRange: invalid state id");
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->destroy_state(st.s0);
+        rest_->destroy_state(st.s1);
+        states_[static_cast<std::size_t>(state_id)].reset();
+    }
+
+    void reset_state(int state_id, cudaStream_t stream) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            throw std::runtime_error("PlePreludeRange: invalid state id");
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->reset_state(st.s0, stream);
+        rest_->reset_state(st.s1, stream);
+        cuda_check(cudaSetDevice(device_), "ple reset_state setDevice");
+        cuda_check(cudaMemsetAsync(st.conv_state.data(), 0, st.conv_state.byte_size(), stream), "reset ple conv_state");
+        st.token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
+        st.history_initialized = false;
+        if (pre_uploaded_state_id_ == state_id) pre_uploaded_state_id_ = -1;
+    }
+
+    void advance_replayed_state(int state_id, int delta) override {
+        if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
+            return;
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->advance_replayed_state(st.s0, delta);
+        rest_->advance_replayed_state(st.s1, delta);
+    }
+
+    [[nodiscard]] std::size_t state_bytes(int state_id) const override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            return 0;
+        const auto& st = *states_[static_cast<std::size_t>(state_id)];
+        return layer0_->state_bytes(st.s0) + rest_->state_bytes(st.s1) + st.conv_state.byte_size();
+    }
+
+    void forward(int state_id,
+                 const void* input_hyper_bf16,
+                 void* output_hyper_bf16,
+                 int batch_size,
+                 int seq_len,
+                 cudaStream_t stream) override {
+        try {
+            if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+                throw std::runtime_error("PlePreludeRange: invalid state id");
+            if (batch_size != 1 || static_cast<int>(active_tokens_.size()) != seq_len) {
+                throw std::runtime_error("PlePreludeRange::forward: batch_size != 1 or active_tokens mismatch");
+            }
+            auto& st = *states_[static_cast<std::size_t>(state_id)];
+            // Note: in TP=2, mid_buf_ on rank 0 is only written at the end of layer0_ after
+            // two bidirectional NVLink AllReduce barriers, so rank 1 has completed pulling step
+            // t's mid_buf_ before rank 0 overwrites it on step t+1.
+            layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
+            if (batch_size == 1 && seq_len == 1 && pre_uploaded_state_id_ == state_id) {
+                ple_->apply_preuploaded_gpu(mid_buf_.data(), 1, st.conv_state, stream);
+                pre_uploaded_state_id_ = -1;
+            } else {
+                ple_->apply(mid_buf_.data(), seq_len, active_tokens_, st.conv_state, st.token_history,
+                            st.history_initialized, stream);
+            }
+            if (batch_size * seq_len <= 4 && nvlink_all_reduce_ &&
+                (hc_dim_ % 128) == 0 && batch_size * seq_len * hc_dim_ <= 32768) {
+                nvlink_all_reduce_->broadcast_from_rank0(
+                    0, mid_buf_.data(), batch_size * seq_len * hc_dim_, stream);
+            } else if (peer_sync_) {
+                const std::size_t bytes =
+                    static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(hc_dim_) * sizeof(std::uint16_t);
+                peer_sync_->publish_ready(mid_buf_.data(), bytes, stream);
+            }
+            rest_->forward(st.s1, mid_buf_.data(), output_hyper_bf16, batch_size, seq_len, stream);
+        } catch (...) {
+            if (peer_sync_) {
+                peer_sync_->abort(std::current_exception());
+            }
+            throw;
+        }
+    }
+
+private:
+    struct State {
+        int s0 = -1;
+        int s1 = -1;
+        cuda::DeviceTensor conv_state;
+        std::array<std::int64_t, 2> token_history{};
+        bool history_initialized = false;
+    };
+
+    std::unique_ptr<ILoopRange> layer0_;
+    std::unique_ptr<ILoopRange> rest_;
+    std::unique_ptr<Qwen4PleModule> ple_;
+    int device_ = 0;
+    int hc_dim_ = 0;
+    int total_layers_ = 0;
+    int pre_uploaded_state_id_ = -1;
+    std::shared_ptr<PlePeerSync> peer_sync_;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
+    cuda::DeviceBufferPool scratch_pool_;
+    cuda::DeviceBufferPool state_pool_;
+    cuda::DeviceTensor mid_buf_;
+    std::vector<std::int32_t> active_tokens_;
+    std::vector<std::unique_ptr<State>> states_;
+};
+
+// Companion prelude range on rank 1 for TP=2: runs layer 0 in lockstep over NVLink,
+// pulls the PLE-modulated hyper stream from rank 0, then runs layers [1, count).
+class PlePeerPreludeRange : public ILoopRange {
+public:
+    PlePeerPreludeRange(std::unique_ptr<ILoopRange> layer0,
+                        std::unique_ptr<ILoopRange> rest,
+                        int device,
+                        int max_m,
+                        int hc_dim,
+                        int total_layers,
+                        std::shared_ptr<PlePeerSync> peer_sync,
+                        std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce = nullptr)
+        : layer0_(std::move(layer0)),
+          rest_(std::move(rest)),
+          device_(device),
+          hc_dim_(hc_dim),
+          total_layers_(total_layers),
+          peer_sync_(std::move(peer_sync)),
+          nvlink_all_reduce_(std::move(nvlink_all_reduce)),
+          scratch_pool_(device, {static_cast<std::size_t>(max_m) * hc_dim * 2}) {
+        mid_buf_ = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {max_m, hc_dim});
+    }
+
+    [[nodiscard]] int start_layer() const override { return 0; }
+    [[nodiscard]] int layer_count() const override { return total_layers_; }
+
+    [[nodiscard]] int create_state(int batch_size) override {
+        auto st = std::make_unique<State>();
+        st->s0 = layer0_->create_state(batch_size);
+        st->s1 = rest_->create_state(batch_size);
+        for (int i = 0; i < static_cast<int>(states_.size()); ++i) {
+            if (!states_[static_cast<std::size_t>(i)]) {
+                states_[static_cast<std::size_t>(i)] = std::move(st);
+                return i;
+            }
+        }
+        states_.push_back(std::move(st));
+        return static_cast<int>(states_.size()) - 1;
+    }
+
+    void destroy_state(int state_id) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            throw std::runtime_error("PlePeerPreludeRange: invalid state id");
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->destroy_state(st.s0);
+        rest_->destroy_state(st.s1);
+        states_[static_cast<std::size_t>(state_id)].reset();
+    }
+
+    void reset_state(int state_id, cudaStream_t stream) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            throw std::runtime_error("PlePeerPreludeRange: invalid state id");
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->reset_state(st.s0, stream);
+        rest_->reset_state(st.s1, stream);
+    }
+
+    void advance_replayed_state(int state_id, int delta) override {
+        if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
+            return;
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->advance_replayed_state(st.s0, delta);
+        rest_->advance_replayed_state(st.s1, delta);
+    }
+
+    [[nodiscard]] std::size_t state_bytes(int state_id) const override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            return 0;
+        const auto& st = *states_[static_cast<std::size_t>(state_id)];
+        return layer0_->state_bytes(st.s0) + rest_->state_bytes(st.s1);
+    }
+
+    void forward(int state_id,
+                 const void* input_hyper_bf16,
+                 void* output_hyper_bf16,
+                 int batch_size,
+                 int seq_len,
+                 cudaStream_t stream) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
+            throw std::runtime_error("PlePeerPreludeRange: invalid state id");
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
+        if (batch_size * seq_len <= 4 && nvlink_all_reduce_ &&
+            (hc_dim_ % 128) == 0 && batch_size * seq_len * hc_dim_ <= 32768) {
+            nvlink_all_reduce_->broadcast_from_rank0(
+                1, mid_buf_.data(), batch_size * seq_len * hc_dim_, stream);
+        } else {
+            const void* peer_src = nullptr;
+            std::size_t bytes = 0;
+            peer_sync_->wait_ready(++expected_seq_, &peer_src, &bytes);
+            cuda_check(cudaSetDevice(device_), "PlePeerPreludeRange setDevice");
+            cuda_check(cudaStreamWaitEvent(stream, peer_sync_->ev_ready, 0), "PlePeerPreludeRange wait ev_ready");
+            cuda_check(cudaMemcpyPeerAsync(mid_buf_.data(), device_, peer_src, peer_sync_->src_device, bytes, stream),
+                       "PlePeerPreludeRange pull ple mid_buf");
+        }
+        rest_->forward(st.s1, mid_buf_.data(), output_hyper_bf16, batch_size, seq_len, stream);
+    }
+
+private:
+    struct State {
+        int s0 = -1;
+        int s1 = -1;
+    };
+
+    std::unique_ptr<ILoopRange> layer0_;
+    std::unique_ptr<ILoopRange> rest_;
+    int device_ = 0;
+    int hc_dim_ = 0;
+    int total_layers_ = 0;
+    std::shared_ptr<PlePeerSync> peer_sync_;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
+    std::uint64_t expected_seq_ = 0;
+    cuda::DeviceBufferPool scratch_pool_;
+    cuda::DeviceTensor mid_buf_;
+    std::vector<std::unique_ptr<State>> states_;
+};
+
+class Qwen4LoopedBackend : public IServingBackend {
+public:
+    explicit Qwen4LoopedBackend(Qwen4LoopedBackendConfig cfg)
+        : cfg_(std::move(cfg)),
+          worker_(std::filesystem::path(HOMEENGINE_SOURCE_DIR), cfg_.tokenizer_dir) {
+        // ---- checkpoint validation ----
+        auto probe = runtime::probe_qwen38_checkpoint(cfg_.checkpoint_dir);
+        if (probe.info.family != runtime::Qwen38ModelFamily::Qwen4_35B_A3B)
+            throw std::runtime_error("qwen4_looped_backend: checkpoint is not Qwen4-35B-A3B (qwen4_moe): " +
+                                     cfg_.checkpoint_dir.string());
+        if (probe.info.weight_format != runtime::Qwen38WeightFormat::Exl3)
+            throw std::runtime_error(
+                "qwen4_looped_backend: EXL3 W6A8 checkpoint required (LIN-59); this checkpoint is not EXL3: " +
+                cfg_.checkpoint_dir.string() + " (BF16 weights ~70GB do not fit 2x24GB)");
+        const auto& info = probe.info;
+        vocab_ = info.vocab_size;
+        probe_hc_lowrank_ = info.hc_lowrank;
+        eos_ = read_eos_ids(probe.resolved_dir);
+
+        // A missing adapter selects the stock single-pass layer schedule. The
+        // extra workspace-entry and cross-pass weights are only used for T > 1.
+        if (cfg_.adapter_path.empty()) {
+            if (!cfg_.adapter_json.empty())
+                throw std::invalid_argument("qwen4_looped_backend: adapter_json requires adapter_path");
+            if (cfg_.loop_passes > 1)
+                throw std::invalid_argument("qwen4_looped_backend: recurrent passes require an adapter");
+            loop_config_.num_hidden_layers = info.num_hidden_layers;
+            loop_config_.hidden_size = info.hidden_size;
+            loop_config_.hc_count = info.hc_count;
+            loop_config_.num_passes = 1;
+            loop_config_.max_passes = 1;
+            loop_config_.max_trained_passes = 1;
+            loop_config_.per_pass_conditioning = false;
+            loop_config_.loop_cd_omega = 0.0;
+        } else {
+            adapter_ = std::make_shared<LoopedQwen4Adapter>(
+                LoopedQwen4Adapter::load(cfg_.adapter_path, cfg_.adapter_json));
+            loop_config_ = adapter_->loop_config();
+        }
+        const auto& loop = loop_config_;
+        if (loop.hidden_size != info.hidden_size || loop.hc_count != info.hc_count)
+            throw std::runtime_error("qwen4_looped_backend: loop/checkpoint HC geometry mismatch");
+        if (cfg_.model_id.empty())
+            cfg_.model_id = adapter_ ? "Qwen4-35B-A3B-looped" : "Qwen4-35B-A3B";
+
+        // ---- model-level weights & per-rank sharded lm_head ----
+        const int hidden = info.hidden_size;
+        const int hc = info.hc_count;
+        const int hc_dim = hidden * hc;
+        const int hc_lowrank = info.hc_lowrank;
+        const int max_m = cfg_.prefill_chunk;
+        if (vocab_ <= 0 || (vocab_ % 256) != 0) {
+            throw std::runtime_error("qwen4_looped_backend: vocab_size must be positive and divisible by 256 for TP=2");
+        }
+        const int half_vocab = vocab_ / 2;
+        store_ = std::make_shared<CheckpointStore>(probe.resolved_dir);
+        const std::size_t mib = 1024ull * 1024ull;
+
+        // Rebalance GPU0/GPU1 VRAM: PLE + hyper_in/out live on GPU0 (~42 MiB + ~180 KiB/max_m).
+        // Shift embedding rows onto GPU1 so both GPUs stay within ~20-50 MiB across chunk sizes.
+        const std::size_t ple_gpu0_bytes = (cfg_.enable_ple && info.has_ple)
+            ? (42ull * mib + static_cast<std::size_t>(max_m) * 180ull * 1024ull)
+            : 0ull;
+        const int extra_rows_gpu1 = static_cast<int>(ple_gpu0_bytes / (static_cast<std::size_t>(hidden) * 2));
+        embed_split_0_ = std::clamp(((vocab_ - extra_rows_gpu1) / 2) & ~255, 0, vocab_);
+        const int embed_count_0 = embed_split_0_;
+        const int embed_count_1 = vocab_ - embed_split_0_;
+
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice");
+        std::vector<std::size_t> caps{
+            static_cast<std::size_t>(std::max(1, embed_count_0)) * hidden * 2,  // embedding shard 0
+            static_cast<std::size_t>(max_m) * sizeof(std::int32_t),             // token ids
+            static_cast<std::size_t>(max_m) * hidden * 2,                       // embed out
+            static_cast<std::size_t>(max_m) * hc_dim * 2,                       // hyper in
+            static_cast<std::size_t>(max_m) * hc_dim * 2,                       // hyper out
+        };
+        pool_.emplace(cfg_.devices[0], caps);
+        auto& pool = *pool_;
+
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 embed");
+        std::vector<std::size_t> caps1{
+            static_cast<std::size_t>(std::max(1, embed_count_1)) * hidden * 2,  // embedding shard 1
+            static_cast<std::size_t>(max_m) * sizeof(std::int32_t),             // token ids rank 1
+            static_cast<std::size_t>(max_m) * hidden * 2,                       // embed out rank 1
+        };
+        pool1_.emplace(cfg_.devices[1], caps1);
+        auto& pool1 = *pool1_;
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+
+        const std::string lm = "model.language_model.";
+        if (store_->contains(lm + "embed_tokens.weight")) {
+            store_->validate_tensor(lm + "embed_tokens.weight", safetensors::DType::BF16,
+                                    {static_cast<std::uint64_t>(vocab_), static_cast<std::uint64_t>(hidden)});
+            const std::size_t row_bytes = static_cast<std::size_t>(hidden) * 2;
+            if (embed_count_0 > 0) {
+                embedding_ = store_->load_device_range(
+                    lm + "embed_tokens.weight", safetensors::DType::BF16,
+                    {static_cast<std::int64_t>(embed_count_0), hidden},
+                    0, static_cast<std::uint64_t>(embed_count_0) * row_bytes, pool);
+            }
+            if (embed_count_1 > 0) {
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 load embed");
+                embedding_1_ = store_->load_device_range(
+                    lm + "embed_tokens.weight", safetensors::DType::BF16,
+                    {static_cast<std::int64_t>(embed_count_1), hidden},
+                    static_cast<std::uint64_t>(embed_count_0) * row_bytes,
+                    static_cast<std::uint64_t>(embed_count_1) * row_bytes, pool1);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+            }
+        } else {
+            // EXL3 ring-codec embedding: dequant the full table to BF16 on the host once,
+            // then upload sharded slices across GPU0 and GPU1 for balanced VRAM.
+            int groups = 0, k = 0;
+            auto bf16 = dequant_exl3_embedding(*store_, vocab_, hidden, &groups, &k);
+            const std::size_t elems_0 = static_cast<std::size_t>(embed_count_0) * hidden;
+            const std::size_t elems_1 = static_cast<std::size_t>(embed_count_1) * hidden;
+            if (embed_count_0 > 0) {
+                embedding_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16,
+                                                         {static_cast<std::int64_t>(embed_count_0), hidden});
+                cuda_check(cudaMemcpy(embedding_.data(), bf16.data(), elems_0 * 2, cudaMemcpyHostToDevice),
+                           "upload dequantized embedding rank 0");
+            }
+            if (embed_count_1 > 0) {
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 upload embed");
+                embedding_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::BF16,
+                                                           {static_cast<std::int64_t>(embed_count_1), hidden});
+                cuda_check(cudaMemcpy(embedding_1_.data(), bf16.data() + elems_0, elems_1 * 2, cudaMemcpyHostToDevice),
+                           "upload dequantized embedding rank 1");
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+            }
+        }
+        token_ids_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {max_m});
+        embed_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hidden});
+        hyper_in_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
+        hyper_out_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {max_m, hc_dim});
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 io");
+        token_ids_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::I32, {max_m});
+        embed_out_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::BF16, {max_m, hidden});
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
+
+        store_->validate_tensor(lm + "hyper_connection_mixer.hc_norm.weight", safetensors::DType::F16,
+                                {static_cast<std::uint64_t>(hc_dim)});
+        store_->validate_tensor(lm + "hyper_connection_mixer.input_mix_weight_down.weight", safetensors::DType::F16,
+                                {static_cast<std::uint64_t>(hc_lowrank), static_cast<std::uint64_t>(hc_dim)});
+        store_->validate_tensor(lm + "hyper_connection_mixer.input_mix_weight_up.weight", safetensors::DType::F16,
+                                {static_cast<std::uint64_t>(hc_dim), static_cast<std::uint64_t>(hc_lowrank)});
+
+        for (int rank = 0; rank < 2; ++rank) {
+            auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
+            hr.device = cfg_.devices[static_cast<std::size_t>(rank)];
+            hr.vocab_offset = rank * half_vocab;
+            hr.vocab_count = (rank == 0) ? half_vocab : (vocab_ - half_vocab);
+            cuda_check(cudaSetDevice(hr.device), "setDevice head rank");
+            const std::size_t v_local = static_cast<std::size_t>(hr.vocab_count);
+            std::vector<std::size_t> head_caps{
+                static_cast<std::size_t>(hc_dim) * 2,                      // hc_norm
+                static_cast<std::size_t>(hc_lowrank) * hc_dim * 2,         // final down
+                static_cast<std::size_t>(hc_dim) * hc_lowrank * 2,         // final up
+                static_cast<std::size_t>(hc_dim) * 2,                      // final normed (m=1)
+                static_cast<std::size_t>(hc_dim) * 2,                      // proj_in (f16, m=1)
+                static_cast<std::size_t>(hc_lowrank) * 2,                  // final down out (f16, m=1)
+                static_cast<std::size_t>(hc_lowrank) * 2,                  // final down act (bf16, m=1)
+                static_cast<std::size_t>(hc_dim) * 2,                      // final up out (f16, m=1)
+                static_cast<std::size_t>(hc_dim) * 2,                      // final up out (bf16, m=1)
+                static_cast<std::size_t>(hidden) * 2,                      // collapsed (m=1)
+                v_local * 2,                                               // logits bf16 (m=1)
+                static_cast<std::size_t>(hidden) * 2,                      // head hadamard (m=1)
+                static_cast<std::size_t>(hidden),                          // head act i8 (m=1)
+                sizeof(float),                                             // head act scales (m=1)
+                v_local * sizeof(std::int32_t),                            // head accum (m=1)
+                32ull * mib,                                               // w8a8 workspace
+                v_local * hidden,                                          // lm_head prepared i8
+                v_local * sizeof(float),                                   // lm_head scales
+                static_cast<std::size_t>(hidden) * 2,                      // lm_head suh
+                v_local * 2,                                               // lm_head svh
+            };
+            hr.pool.emplace(hr.device, head_caps);
+            auto& hp = *hr.pool;
+            hr.final_norm = store_->load_device(lm + "hyper_connection_mixer.hc_norm.weight", hp);
+            auto load_f16_as_bf16_head = [&](const std::string& name, std::vector<std::int64_t> shape) {
+                const auto raw = store_->load_cpu(name);
+                const std::size_t elems = raw.size() / sizeof(std::uint16_t);
+                const auto* src = reinterpret_cast<const std::uint16_t*>(raw.data());
+                std::vector<std::uint16_t> bf16(elems);
+                for (std::size_t i = 0; i < elems; ++i) {
+                    const std::uint16_t h = src[i];
+                    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+                    std::uint32_t exp = (h >> 10) & 0x1fu;
+                    std::uint32_t mant = h & 0x03ffu;
+                    std::uint32_t bits = 0;
+                    if (exp == 0) {
+                        if (mant == 0) {
+                            bits = sign;
+                        } else {
+                            exp = 1;
+                            while ((mant & 0x0400u) == 0) {
+                                mant <<= 1;
+                                --exp;
+                            }
+                            mant &= 0x03ffu;
+                            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                        }
+                    } else if (exp == 31) {
+                        bits = sign | 0x7f800000u | (mant << 13);
+                    } else {
+                        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                    }
+                    bits += 0x7fffu + ((bits >> 16) & 1u);
+                    bf16[i] = static_cast<std::uint16_t>(bits >> 16);
+                }
+                auto t = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, std::move(shape));
+                cuda_check(cudaMemcpy(t.data(), bf16.data(), elems * sizeof(std::uint16_t),
+                                      cudaMemcpyHostToDevice),
+                           "upload head F16->BF16 weight");
+                return t;
+            };
+            hr.final_down = load_f16_as_bf16_head(
+                lm + "hyper_connection_mixer.input_mix_weight_down.weight",
+                {hc_lowrank, hc_dim});
+            hr.final_up = load_f16_as_bf16_head(
+                lm + "hyper_connection_mixer.input_mix_weight_up.weight",
+                {hc_dim, hc_lowrank});
+            hr.lm_head = runtime::load_exl3_projection_sliced(
+                *store_, "lm_head", hidden, vocab_, hr.vocab_offset, hr.vocab_count, hp);
+
+            hr.final_normed = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hc_dim});
+            hr.proj_in = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {1, hc_dim});
+            hr.down_out = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {1, hc_lowrank});
+            hr.down_act = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hc_lowrank});
+            hr.up_out_f16 = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {1, hc_dim});
+            hr.up_out = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hc_dim});
+            hr.collapsed = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hidden});
+            hr.logits = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hr.vocab_count});
+            hr.head_had = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hidden});
+            hr.head_act_i8 = cuda::DeviceTensor::allocate(hp, safetensors::DType::I8, {1, hidden});
+            hr.head_scales = cuda::DeviceTensor::allocate(hp, safetensors::DType::F32, {1});
+            hr.head_accum = cuda::DeviceTensor::allocate(hp, safetensors::DType::I32, {1, hr.vocab_count});
+            hr.head_ws = cuda::DeviceTensor::allocate(hp, safetensors::DType::U8, {32ull * mib});
+            hr.gemm = std::make_unique<cuda::CublasBf16Gemm>(hr.device, 32ull * mib);
+            hr.head_gemm = std::make_unique<cuda::W8A8Gemm>(hr.head_ws.lease());
+        }
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
+        head_logits_host_.reserve(static_cast<std::size_t>(vocab_) * sizeof(std::uint16_t));
+
+        nvlink_all_reduce_ = std::make_shared<cuda::NvlinkAllReduceBf16>(
+            cuda::NvlinkAllReduceConfig{
+                cfg_.devices,
+                hidden,
+                0,
+                max_m,
+                128,
+            });
+
+        // ---- layer ranges + looped TP2 executor (true tensor parallel over NVLink) ----
+        MultiLayerConfig base;
+        base.checkpoint_dir = probe.resolved_dir;
+        base.checkpoint_store = store_;
+        base.nvlink_all_reduce = nvlink_all_reduce_;
+        base.precision_mode = runtime::LayerPrecisionMode::Exl3;
+        base.enable_exl3_w8a8_dense = true;
+        base.gpu_memory_limit_bytes = cfg_.gpu_memory_limit_mib * mib;
+        base.max_batch_size = 1;
+        base.max_seq_len = std::max(cfg_.max_context, max_m);
+        base.max_forward_seq_len = max_m;
+        const int max_sessions = std::max(1, cfg_.max_sessions);
+        const int requested_passes = cfg_.loop_passes > 0 ? cfg_.loop_passes : loop.num_passes;
+        if (!adapter_ && requested_passes != 1)
+            throw std::invalid_argument("qwen4_looped_backend: recurrent passes require an adapter");
+        const int effective_passes = std::clamp(requested_passes, 1, loop.max_passes);
+        base.max_state_slots = effective_passes * max_sessions;
+        base.tp_size = 2;
+        base.hidden_size = info.hidden_size;
+        base.hc_count = info.hc_count;
+        base.hc_lowrank = info.hc_lowrank;
+        base.rms_norm_eps = info.rms_norm_eps;
+        base.linear_conv_kernel_dim = info.linear_conv_kernel_dim;
+        base.linear_num_key_heads = info.linear_num_key_heads;
+        base.linear_key_head_dim = info.linear_key_head_dim;
+        base.linear_num_value_heads = info.linear_num_value_heads;
+        base.linear_value_head_dim = info.linear_value_head_dim;
+        base.attn.hidden_size = info.hidden_size;
+        base.attn.num_attention_heads = info.num_attention_heads;
+        base.attn.num_key_value_heads = info.num_key_value_heads;
+        base.attn.head_dim = info.head_dim;
+        base.attn.partial_rotary_factor = 0.25;
+        base.attn.rope_theta = 10000000.0;
+        base.attn.indexer_num_heads = info.indexer_n_heads;
+        base.attn.indexer_head_dim = info.indexer_head_dim;
+        base.attn.indexer_block_size = std::max(1, info.indexer_compress_ratio);
+        base.attn.indexer_topk_blocks = std::max(1, info.indexer_budget / std::max(1, info.indexer_compress_ratio));
+        base.num_experts = info.num_experts;
+        base.num_experts_per_tok = info.num_experts_per_tok;
+        base.moe_intermediate_size = info.moe_intermediate_size;
+        base.shared_expert_intermediate_size = info.shared_expert_intermediate_size;
+        base.full_attention_period = info.full_attention_interval;
+
+        for (int rank = 0; rank < 2; ++rank) {
+            MultiLayerConfig ctx_cfg = base;
+            ctx_cfg.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
+            ctx_cfg.tp_rank = rank;
+            ctx_cfg.tp_size = 2;
+            shared_exec_ctxs_[static_cast<std::size_t>(rank)] =
+                runtime::create_shared_layer_execution_context(ctx_cfg);
+        }
+
+        if (cfg_.enable_ple && info.has_ple) {
+            ple_sync_ = std::make_shared<PlePeerSync>(cfg_.devices[0], cfg_.devices[1]);
+        }
+
+        // All ranges are resident and sharded TP=2 across both GPUs. Each layer
+        // owns a private 1/2 weight pool and its persistent 1/2 state slots while
+        // sharing one per-device transient execution context across all layers on that GPU.
+        LoopedQwen4Tp2Config tcfg;
+        tcfg.loop = loop;
+        tcfg.requested_passes = cfg_.loop_passes;
+        tcfg.loop_cd_omega_override = cfg_.loop_cd_omega;
+        tcfg.devices = cfg_.devices;
+        tcfg.split_layer = cfg_.split_layer;
+        tcfg.max_tokens = max_m;
+        tcfg.tensor_parallel = true;
+        tcfg.nvlink_all_reduce = nvlink_all_reduce_;
+        const int ple_eos_id = read_ple_eos_id(probe.resolved_dir, 248044);
+        tcfg.range_factory = [&, base, ple_eos_id, max_sessions, effective_passes](
+                                 int rank, int start, int count) -> std::unique_ptr<ILoopRange> {
+            MultiLayerConfig rc = base;
+            rc.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
+            rc.shared_exec_ctx = shared_exec_ctxs_[static_cast<std::size_t>(rank)];
+            rc.nvlink_all_reduce = nvlink_all_reduce_;
+            rc.tp_rank = rank;
+            rc.tp_size = 2;
+            const bool is_core = (start >= loop.core_start && start < loop.core_end);
+            rc.max_state_slots = is_core ? (effective_passes * max_sessions) : max_sessions;
+            if (cfg_.enable_ple && info.has_ple && start == 0 && count >= 2) {
+                MultiLayerConfig c0 = rc;
+                c0.start_layer = 0;
+                c0.num_layers = 1;
+                auto layer0 = looped::make_multilayer_range_factory(c0, /*resident=*/true)(0, 1);
+
+                MultiLayerConfig c1 = rc;
+                c1.start_layer = 1;
+                c1.num_layers = count - 1;
+                auto rest = looped::make_multilayer_range_factory(c1, /*resident=*/true)(1, count - 1);
+
+                if (rank == 0) {
+                    auto ple = std::make_unique<Qwen4PleModule>(
+                        probe.resolved_dir, store_, head_ranks_[0].gemm.get(), cfg_.devices[0],
+                        info.hidden_size, info.hc_count, info.ngram_size, ple_eos_id,
+                        info.rms_norm_eps, max_m);
+                    auto wrapped = std::make_unique<PlePreludeRange>(
+                        std::move(layer0), std::move(rest), std::move(ple),
+                        cfg_.devices[0], max_m, hc_dim, rc.max_state_slots, count,
+                        ple_sync_, nvlink_all_reduce_);
+                    ple_prelude_ = wrapped.get();
+                    return wrapped;
+                }
+                return std::make_unique<PlePeerPreludeRange>(
+                    std::move(layer0), std::move(rest),
+                    cfg_.devices[1], max_m, hc_dim, count, ple_sync_, nvlink_all_reduce_);
+            }
+            rc.start_layer = start;
+            rc.num_layers = count;
+            return looped::make_multilayer_range_factory(rc, /*resident=*/true)(start, count);
+        };
+        executor_ = std::make_unique<LoopedQwen4Tp2Executor>(tcfg, adapter_);
+        passes_ = executor_->effective_passes();
+        rank1_launcher_ = std::make_unique<Rank1GraphLauncher>(cfg_.devices[1]);
+    }
+
+    [[nodiscard]] std::string model_id() const override { return cfg_.model_id; }
+    [[nodiscard]] std::string backend_name() const override {
+        return adapter_ ? "qwen4-moe-loop37-tp2-nvlink-T" + std::to_string(passes_)
+                        : "qwen4-moe-tp2-nvlink-vanilla-T1";
+    }
+    [[nodiscard]] int vocab_size() const override { return vocab_; }
+    [[nodiscard]] std::vector<std::int32_t> eos_token_ids() const override { return eos_; }
+    [[nodiscard]] int context_window() const override { return cfg_.max_context; }
+
+    [[nodiscard]] std::vector<std::int32_t> apply_chat_template(const json::Value& messages,
+                                                                const json::Value* tools,
+                                                                bool add_generation_prompt,
+                                                                bool enable_thinking,
+                                                                const std::string& reasoning_effort) override {
+        json::Value req = json::Value::object({
+            {"messages", messages},
+            {"add_generation_prompt", json::Value::boolean(add_generation_prompt)},
+            {"enable_thinking", json::Value::boolean(enable_thinking)},
+        });
+        if (tools) req.as_object()["tools"] = *tools;
+        if (!reasoning_effort.empty()) req.as_object()["reasoning_effort"] = json::Value::string(reasoning_effort);
+        const std::string resp = worker_.request("C\t" + b64_encode(req.dump()));
+        if (resp.rfind("C\t", 0) != 0) throw std::runtime_error("qwen4 chat worker: bad C response");
+        return ChatWorker::parse_ids(resp.substr(2));
+    }
+
+    [[nodiscard]] std::string decode(const std::vector<std::int32_t>& ids, bool skip_special) override {
+        std::string line = skip_special ? "D\t" : "R\t";
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i) line.push_back(',');
+            line += std::to_string(ids[i]);
+        }
+        const std::string resp = worker_.request(line);
+        if (resp.size() < 2 || resp[1] != '\t') throw std::runtime_error("qwen4 chat worker: bad decode response");
+        return b64_decode(std::string_view(resp).substr(2));
+    }
+
+    struct Qwen4Session : Session {
+        ~Qwen4Session() override { destroy_graphs(); }
+        void destroy_graphs() noexcept {
+            for (auto& exec : decode_graph_exec) {
+                if (exec) {
+                    (void)cudaGraphExecDestroy(exec);
+                    exec = nullptr;
+                }
+            }
+        }
+        LoopedQwen4Tp2Executor::State state;
+        cudaGraphExec_t decode_graph_exec[2] = {nullptr, nullptr};
+        bool decode_warmup_done = false;
+        int max_seen_m = 1;
+    };
+
+    [[nodiscard]] std::unique_ptr<Session> create_session() override {
+        auto s = std::make_unique<Qwen4Session>();
+        s->state = executor_->create_state(1);
+        return s;
+    }
+    void destroy_session(Session& s) override {
+        auto& qs = static_cast<Qwen4Session&>(s);
+        qs.destroy_graphs();
+        executor_->destroy_state(qs.state);
+    }
+
+    std::vector<float> forward_last_logits(Session& session, const std::vector<std::int32_t>& tokens) override {
+        auto& qs = static_cast<Qwen4Session&>(session);
+        const int hidden = loop_config_.hidden_size;
+        const int hc_dim = loop_config_.hc_hidden();
+        const int hc = loop_config_.hc_count;
+        const int hc_lowrank = probe_hc_lowrank_;
+        const int chunk = cfg_.prefill_chunk;
+        cudaStream_t stream = executor_->stream(0);
+        cudaStream_t stream1 = executor_->stream(1);
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice");
+
+        auto launch_final_all_ranks = [&](int token_index) {
+            for (int rank = 0; rank < 2; ++rank) {
+                launch_final_hc_and_head(
+                    rank,
+                    executor_->rank_output_bf16(rank),
+                    token_index,
+                    hc_dim,
+                    hc,
+                    hc_lowrank,
+                    hidden,
+                    head_logits_host_.as<std::uint16_t>() +
+                        head_ranks_[static_cast<std::size_t>(rank)].vocab_offset,
+                    executor_->stream(rank));
+            }
+        };
+
+        auto decode_host_logits = [&]() {
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1");
+            cuda_check(cudaStreamSynchronize(stream1), "sync logits rank 1");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
+            cuda_check(cudaStreamSynchronize(stream), "sync logits rank 0");
+            std::vector<float> logits(static_cast<std::size_t>(vocab_), 0.0f);
+            const auto* raw = head_logits_host_.as<const std::uint16_t>();
+            for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_); ++i) {
+                const std::uint32_t bits = static_cast<std::uint32_t>(raw[i]) << 16;
+                float f;
+                std::memcpy(&f, &bits, 4);
+                logits[i] = f;
+            }
+            return logits;
+        };
+
+        if (tokens.size() == 1 && nvlink_all_reduce_ != nullptr &&
+            (hc_dim % 128) == 0 && hc_dim <= 32768) {
+            cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens.data(), sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream), "h2d decode token rank0");
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice h2d decode rank1");
+            cuda_check(cudaMemcpyAsync(token_ids_1_.data(), tokens.data(), sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream1), "h2d decode token rank1");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice decode rank0");
+            if (ple_prelude_) {
+                ple_prelude_->prepare_m1_token(qs.state.rank[0].prelude_state, tokens[0], stream);
+            }
+            auto launch_sharded_embed_rank = [&](int rank, int m_tok, cudaStream_t s) {
+                const int dev = cfg_.devices[static_cast<std::size_t>(rank)];
+                cuda_check(cudaSetDevice(dev), "setDevice sharded embed");
+                if (rank == 0) {
+                    embedding_lookup_sharded_bf16_kernel<<<dim3(32, m_tok), 256, 0, s>>>(
+                        embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+                        token_ids_.data_as<const std::int32_t>(),
+                        embed_out_.data_as<__nv_bfloat16>(),
+                        m_tok, hidden, 0, embed_split_0_);
+                    nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m_tok, s);
+                } else {
+                    embedding_lookup_sharded_bf16_kernel<<<dim3(32, m_tok), 256, 0, s>>>(
+                        embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+                        token_ids_1_.data_as<const std::int32_t>(),
+                        embed_out_1_.data_as<__nv_bfloat16>(),
+                        m_tok, hidden, embed_split_0_, vocab_);
+                    nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m_tok, s);
+                }
+            };
+            if (!qs.decode_warmup_done) {
+                launch_sharded_embed_rank(0, 1, stream);
+                launch_sharded_embed_rank(1, 1, stream1);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice warmup repeat");
+                cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
+                executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
+                launch_final_all_ranks(0);
+                qs.decode_warmup_done = true;
+                return decode_host_logits();
+            }
+
+            if (qs.decode_graph_exec[0] == nullptr) {
+                cudaGraph_t g0 = nullptr;
+                cudaGraph_t g1 = nullptr;
+                try {
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "capture rank0 setDevice");
+                    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                               "begin capture rank0");
+                    launch_sharded_embed_rank(0, 1, stream);
+                    cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
+                    executor_->forward_rank(0, hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
+                    launch_final_hc_and_head(
+                        0, executor_->rank_output_bf16(0), 0, hc_dim, hc, hc_lowrank, hidden,
+                        head_logits_host_.as<std::uint16_t>() + head_ranks_[0].vocab_offset, stream);
+                    cuda_check(cudaStreamEndCapture(stream, &g0), "end capture rank0");
+
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "capture rank1 setDevice");
+                    cuda_check(cudaStreamBeginCapture(stream1, cudaStreamCaptureModeThreadLocal),
+                               "begin capture rank1");
+                    launch_sharded_embed_rank(1, 1, stream1);
+                    executor_->forward_rank(1, nullptr, nullptr, 1, 1, qs.state);
+                    launch_final_hc_and_head(
+                        1, executor_->rank_output_bf16(1), 0, hc_dim, hc, hc_lowrank, hidden,
+                        head_logits_host_.as<std::uint16_t>() + head_ranks_[1].vocab_offset, stream1);
+                    cuda_check(cudaStreamEndCapture(stream1, &g1), "end capture rank1");
+
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "instantiate rank0 setDevice");
+                    cuda_check(cudaGraphInstantiate(&qs.decode_graph_exec[0], g0, nullptr, nullptr, 0),
+                               "instantiate rank0 decode graph");
+                    cuda_check(cudaGraphUpload(qs.decode_graph_exec[0], stream),
+                               "upload rank0 decode graph");
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "instantiate rank1 setDevice");
+                    cuda_check(cudaGraphInstantiate(&qs.decode_graph_exec[1], g1, nullptr, nullptr, 0),
+                               "instantiate rank1 decode graph");
+                    cuda_check(cudaGraphUpload(qs.decode_graph_exec[1], stream1),
+                               "upload rank1 decode graph");
+                    (void)cudaGraphDestroy(g0);
+                    (void)cudaGraphDestroy(g1);
+                } catch (...) {
+                    if (g0) (void)cudaGraphDestroy(g0);
+                    if (g1) (void)cudaGraphDestroy(g1);
+                    qs.destroy_graphs();
+                    throw;
+                }
+                // Note: capture already advanced host QSA current_seq_len by +1 for this step.
+                rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");
+                cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "launch rank0 decode graph");
+                rank1_launcher_->wait();
+                return decode_host_logits();
+            }
+
+            rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "replay rank0 setDevice");
+            cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "replay rank0 decode graph");
+            rank1_launcher_->wait();
+            executor_->advance_replayed_state(qs.state, 1);
+            return decode_host_logits();
+        }
+
+        std::vector<float> last_logits;
+        for (std::size_t off = 0; off < tokens.size(); off += static_cast<std::size_t>(chunk)) {
+            const int m = static_cast<int>(std::min<std::size_t>(chunk, tokens.size() - off));
+            if (m > qs.max_seen_m) {
+                qs.destroy_graphs();
+                qs.decode_warmup_done = false;
+                qs.max_seen_m = m;
+            }
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill embed rank0");
+            cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens.data() + off, m * sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream), "h2d tokens rank0");
+            embedding_lookup_sharded_bf16_kernel<<<dim3(32, m), 256, 0, stream>>>(
+                embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+                token_ids_.data_as<const std::int32_t>(),
+                embed_out_.data_as<__nv_bfloat16>(), m, hidden, 0, embed_split_0_);
+            nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m, stream);
+
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice prefill embed rank1");
+            cuda_check(cudaMemcpyAsync(token_ids_1_.data(), tokens.data() + off, m * sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, stream1), "h2d tokens rank1");
+            embedding_lookup_sharded_bf16_kernel<<<dim3(32, m), 256, 0, stream1>>>(
+                embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+                token_ids_1_.data_as<const std::int32_t>(),
+                embed_out_1_.data_as<__nv_bfloat16>(), m, hidden, embed_split_0_, vocab_);
+            nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m, stream1);
+
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill repeat");
+            cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), m, hc, hidden, stream);
+            if (ple_prelude_) {
+                ple_prelude_->set_active_tokens(tokens.data() + off, m);
+            }
+            executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, m, qs.state);
+
+            if (off + static_cast<std::size_t>(m) == tokens.size()) {
+                launch_final_all_ranks(m - 1);
+                last_logits = decode_host_logits();
+            }
+        }
+        return last_logits;
+    }
+
+private:
+    struct HeadRankState {
+        int device = 0;
+        int vocab_offset = 0;
+        int vocab_count = 0;
+        std::optional<cuda::DeviceBufferPool> pool;
+        cuda::DeviceTensor final_norm, final_down, final_up;
+        cuda::LoadedExl3Projection lm_head{};
+        cuda::DeviceTensor final_normed, proj_in, down_out, down_act, up_out_f16, up_out, collapsed, logits,
+            head_had, head_act_i8, head_scales, head_accum, head_ws;
+        std::unique_ptr<cuda::CublasBf16Gemm> gemm;
+        std::unique_ptr<cuda::W8A8Gemm> head_gemm;
+    };
+
+    struct Rank1GraphLauncher {
+        explicit Rank1GraphLauncher(int device) : device_(device) {
+            thread_ = std::thread([this]() {
+                cudaSetDevice(device_);
+                for (;;) {
+                    cudaGraphExec_t exec = nullptr;
+                    cudaStream_t stream = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_req_.wait(lk, [&]() { return stop_ || has_work_; });
+                        if (stop_ && !has_work_) return;
+                        exec = exec_;
+                        stream = stream_;
+                        has_work_ = false;
+                    }
+                    cudaError_t err = cudaGraphLaunch(exec, stream);
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        last_err_ = err;
+                        busy_ = false;
+                    }
+                    cv_done_.notify_one();
+                }
+            });
+        }
+        ~Rank1GraphLauncher() {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+            }
+            cv_req_.notify_all();
+            if (thread_.joinable()) thread_.join();
+        }
+        Rank1GraphLauncher(const Rank1GraphLauncher&) = delete;
+        Rank1GraphLauncher& operator=(const Rank1GraphLauncher&) = delete;
+
+        void launch_async(cudaGraphExec_t exec, cudaStream_t stream) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                exec_ = exec;
+                stream_ = stream;
+                last_err_ = cudaSuccess;
+                has_work_ = true;
+                busy_ = true;
+            }
+            cv_req_.notify_one();
+        }
+        void wait() {
+            cudaError_t err = cudaSuccess;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_done_.wait(lk, [&]() { return !busy_; });
+                err = last_err_;
+            }
+            cuda_check(err, "concurrent rank1 cudaGraphLaunch");
+        }
+
+        int device_ = 1;
+        std::mutex mu_;
+        std::condition_variable cv_req_;
+        std::condition_variable cv_done_;
+        bool stop_ = false;
+        bool has_work_ = false;
+        bool busy_ = false;
+        cudaGraphExec_t exec_ = nullptr;
+        cudaStream_t stream_ = nullptr;
+        cudaError_t last_err_ = cudaSuccess;
+        std::thread thread_;
+    };
+
+    void launch_final_hc_and_head(int rank,
+                                  const void* coda_out_bf16,
+                                  int token_row,
+                                  int hc_dim,
+                                  int hc,
+                                  int hc_lowrank,
+                                  int hidden,
+                                  std::uint16_t* host_dst,
+                                  cudaStream_t stream) {
+        auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
+        cuda_check(cudaSetDevice(hr.device), "final head setDevice");
+        const __nv_bfloat16* streams = static_cast<const __nv_bfloat16*>(coda_out_bf16) +
+                                       static_cast<std::size_t>(token_row) * hc_dim;
+        cuda::grouped_rms_norm_zero_centered_f16w_bf16(
+            streams, hr.final_norm.data(), hr.final_normed.data(), 1, hc_dim, hidden, 1e-6f, stream);
+        hr.gemm->linear(hr.final_normed.data(), hr.final_down.data(), hr.down_act.data(), 1, hc_lowrank, hc_dim, stream);
+        cuda::scale_silu_bf16(hr.down_act.data(), hr.down_act.data(), hc_lowrank, 1.0f / hc, stream);
+        hr.gemm->linear(hr.down_act.data(), hr.final_up.data(), hr.up_out.data(), 1, hc_dim, hc_lowrank, stream);
+        cuda::hc_mix_streams_bf16(
+            hr.up_out.data(), hr.final_normed.data(), hr.collapsed.data(), 1, hc, hidden, stream);
+        if ((hr.vocab_count % 128) == 0 && (hidden % 128) == 0) {
+            cuda::exl3_w8a8_skinny_linear_m1_bf16(
+                hr.collapsed.data(), hr.lm_head.suh.data(), hr.lm_head.svh.data(),
+                hr.lm_head.w8a8_prepared_i8.data_as<const std::int8_t>(),
+                hr.lm_head.w8a8_scale_f32.data_as<const float>(),
+                hr.head_act_i8.data_as<std::int8_t>(), hr.head_scales.data_as<float>(),
+                hr.logits.data(), hr.vocab_count, hidden, stream);
+        } else {
+            cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                hr.collapsed.data(), hr.lm_head.suh.data(),
+                hr.head_act_i8.data_as<std::int8_t>(), hr.head_scales.data_as<float>(),
+                1, hidden, stream);
+            hr.head_gemm->matmul_prepared_raw(
+                hr.head_act_i8.data(),
+                hr.lm_head.w8a8_prepared_i8.data(),
+                hr.head_accum.data(),
+                1, hr.vocab_count, hidden, stream);
+            cuda::exl3_w8a8_dequant_output_transform_bf16(
+                hr.head_accum.data_as<const std::int32_t>(),
+                hr.head_scales.data_as<const float>(),
+                hr.lm_head.w8a8_scale_f32.data_as<const float>(),
+                hr.lm_head.svh.data(),
+                hr.logits.data(),
+                1, hr.vocab_count, stream);
+        }
+        const std::size_t logits_bytes = static_cast<std::size_t>(hr.vocab_count) * sizeof(std::uint16_t);
+        cuda_check(cudaMemcpyAsync(host_dst, hr.logits.data(), logits_bytes, cudaMemcpyDeviceToHost, stream),
+                   "d2h sharded logits");
+    }
+
+    Qwen4LoopedBackendConfig cfg_;
+    ChatWorker worker_;
+    std::shared_ptr<LoopedQwen4Adapter> adapter_;
+    LoopedQwen4LoopConfig loop_config_;
+    std::shared_ptr<CheckpointStore> store_;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
+    std::shared_ptr<PlePeerSync> ple_sync_;
+    std::optional<cuda::DeviceBufferPool> pool_;
+    std::optional<cuda::DeviceBufferPool> pool1_;
+    std::array<HeadRankState, 2> head_ranks_;
+    std::array<std::shared_ptr<runtime::SharedLayerExecutionContext>, 2> shared_exec_ctxs_;
+    cuda::PinnedHostBuffer head_logits_host_;
+    PlePreludeRange* ple_prelude_ = nullptr;
+    int vocab_ = 248320;
+    int embed_split_0_ = 124160;
+    int probe_hc_lowrank_ = 256;
+    int passes_ = 1;
+    std::vector<std::int32_t> eos_;
+    cuda::DeviceTensor embedding_, embedding_1_;
+    cuda::DeviceTensor token_ids_, token_ids_1_, embed_out_, embed_out_1_, hyper_in_, hyper_out_;
+    std::unique_ptr<LoopedQwen4Tp2Executor> executor_;
+    std::unique_ptr<Rank1GraphLauncher> rank1_launcher_;
+};
+
+}  // namespace
+
+std::unique_ptr<IServingBackend> create_qwen4_looped_backend(Qwen4LoopedBackendConfig config) {
+    return std::make_unique<Qwen4LoopedBackend>(std::move(config));
+}
+
+}  // namespace homeengine::server

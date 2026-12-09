@@ -165,6 +165,13 @@ void test_async_reuse() {
                       "enqueue first buffer use");
                 lease.record_use(first_stream);
 
+                // Same-stream work is already ordered and should not need an
+                // event wait before extending the recorded use.
+                lease.wait_for_uses_on(first_stream);
+                check(cudaMemsetAsync(lease.data(), 0x3c, kSmallBytes, first_stream),
+                      "enqueue second buffer use on the same stream");
+                lease.record_use(first_stream);
+
                 // Queue a consumer on a second stream and include its completion too.
                 lease.wait_for_uses_on(dependent_stream);
                 check(cudaMemsetAsync(lease.data(), 0x5b, kSmallBytes, dependent_stream),

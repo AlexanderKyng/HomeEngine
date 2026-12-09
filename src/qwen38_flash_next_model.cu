@@ -339,69 +339,6 @@ void ple_update_conv_state_kernel(const __half* old_state,
     }
 }
 
-struct LoadedExl3Projection {
-    cuda::DeviceTensor suh;
-    cuda::DeviceTensor svh;
-    cuda::DeviceTensor w8a8_prepared_i8;
-    cuda::DeviceTensor w8a8_scale_f32;
-    cuda::Exl3GpuPtrs ptrs;
-};
-
-LoadedExl3Projection load_exl3_projection(const CheckpointStore& store,
-                                          const std::string& base,
-                                          int k,
-                                          int n,
-                                          cuda::DeviceBufferPool& pool) {
-    const std::string mul_key = base + ".mul1";
-    store.validate_tensor(mul_key, safetensors::DType::I32, {});
-    const auto mul = store.load_cpu(mul_key);
-    if (mul.size() != sizeof(std::uint32_t)) throw std::runtime_error("invalid EXL3 mul1 tensor: " + mul_key);
-    std::uint32_t value = 0;
-    std::memcpy(&value, mul.data(), sizeof(value));
-    if (value != cuda::kExl3Mul1Constant) throw std::runtime_error("unsupported EXL3 codebook for " + base);
-    const std::string tkey = base + ".trellis";
-    const auto& ti = store.info(tkey);
-    if (ti.dtype != safetensors::DType::I16 || ti.shape.size() != 3 ||
-        ti.shape[0] != static_cast<std::uint64_t>(k / 16) ||
-        ti.shape[1] != static_cast<std::uint64_t>(n / 16)) {
-        throw std::runtime_error("invalid EXL3 trellis geometry for " + tkey);
-    }
-    const int tile_u16 = static_cast<int>(ti.shape[2]);
-    const int k2 = cuda::exl3_k2_from_tile_width(tile_u16);
-    const std::string skey = base + ".suh";
-    const std::string vkey = base + ".svh";
-    store.validate_tensor(skey, safetensors::DType::F16, {static_cast<std::uint64_t>(k)});
-    store.validate_tensor(vkey, safetensors::DType::F16, {static_cast<std::uint64_t>(n)});
-
-    const auto trellis = store.load_cpu(tkey);
-    if ((trellis.size() % sizeof(std::uint16_t)) != 0) {
-        throw std::runtime_error("invalid EXL3 trellis byte size for " + tkey);
-    }
-    const bool half_bpw = tile_u16 == 56;
-    const int bpw = half_bpw ? 3 : (k2 / 2);
-    std::vector<std::int8_t> prepared_host(static_cast<std::size_t>(n) * k);
-    std::vector<float> scales_host(static_cast<std::size_t>(n));
-    const cpu::Exl3ProjectionView cpu_proj{
-        reinterpret_cast<const std::uint16_t*>(trellis.data()), nullptr, nullptr,
-        k, n, bpw, half_bpw};
-    cpu::exl3_prepare_w8a8_prepared(cpu_proj, prepared_host.data(), scales_host.data());
-
-    LoadedExl3Projection p;
-    p.suh = store.load_device(skey, pool);
-    p.svh = store.load_device(vkey, pool);
-    p.w8a8_prepared_i8 = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::I8, {n, k});
-    p.w8a8_scale_f32 = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::F32, {n});
-    cuda::cuda_check(cudaMemcpy(p.w8a8_prepared_i8.data(), prepared_host.data(),
-                                prepared_host.size(), cudaMemcpyHostToDevice),
-                     "copy prepared INT8 lm_head weights");
-    cuda::cuda_check(cudaMemcpy(p.w8a8_scale_f32.data(), scales_host.data(),
-                                scales_host.size() * sizeof(float), cudaMemcpyHostToDevice),
-                     "copy INT8 lm_head scales");
-    p.ptrs = {nullptr, p.suh.data(), p.svh.data(), k, n, k2};
-    return p;
-}
 
 bool cpu_exl3_compatible(const safetensors::TensorInfo& info) {
     if (info.dtype != safetensors::DType::I16 || info.shape.size() != 3) return false;
@@ -626,6 +563,83 @@ __global__ void bf16_greedy_argmax_kernel(const __nv_bfloat16* logits,
 
 }  // namespace
 
+// External linkage: shared with the Qwen4-MoE looped serving backend.
+cuda::LoadedExl3Projection load_exl3_projection_sliced(const CheckpointStore& store,
+                                                       const std::string& base,
+                                                       int full_k,
+                                                       int full_n,
+                                                       int n_begin,
+                                                       int n_len,
+                                                       cuda::DeviceBufferPool& pool) {
+    const std::string mul_key = base + ".mul1";
+    store.validate_tensor(mul_key, safetensors::DType::I32, {});
+    const auto mul = store.load_cpu(mul_key);
+    if (mul.size() != sizeof(std::uint32_t)) throw std::runtime_error("invalid EXL3 mul1 tensor: " + mul_key);
+    std::uint32_t value = 0;
+    std::memcpy(&value, mul.data(), sizeof(value));
+    if (value != cuda::kExl3Mul1Constant) throw std::runtime_error("unsupported EXL3 codebook for " + base);
+    const std::string tkey = base + ".trellis";
+    const auto& ti = store.info(tkey);
+    if (ti.dtype != safetensors::DType::I16 || ti.shape.size() != 3 ||
+        ti.shape[0] != static_cast<std::uint64_t>(full_k / 16) ||
+        ti.shape[1] != static_cast<std::uint64_t>(full_n / 16)) {
+        throw std::runtime_error("invalid EXL3 trellis geometry for " + tkey);
+    }
+    const int tile_u16 = static_cast<int>(ti.shape[2]);
+    const int k2 = cuda::exl3_k2_from_tile_width(tile_u16);
+    const std::string skey = base + ".suh";
+    const std::string vkey = base + ".svh";
+    store.validate_tensor(skey, safetensors::DType::F16, {static_cast<std::uint64_t>(full_k)});
+    store.validate_tensor(vkey, safetensors::DType::F16, {static_cast<std::uint64_t>(full_n)});
+
+    const auto trellis = store.load_cpu(tkey);
+    if ((trellis.size() % sizeof(std::uint16_t)) != 0) {
+        throw std::runtime_error("invalid EXL3 trellis byte size for " + tkey);
+    }
+    const bool half_bpw = tile_u16 == 56;
+    const int bpw = half_bpw ? 3 : (k2 / 2);
+    std::vector<std::int8_t> prepared_host(static_cast<std::size_t>(n_len) * full_k);
+    std::vector<float> scales_host(static_cast<std::size_t>(n_len));
+    const cpu::Exl3ProjectionView cpu_proj{
+        reinterpret_cast<const std::uint16_t*>(trellis.data()), nullptr, nullptr,
+        full_k, full_n, bpw, half_bpw};
+    const std::pair<int, int> range{n_begin, n_len};
+    cpu::exl3_prepare_w8a8_prepared_sliced(
+        cpu_proj, 0, full_k, std::span<const std::pair<int, int>>(&range, 1),
+        prepared_host.data(), scales_host.data());
+
+    cuda::LoadedExl3Projection p;
+    p.suh = store.load_device(skey, pool);
+    if (n_begin == 0 && n_len == full_n) {
+        p.svh = store.load_device(vkey, pool);
+    } else {
+        p.svh = store.load_device_range(
+            vkey, safetensors::DType::F16, {static_cast<std::int64_t>(n_len)},
+            static_cast<std::uint64_t>(n_begin) * sizeof(std::uint16_t),
+            static_cast<std::size_t>(n_len) * sizeof(std::uint16_t), pool);
+    }
+    p.w8a8_prepared_i8 = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::I8, {n_len, full_k});
+    p.w8a8_scale_f32 = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::F32, {n_len});
+    cuda::cuda_check(cudaMemcpy(p.w8a8_prepared_i8.data(), prepared_host.data(),
+                                prepared_host.size(), cudaMemcpyHostToDevice),
+                     "copy prepared INT8 lm_head weights");
+    cuda::cuda_check(cudaMemcpy(p.w8a8_scale_f32.data(), scales_host.data(),
+                                scales_host.size() * sizeof(float), cudaMemcpyHostToDevice),
+                     "copy INT8 lm_head scales");
+    p.ptrs = {nullptr, p.suh.data(), p.svh.data(), full_k, n_len, k2};
+    return p;
+}
+
+cuda::LoadedExl3Projection load_exl3_projection(const CheckpointStore& store,
+                                          const std::string& base,
+                                          int k,
+                                          int n,
+                                          cuda::DeviceBufferPool& pool) {
+    return load_exl3_projection_sliced(store, base, k, n, 0, n, pool);
+}
+
 struct Qwen38FlashNextTextModel::Impl {
     explicit Impl(const Qwen38FlashNextTextModelConfig& cfg)
         : config(cfg), device(cfg.layers.device_id), shared_gemm(std::make_shared<cuda::CublasBf16Gemm>(device, 0)) {}
@@ -662,7 +676,7 @@ struct Qwen38FlashNextTextModel::Impl {
     cuda::DeviceTensor ple_norm_conv;
     cuda::DeviceTensor ple_conv_weight;
     cuda::DeviceTensor ple_head_bias;
-    LoadedExl3Projection lm_head;
+    cuda::LoadedExl3Projection lm_head;
     cuda::DeviceTensor head_a_had_bf16;
     cuda::DeviceTensor head_act_i8;
     cuda::DeviceTensor head_act_scales_f32;

@@ -209,6 +209,15 @@ std::string string_value(const JsonValue& value, const char* name) {
     throw std::runtime_error(std::string("config.json field must be a string: ") + name);
 }
 
+int int_value_of(const JsonValue& value) {
+    const auto* number = std::get_if<double>(&value.value);
+    if (number == nullptr || std::floor(*number) != *number || *number < 1 ||
+        *number > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("config.json field must be a positive integer");
+    }
+    return static_cast<int>(*number);
+}
+
 int int_value(const JsonValue::Object& fields, std::string_view name) {
     const auto& value = required(fields, name);
     const auto* number = std::get_if<double>(&value.value);
@@ -368,6 +377,17 @@ void expect_bf16_linear(const CheckpointStore& store, const std::string& base, i
     if (store.contains(base + ".trellis") || store.contains(base + ".suh") ||
         store.contains(base + ".svh") || store.contains(base + ".mul1")) {
         throw std::runtime_error("BF16 checkpoint unexpectedly contains EXL3 tensors for " + base);
+    }
+}
+
+// Accepts either an EXL3 projection (mul1/trellis/suh/svh) or a BF16 weight [n, k].
+void validate_exl3_projection_or_bf16(const CheckpointStore& store, const std::string& base, int k, int n,
+                                      bool exl3) {
+    if (exl3) {
+        validate_exl3_projection(store, base, k, n);
+    } else {
+        expect_tensor(store, base + ".weight", safetensors::DType::BF16,
+                      {static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)});
     }
 }
 
@@ -642,6 +662,120 @@ void validate_qwen36_layer_tensors(const CheckpointStore& store,
     (void)SharedInter;
 }
 
+void validate_qwen4_35b_a3b(const CheckpointStore& store, Qwen38CheckpointInfo& info) {
+    const auto H = static_cast<std::uint64_t>(info.hidden_size);
+    const auto V = static_cast<std::uint64_t>(info.vocab_size);
+    const auto HC = static_cast<std::uint64_t>(info.hc_count);
+    const int H_i = info.hidden_size;
+    // lm_head decides the weight format (EXL3 mul1/trellis/suh/svh vs BF16 weight).
+    if (store.contains("lm_head.trellis")) {
+        info.weight_format = Qwen38WeightFormat::Exl3;
+        info.exl3_h128_aligned = true;
+    } else if (store.contains("lm_head.weight")) {
+        info.weight_format = Qwen38WeightFormat::Bf16;
+    } else {
+        throw std::runtime_error("Qwen4-35B-A3B checkpoint has neither BF16 nor EXL3 lm_head");
+    }
+    const bool exl3 = info.weight_format == Qwen38WeightFormat::Exl3;
+    validate_exl3_projection_or_bf16(store, "lm_head", H_i, info.vocab_size, exl3);
+
+    // Token embedding: BF16 weight, or EXL3 ngram-ring codec (trellis + signs).
+    if (store.contains("model.language_model.embed_tokens.weight")) {
+        expect_tensor(store, "model.language_model.embed_tokens.weight", safetensors::DType::BF16, {V, H});
+    } else if (store.contains("model.language_model.embed_tokens.trellis")) {
+        const auto& trellis = store.info("model.language_model.embed_tokens.trellis");
+        const auto& signs = store.info("model.language_model.embed_tokens.signs");
+        const std::uint64_t groups = (H + 255) / 256;  // 256-wide rings, zero-padded
+        if (trellis.dtype != safetensors::DType::I16 || trellis.shape.size() != 2 ||
+            trellis.shape[0] != V || trellis.shape[1] % groups != 0 ||
+            ((trellis.shape[1] / groups - 1) % 16) != 0) {
+            throw std::runtime_error("unexpected EXL3 embedding trellis geometry: model.language_model.embed_tokens.trellis");
+        }
+        if (signs.dtype != safetensors::DType::F16 || signs.shape.size() != 2 ||
+            signs.shape[0] != groups || signs.shape[1] != 256) {
+            throw std::runtime_error("unexpected EXL3 embedding signs geometry: model.language_model.embed_tokens.signs");
+        }
+    } else {
+        throw std::runtime_error("Qwen4-35B-A3B checkpoint has neither BF16 nor EXL3 token embedding");
+    }
+
+    // PLE/Engram lives at 1-based layer 2 -> 0-based index 1 (stays unquantized).
+    expect_float_tensor(store, "model.language_model.layers.1.ple.key_proj.weight", {H * HC, H});
+    expect_float_tensor(store, "model.language_model.layers.1.ple.value_proj.weight", {H, H});
+    expect_float_tensor(store, "model.language_model.hyper_connection_mixer.hc_norm.weight", {H * HC});
+
+    const int kv = info.num_key_value_heads * info.head_dim;       // 512
+    const int q = 2 * info.num_attention_heads * info.head_dim;     // q + output gate
+    const int z = info.linear_num_value_heads * info.linear_value_head_dim;  // 2H
+    const int moe = info.moe_intermediate_size;
+
+    for (int layer = 0; layer < info.num_hidden_layers; ++layer) {
+        const std::string L = "model.language_model.layers." + std::to_string(layer) + ".";
+        // HyperConnections on every text layer (small, stay unquantized).
+        expect_float_tensor(store, L + "attn_hyper_connection.hc_norm.weight", {H * HC});
+        expect_float_tensor(store, L + "mlp_hyper_connection.hc_norm.weight", {H * HC});
+        expect_float_tensor(store, L + "attn_hyper_connection.block_inject_weight.weight", {HC, H * HC});
+        expect_float_tensor(store, L + "mlp_hyper_connection.block_inject_weight.weight", {HC, H * HC});
+        // MoE router stays BF16.
+        expect_float_tensor(store, L + "mlp.gate.weight",
+                            {static_cast<std::uint64_t>(info.num_experts), H});
+        // Shared expert: BF16 or EXL3 per checkpoint format.
+        validate_exl3_projection_or_bf16(store, L + "mlp.shared_expert.gate_proj", H_i, moe, exl3);
+        validate_exl3_projection_or_bf16(store, L + "mlp.shared_expert.up_proj", H_i, moe, exl3);
+        validate_exl3_projection_or_bf16(store, L + "mlp.shared_expert.down_proj", moe, H_i, exl3);
+        expect_float_tensor(store, L + "mlp.shared_expert_gate.weight", {1, H});
+
+        const bool gdn = info.layer_kinds[static_cast<std::size_t>(layer)] == Qwen38CheckpointLayerKind::Gdn;
+        if (gdn) {
+            validate_exl3_projection_or_bf16(store, L + "linear_attn.in_proj_qkv", H_i, 4 * H_i, exl3);
+            validate_exl3_projection_or_bf16(store, L + "linear_attn.in_proj_z", H_i, z, exl3);
+            validate_exl3_projection_or_bf16(store, L + "linear_attn.out_proj", z, H_i, exl3);
+            expect_float_tensor(store, L + "linear_attn.norm.weight",
+                                {static_cast<std::uint64_t>(info.linear_key_head_dim)});
+            expect_float_tensor(store, L + "linear_attn.in_proj_a.weight",
+                                {static_cast<std::uint64_t>(info.linear_num_value_heads), H});
+            expect_float_tensor(store, L + "linear_attn.in_proj_b.weight",
+                                {static_cast<std::uint64_t>(info.linear_num_value_heads), H});
+            expect_float_tensor(store, L + "linear_attn.conv1d.weight",
+                                {static_cast<std::uint64_t>(4 * H_i), 1, 4});
+            expect_float_tensor(store, L + "linear_attn.A_log", {static_cast<std::uint64_t>(info.linear_num_value_heads)});
+            expect_float_tensor(store, L + "linear_attn.dt_bias", {static_cast<std::uint64_t>(info.linear_num_value_heads)});
+        } else {
+            validate_exl3_projection_or_bf16(store, L + "self_attn.q_proj", H_i, q, exl3);
+            validate_exl3_projection_or_bf16(store, L + "self_attn.k_proj", H_i, kv, exl3);
+            validate_exl3_projection_or_bf16(store, L + "self_attn.v_proj", H_i, kv, exl3);
+            validate_exl3_projection_or_bf16(store, L + "self_attn.o_proj", q / 2, H_i, exl3);
+            expect_float_tensor(store, L + "self_attn.q_norm.weight", {static_cast<std::uint64_t>(info.head_dim)});
+            expect_float_tensor(store, L + "self_attn.k_norm.weight", {static_cast<std::uint64_t>(info.head_dim)});
+            expect_float_tensor(store, L + "self_attn.indexer.q_layernorm.weight", {static_cast<std::uint64_t>(info.indexer_head_dim)});
+            expect_float_tensor(store, L + "self_attn.indexer.k_layernorm.weight", {static_cast<std::uint64_t>(info.indexer_head_dim)});
+            if (!store.contains(L + "self_attn.indexer.index_qk_proj.weight") &&
+                !store.contains(L + "self_attn.indexer.index_qk_proj.trellis")) {
+                throw std::runtime_error("missing QSA indexer projection: " + L + "self_attn.indexer.index_qk_proj");
+            }
+        }
+        // Routed experts: EXL3 per-expert projections (sampled), or stacked BF16.
+        if (exl3) {
+            if (layer == 0 || layer == 3) {
+                for (int e = 0; e < 2; ++e) {
+                    const std::string E = L + "mlp.experts." + std::to_string(e) + ".";
+                    validate_exl3_projection(store, E + "gate_proj", H_i, moe);
+                    validate_exl3_projection(store, E + "up_proj", H_i, moe);
+                    validate_exl3_projection(store, E + "down_proj", moe, H_i);
+                }
+            }
+        } else {
+            expect_tensor(store, L + "mlp.experts.gate_up_proj", safetensors::DType::BF16,
+                          {static_cast<std::uint64_t>(info.num_experts), static_cast<std::uint64_t>(2 * moe), H});
+            expect_tensor(store, L + "mlp.experts.down_proj", safetensors::DType::BF16,
+                          {static_cast<std::uint64_t>(info.num_experts), H, static_cast<std::uint64_t>(moe)});
+        }
+    }
+    if (store.contains("model.language_model.layers.40.input_layernorm.weight")) {
+        throw std::runtime_error("Qwen4-35B-A3B checkpoint unexpectedly contains a layer 40 tensor");
+    }
+}
+
 void validate_qwen36_35b_a3b(const CheckpointStore& store, Qwen38CheckpointInfo& info) {
     const auto format = detect_qwen36_weight_format(store);
     info.weight_format = format;
@@ -693,6 +827,9 @@ void parse_and_validate_config(const std::filesystem::path& config_path,
     } else if (model_type == "qwen3_5_moe" && architecture == "Qwen3_5MoeForConditionalGeneration") {
         report.family_detected = true;
         report.info.family = Qwen38ModelFamily::Qwen36_35B_A3B;
+    } else if (model_type == "qwen4_moe" && architecture == "Qwen4MoeForConditionalGeneration") {
+        report.family_detected = true;
+        report.info.family = Qwen38ModelFamily::Qwen4_35B_A3B;
     } else {
         report.status = Qwen38CheckpointStatus::UnsupportedModel;
         throw std::runtime_error("unsupported checkpoint model_type/architecture: " +
@@ -740,6 +877,8 @@ void parse_and_validate_config(const std::filesystem::path& config_path,
             report.info.full_attention_interval != 4 || report.info.rms_norm_eps != 1e-6f) {
             throw std::runtime_error("Qwen3.8-Flash-Next config does not match the supported text architecture");
         }
+    } else if (report.info.family == Qwen38ModelFamily::Qwen4_35B_A3B) {
+        // handled by the dedicated block below
     } else {
         if (const auto it = text.find("model_type"); it != text.end()) {
             if (string_value(it->second, "text_config.model_type") != "qwen3_5_moe_text") {
@@ -764,6 +903,57 @@ void parse_and_validate_config(const std::filesystem::path& config_path,
             report.info.shared_expert_intermediate_size != 512 ||
             optional_bool_value(top, text, "tie_word_embeddings")) {
             throw std::runtime_error("Qwen3.6-35B-A3B config does not match the supported text architecture");
+        }
+        report.info.exl3_h128_aligned = is_qwen36_exl3_h128_aligned(report.info);
+        report.info.tp2_compatible = is_qwen36_tp2_compatible(report.info);
+    }
+
+    if (report.info.family == Qwen38ModelFamily::Qwen4_35B_A3B) {
+        report.info.num_experts = int_value(text, "num_experts");
+        report.info.num_experts_per_tok = int_value(text, "num_experts_per_tok");
+        report.info.moe_intermediate_size = int_value(text, "moe_intermediate_size");
+        report.info.shared_expert_intermediate_size = int_value(text, "shared_expert_intermediate_size");
+        report.info.intermediate_size = report.info.moe_intermediate_size;
+        report.info.has_shared_expert = true;
+        if (string_value(required(text, "model_type"), "text_config.model_type") != "qwen4_moe_text" ||
+            report.info.hidden_size != 2048 || report.info.vocab_size != 248320 ||
+            report.info.num_hidden_layers != 40 || report.info.num_attention_heads != 16 ||
+            report.info.num_key_value_heads != 2 || report.info.head_dim != 256 ||
+            report.info.linear_num_key_heads != 16 || report.info.linear_key_head_dim != 128 ||
+            report.info.linear_num_value_heads != 32 || report.info.linear_value_head_dim != 128 ||
+            report.info.linear_conv_kernel_dim != 4 || report.info.full_attention_interval != 4 ||
+            report.info.rms_norm_eps != 1e-6f || report.info.num_experts != 256 ||
+            report.info.num_experts_per_tok != 8 || report.info.moe_intermediate_size != 512 ||
+            report.info.shared_expert_intermediate_size != 512 ||
+            optional_bool_value(top, text, "tie_word_embeddings")) {
+            throw std::runtime_error("Qwen4-35B-A3B config does not match the supported qwen4_moe text architecture");
+        }
+        report.info.has_hyper_connections = int_value(text, "hc_count") == 4;
+        report.info.hc_count = int_value(text, "hc_count");
+        report.info.hc_lowrank = int_value(text, "hc_lowrank");
+        report.info.max_position_embeddings = int_value(text, "max_position_embeddings");
+        report.info.mtp_num_hidden_layers = int_value(text, "mtp_num_hidden_layers");
+        report.info.indexer_n_heads = int_value(text, "indexer_n_heads");
+        report.info.indexer_head_dim = int_value(text, "indexer_head_dim");
+        report.info.indexer_kv_heads = int_value(text, "indexer_kv_heads");
+        report.info.indexer_compress_ratio = int_value(text, "indexer_compress_ratio");
+        report.info.indexer_budget = int_value(text, "indexer_budget");
+        report.info.ngram_size = int_value(text, "ngram_size");
+        report.info.has_ple = text.find("ple_layer_ids") != text.end();
+        if (report.info.hc_count != 4 || report.info.hc_lowrank != 256 ||
+            report.info.max_position_embeddings != 1048576 || report.info.mtp_num_hidden_layers != 1 ||
+            report.info.indexer_n_heads != 4 || report.info.indexer_head_dim != 128 ||
+            report.info.indexer_kv_heads != 1 || report.info.indexer_compress_ratio != 4 ||
+            report.info.indexer_budget != 2048 || report.info.ngram_size != 3 ||
+            !report.info.has_ple) {
+            throw std::runtime_error("Qwen4-35B-A3B qwen4_moe_text HC/PLE/indexer fields do not match the supported architecture");
+        }
+        report.info.ple_layer_ids.clear();
+        for (const auto& pid : array(required(text, "ple_layer_ids"), "text_config.ple_layer_ids")) {
+            report.info.ple_layer_ids.push_back(int_value_of(pid));
+        }
+        if (report.info.ple_layer_ids != std::vector<int>{2}) {
+            throw std::runtime_error("Qwen4-35B-A3B ple_layer_ids must be [2] (0-based layer 1)");
         }
         report.info.exl3_h128_aligned = is_qwen36_exl3_h128_aligned(report.info);
         report.info.tp2_compatible = is_qwen36_tp2_compatible(report.info);
@@ -1182,6 +1372,8 @@ Qwen38CheckpointInspection probe_qwen38_checkpoint(const std::filesystem::path& 
             validate_dense_27b(store, report.info);
         } else if (report.info.family == Qwen38ModelFamily::Qwen38FlashNext) {
             validate_flash_next(store, report.info);
+        } else if (report.info.family == Qwen38ModelFamily::Qwen4_35B_A3B) {
+            validate_qwen4_35b_a3b(store, report.info);
         } else {
             validate_qwen36_35b_a3b(store, report.info);
         }
@@ -1197,7 +1389,8 @@ Qwen38CheckpointInspection probe_qwen38_checkpoint(const std::filesystem::path& 
     report.status = Qwen38CheckpointStatus::Ready;
     report.schema_valid = true;
     report.loadable = true;
-    report.ready_for_inference = (report.info.family != Qwen38ModelFamily::Qwen36_35B_A3B);
+    report.ready_for_inference = (report.info.family != Qwen38ModelFamily::Qwen36_35B_A3B &&
+                                  report.info.family != Qwen38ModelFamily::Qwen4_35B_A3B);
     return report;
 }
 

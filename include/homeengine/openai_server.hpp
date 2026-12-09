@@ -1,0 +1,110 @@
+#pragma once
+
+// OpenAI-compatible HTTP server for HomeEngine (no external dependencies:
+// hand-rolled HTTP/1.1 over POSIX sockets + the minimal json module).
+//
+// Endpoints:
+//   GET  /healthz                      -> {"status":"ok", ...}
+//   GET  /v1/models                     -> {"object":"list","data":[...]}
+//   POST /v1/chat/completions           -> chat.completion / chat.completion.chunk (SSE)
+//
+// The model is behind IServingBackend; the server owns chat templating requests,
+// sampling (greedy/temperature/top-k/top-p + penalties), stop tokens/strings,
+// streaming, per-conversation sessions, Qwen4 XML <tool_call> parsing into
+// OpenAI tool_calls, think-tag reasoning_content extraction, and JSONL metrics.
+
+#include "homeengine/json.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace homeengine::server {
+
+struct SamplingParams {
+    float temperature = 0.0f;  // <= 0 -> greedy argmax
+    float top_p = 1.0f;
+    int top_k = 0;  // 0 -> disabled
+    int max_tokens = 512;
+    std::vector<std::string> stop_strings;
+    std::vector<std::int32_t> stop_token_ids;
+    std::int64_t seed = -1;  // < 0 -> random device
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+};
+
+// Backend interface implemented by the model (looped Qwen4 TP2 backend, mock, ...).
+class IServingBackend {
+public:
+    struct Session {
+        virtual ~Session() = default;
+    };
+
+    virtual ~IServingBackend() = default;
+
+    [[nodiscard]] virtual std::string model_id() const = 0;
+    [[nodiscard]] virtual std::string backend_name() const = 0;
+    [[nodiscard]] virtual int vocab_size() const = 0;
+    [[nodiscard]] virtual std::vector<std::int32_t> eos_token_ids() const = 0;
+    [[nodiscard]] virtual int context_window() const = 0;
+
+    // Chat template: messages/tools are raw JSON values from the request.
+    [[nodiscard]] virtual std::vector<std::int32_t> apply_chat_template(
+        const json::Value& messages,
+        const json::Value* tools,
+        bool add_generation_prompt,
+        bool enable_thinking,
+        const std::string& reasoning_effort) = 0;
+    [[nodiscard]] virtual std::string decode(const std::vector<std::int32_t>& ids, bool skip_special) = 0;
+
+    [[nodiscard]] virtual std::unique_ptr<Session> create_session() = 0;
+    virtual void destroy_session(Session& session) = 0;
+    // Runs the model on `tokens` appended to the session (prefill chunk or one
+    // decode token) and returns the FP32 logits of the last position.
+    virtual std::vector<float> forward_last_logits(Session& session, const std::vector<std::int32_t>& tokens) = 0;
+};
+
+struct OpenaiServerConfig {
+    int port = 8000;
+    int worker_threads = 8;
+    int max_connections = 64;
+    std::unique_ptr<IServingBackend> backend;
+    std::string metrics_log_path;  // JSONL per-request metrics; empty disables
+    bool enable_thinking_default = true;
+    std::string reasoning_effort_default;  // empty -> template default
+    int default_max_tokens = 512;  // used when the request omits max_tokens/max_completion_tokens
+    std::string extra_model_description;
+};
+
+class OpenaiServer {
+public:
+    explicit OpenaiServer(OpenaiServerConfig config);
+    ~OpenaiServer();
+
+    OpenaiServer(const OpenaiServer&) = delete;
+    OpenaiServer& operator=(const OpenaiServer&) = delete;
+
+    void run();  // blocks until stop()
+    void stop();
+    [[nodiscard]] int port() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Sampling over FP32 logits (host). Exposed for unit tests.
+[[nodiscard]] std::int32_t sample_token(const std::vector<float>& logits,
+                                        const SamplingParams& params,
+                                        const std::vector<int>& token_counts,
+                                        std::uint32_t& rng_state);
+
+// Parses Qwen4 XML <tool_call> blocks from raw assistant text.
+// Returns tool_calls JSON array value; strips the blocks from `raw` (in/out).
+[[nodiscard]] json::Value parse_tool_calls(std::string& raw);
+
+// Splits raw assistant text into (reasoning, content) on think tags.
+[[nodiscard]] std::pair<std::string, std::string> split_reasoning(const std::string& raw);
+
+}  // namespace homeengine::server

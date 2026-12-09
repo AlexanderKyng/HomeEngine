@@ -459,6 +459,36 @@ struct W8A8Gemm::Impl {
         return found->second;
     }
 
+    cublasStatus_t execute_prepared_matmul_raw(const Plan& plan,
+                                             const void* a_ptr,
+                                             const void* prepared_b_ptr,
+                                             void* c_ptr,
+                                             cudaStream_t stream,
+                                             bool* out_used_workspace) {
+        const std::int32_t alpha = 1;
+        const std::int32_t beta = 0;
+        cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
+        bool used_workspace = false;
+        for (const auto& candidate : plan.algorithms) {
+            status = cublasLtMatmul(handle, plan.operation,
+                                    &alpha,
+                                    prepared_b_ptr, plan.a,
+                                    a_ptr, plan.b,
+                                    &beta,
+                                    c_ptr, plan.c,
+                                    c_ptr, plan.d,
+                                    &candidate.algo,
+                                    workspace.data(), workspace_size,
+                                    stream);
+            if (status == CUBLAS_STATUS_SUCCESS) {
+                used_workspace = candidate.workspaceSize > 0;
+                break;
+            }
+        }
+        if (out_used_workspace) *out_used_workspace = used_workspace;
+        return status;
+    }
+
     void execute_prepared_matmul(Plan& plan,
                                  BufferLease& a,
                                  BufferLease& prepared_b,
@@ -471,26 +501,9 @@ struct W8A8Gemm::Impl {
         c.wait_for_uses_on(stream);
         workspace.wait_for_uses_on(stream);
 
-        const std::int32_t alpha = 1;
-        const std::int32_t beta = 0;
-        cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
         bool used_workspace = false;
-        for (const auto& candidate : plan.algorithms) {
-            status = cublasLtMatmul(handle, plan.operation,
-                                    &alpha,
-                                    prepared_b.data(), plan.a,
-                                    a.data(), plan.b,
-                                    &beta,
-                                    c.data(), plan.c,
-                                    c.data(), plan.d,
-                                    &candidate.algo,
-                                    workspace.data(), workspace_size,
-                                    stream);
-            if (status == CUBLAS_STATUS_SUCCESS) {
-                used_workspace = candidate.workspaceSize > 0;
-                break;
-            }
-        }
+        const cublasStatus_t status = execute_prepared_matmul_raw(
+            plan, a.data(), prepared_b.data(), c.data(), stream, &used_workspace);
 
         // Record stream uses once per accessed buffer; on failure quarantine workspace too.
         a.record_use(stream);
@@ -664,6 +677,27 @@ void W8A8Gemm::matmul_prepared(BufferLease& a, BufferLease& prepared_b, BufferLe
     impl_->execute_prepared_matmul(plan, a, prepared_b, c, stream, true, nullptr);
 }
 
+void W8A8Gemm::matmul_prepared_raw(const void* a_i8,
+                                   const void* prepared_b_i8,
+                                   void* c_i32,
+                                   int m,
+                                   int n,
+                                   int k,
+                                   cudaStream_t stream) {
+    if (!impl_) throw std::logic_error("cannot use a moved-from W8A8 GEMM");
+    validate_matmul_dims(m, n, k);
+    if (!a_i8 || !prepared_b_i8 || !c_i32) {
+        throw std::invalid_argument("W8A8Gemm::matmul_prepared_raw requires non-null device pointers");
+    }
+    check_operand_aliasing(a_i8, prepared_b_i8, c_i32, impl_->workspace.data());
+
+    DeviceGuard guard(impl_->device);
+    Plan& plan = impl_->get_or_create_plan(m, n, k);
+    const cublasStatus_t status = impl_->execute_prepared_matmul_raw(
+        plan, a_i8, prepared_b_i8, c_i32, stream, nullptr);
+    check_cublas(status, "cublasLtMatmul(IMMA INT8->INT32)");
+}
+
 void W8A8Gemm::matmul_prepared_dequantized(BufferLease& a,
                                            BufferLease& prepared_b,
                                            BufferLease& c_int32,
@@ -751,6 +785,37 @@ void dequantize_int32_to_bf16(BufferLease& accumulators,
     weight_scales.record_use(stream);
     output.record_use(stream);
     check_cuda(status, "dequantize_int32_to_bf16_kernel");
+}
+
+void dequantize_int32_to_bf16_raw(const std::int32_t* accumulators,
+                                  const float* activation_scales,
+                                  const float* weight_scales,
+                                  void* output_bf16,
+                                  int m,
+                                  int n,
+                                  cudaStream_t stream) {
+    if (m <= 0 || n <= 0) {
+        throw std::invalid_argument("W8A8 dequantization dimensions must be positive");
+    }
+    if (!accumulators || !activation_scales || !weight_scales || !output_bf16) {
+        throw std::invalid_argument("dequantize_int32_to_bf16_raw requires non-null pointers");
+    }
+    if (static_cast<const void*>(accumulators) == output_bf16 ||
+        static_cast<const void*>(accumulators) == static_cast<const void*>(activation_scales) ||
+        static_cast<const void*>(accumulators) == static_cast<const void*>(weight_scales) ||
+        output_bf16 == static_cast<const void*>(activation_scales) ||
+        output_bf16 == static_cast<const void*>(weight_scales) ||
+        activation_scales == weight_scales) {
+        throw std::invalid_argument("W8A8 dequantization pointers must not alias");
+    }
+    constexpr int threads = 256;
+    const dim3 block(threads);
+    const dim3 grid(static_cast<unsigned int>((n + threads - 1) / threads),
+                    static_cast<unsigned int>(m));
+    dequantize_int32_to_bf16_kernel<<<grid, block, 0, stream>>>(
+        accumulators, activation_scales, weight_scales,
+        static_cast<__nv_bfloat16*>(output_bf16), n);
+    check_cuda(cudaGetLastError(), "dequantize_int32_to_bf16_kernel");
 }
 
 }  // namespace homeengine::cuda

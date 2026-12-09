@@ -1,0 +1,104 @@
+#pragma once
+
+// Two-rank NVLink execution of the native looped Qwen4-35B-A3B schedule.
+//
+// The validated Qwen38FlashNext layer runtime is single-device (it rejects
+// tp_size != 1), so the 2-rank executor partitions the layer ranges across the
+// two GPUs instead of sharding tensors inside each layer: rank 0 owns layers
+// [0, split_layer), rank 1 owns [split_layer, num_layers), with split_layer
+// snapped to a core-segment boundary so no range ever straddles the split.
+//
+// Each rank runs a full LoopedQwen4Executor over the whole schedule (prelude,
+// T core passes, coda). Ranges owned by the other rank are replaced by a
+// RemoteLoopRange proxy: the rank pushes its hyper workspace to the owner over
+// NVLink (cudaMemcpyPeerAsync), the owner computes locally and pushes the result
+// back. Adapter bridges (workspace entry / cross-pass mixers / LoopCD) are
+// tiny and replicated: they run redundantly on both ranks over bit-identical
+// P2P copies, so no collective is ever applied to the replicated workspace
+// (an all-reduce there would double-count). Cross-rank transfers are exact
+// copies, so per-rank results stay bit-identical to the single-rank executor.
+//
+// Per-pass GDN/QSA states live only on the rank owning the corresponding layers
+// (each rank's executor registers its own HUAM pass-state blocks); remote ranges
+// hold dummy state ids with zero accounted bytes.
+//
+// `split_layer` must lie in [core_start, core_end]; it is snapped to the nearest
+// mixer-segment boundary. With the alesha-v3 geometry (core [12,28), mixers at
+// 15/19/23/27) the default split 20 snaps to 19: rank 0 runs 19 layers, rank 1
+// runs 21, which roughly halves per-GPU weight residency versus single-GPU.
+
+#include "homeengine/looped_qwen4_executor.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <memory>
+
+namespace homeengine::cuda {
+class NvlinkAllReduceBf16;
+}
+
+namespace homeengine::looped {
+
+struct LoopedQwen4Tp2Config {
+    LoopedQwen4LoopConfig loop;
+    int requested_passes = 0;  // 0 -> loop.num_passes; clamped to max_trained_passes
+    double loop_cd_omega_override = -1.0;  // < 0 -> use adapter loop_cd_omega
+    std::array<int, 2> devices{0, 1};
+    int split_layer = 20;   // snapped to the nearest core-segment boundary in [core_start, core_end]
+    int max_tokens = 2048;  // rendezvous buffer capacity; must cover batch*seq per forward
+    bool tensor_parallel = false;  // true -> both ranks own all layers (sharded TP=2 over NVLink)
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
+    // Builds the OWNED (local) range for one rank: (rank, start, count) -> range.
+    // Only invoked for ranges assigned to that rank.
+    std::function<std::unique_ptr<ILoopRange>(int rank, int start, int count)> range_factory;
+};
+
+class LoopedQwen4Tp2Executor {
+public:
+    struct State {
+        LoopedSequenceState rank[2];
+    };
+
+    LoopedQwen4Tp2Executor(LoopedQwen4Tp2Config config, std::shared_ptr<LoopedQwen4Adapter> adapter);
+    ~LoopedQwen4Tp2Executor();
+
+    LoopedQwen4Tp2Executor(const LoopedQwen4Tp2Executor&) = delete;
+    LoopedQwen4Tp2Executor& operator=(const LoopedQwen4Tp2Executor&) = delete;
+
+    [[nodiscard]] State create_state(int batch_size);
+    void destroy_state(State& state);
+    void reset_state(State& state);
+
+    // One looped forward. `input_bf16`/`output_bf16` live on devices[0]; the
+    // input is replicated to rank 1 and the final (coda) output is gathered
+    // back to devices[0]. Work is enqueued on the internal per-rank streams;
+    // the caller synchronizes via stream(0) or cudaDeviceSynchronize.
+    void forward(const void* input_bf16,
+                 void* output_bf16,
+                 int batch_size,
+                 int seq_len,
+                 State& state);
+    void forward_rank(int rank,
+                      const void* input_bf16,
+                      void* output_bf16,
+                      int batch_size,
+                      int seq_len,
+                      State& state);
+    void advance_replayed_state(State& state, int delta = 1);
+
+    [[nodiscard]] cudaStream_t stream(int rank) const noexcept;
+    [[nodiscard]] const void* rank_output_bf16(int rank) const noexcept;
+    [[nodiscard]] const LoopedQwen4Schedule& schedule() const noexcept;
+    [[nodiscard]] int effective_passes() const noexcept;
+    [[nodiscard]] int split_layer() const noexcept;  // after snapping
+    [[nodiscard]] std::size_t accounted_state_bytes(const State& state) const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace homeengine::looped

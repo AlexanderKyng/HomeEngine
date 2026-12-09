@@ -1,0 +1,117 @@
+#pragma once
+
+// Native looped forward executor: prelude once, core T times with per-pass state
+// slots and adapter bridges, optional LoopCD, coda once. Backbone weights are shared
+// by reference across passes; only the per-pass recurrent/KV state is duplicated.
+
+#include "homeengine/looped_qwen4.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace homeengine::looped {
+
+// One contiguous layer range with its own persistent per-sequence state.
+// Implementations wrap Qwen38FlashNextMultiLayer (or a mock in tests).
+class ILoopRange {
+public:
+    virtual ~ILoopRange() = default;
+    [[nodiscard]] virtual int start_layer() const = 0;
+    [[nodiscard]] virtual int layer_count() const = 0;
+    // Creates a per-sequence persistent state (GDN recurrent/conv state, QSA KV and
+    // indexer cache owned by this range); returns a state id >= 0.
+    [[nodiscard]] virtual int create_state(int batch_size) = 0;
+    virtual void destroy_state(int state_id) = 0;
+    virtual void reset_state(int state_id, cudaStream_t stream) = 0;
+    // Persistent state bytes for HUAM accounting.
+    [[nodiscard]] virtual std::size_t state_bytes(int state_id) const = 0;
+    // input/output: [batch, seq, hc_count * hidden_size] BF16 device buffers.
+    virtual void forward(int state_id,
+                         const void* input_hyper_bf16,
+                         void* output_hyper_bf16,
+                         int batch_size,
+                         int seq_len,
+                         cudaStream_t stream) = 0;
+    virtual void advance_replayed_state(int /*state_id*/, int /*delta*/) {}
+};
+
+struct LoopedQwen4ExecutorConfig {
+    LoopedQwen4LoopConfig loop;
+    int requested_passes = 0;  // 0 -> loop.num_passes; clamped to max_trained_passes
+    double loop_cd_omega_override = -1.0;  // < 0 -> use adapter loop_cd_omega
+    int device_id = 0;
+    // Builds a range covering [start, start+count). Required.
+    std::function<std::unique_ptr<ILoopRange>(int start, int count)> range_factory;
+};
+
+// Per-sequence looped state: prelude/coda states plus one state set per core pass,
+// each registered as its own HUAM logical block (no aliasing between passes).
+struct LoopedSequenceState {
+    int prelude_state = -1;
+    int coda_state = -1;
+    std::vector<std::vector<int>> pass_core_states;  // [pass][segment]
+    std::uint64_t huam_sequence_id = 0;
+    bool huam_registered = false;
+};
+
+class LoopedQwen4Executor {
+public:
+    explicit LoopedQwen4Executor(LoopedQwen4ExecutorConfig config,
+                                 std::shared_ptr<LoopedQwen4Adapter> adapter);
+    ~LoopedQwen4Executor();
+
+    LoopedQwen4Executor(const LoopedQwen4Executor&) = delete;
+    LoopedQwen4Executor& operator=(const LoopedQwen4Executor&) = delete;
+
+    [[nodiscard]] const LoopedQwen4Schedule& schedule() const noexcept { return schedule_; }
+    [[nodiscard]] const LoopedQwen4LoopConfig& loop_config() const noexcept { return config_.loop; }
+    [[nodiscard]] int core_segment_count() const noexcept { return static_cast<int>(core_segments_.size()); }
+    // Absolute layer id at the start of each core segment.
+    [[nodiscard]] int core_segment_start(int segment) const noexcept;
+    // Mixer slot applied before `segment` (or -1 when the segment starts with a
+    // non-mixer layer).
+    [[nodiscard]] int segment_mixer_slot(int segment) const noexcept;
+
+    [[nodiscard]] LoopedSequenceState create_state(int batch_size);
+    void destroy_state(LoopedSequenceState& state);
+    void reset_state(LoopedSequenceState& state, cudaStream_t stream);
+
+    // One looped forward: input -> output, both [batch, seq, hc*hidden] BF16.
+    void forward(const void* input_hyper_bf16,
+                 void* output_hyper_bf16,
+                 int batch_size,
+                 int seq_len,
+                 LoopedSequenceState& state,
+                 cudaStream_t stream);
+    void advance_replayed_state(LoopedSequenceState& state, int delta = 1);
+
+    // HUAM registry of per-pass state ownership for all live sequences.
+    [[nodiscard]] const LoopedPassStateRegistry& registry() const noexcept { return *registry_; }
+    [[nodiscard]] std::size_t accounted_state_bytes(const LoopedSequenceState& state) const noexcept;
+
+private:
+    LoopedQwen4ExecutorConfig config_;
+    std::shared_ptr<LoopedQwen4Adapter> adapter_;
+    LoopedQwen4Schedule schedule_;
+    std::unique_ptr<ILoopRange> prelude_;
+    std::vector<std::unique_ptr<ILoopRange>> core_segments_;
+    std::unique_ptr<ILoopRange> coda_;
+    std::unique_ptr<kernels::LoopedQwen4DeviceWeights> device_weights_;
+    std::unique_ptr<kernels::KernelWorkspace> kernel_ws_;
+    std::unique_ptr<LoopedPassStateRegistry> registry_;
+    std::uint64_t next_sequence_id_ = 1;
+    // Scratch device buffers for the widened workspace (grown on demand).
+    void* scratch_anchor_ = nullptr;
+    void* scratch_m_prev_ = nullptr;
+    void* scratch_m0_ = nullptr;
+    void* scratch_x_ = nullptr;
+    void* scratch_x2_ = nullptr;
+    std::size_t scratch_capacity_tokens_ = 0;
+    void ensure_scratch(int batch_size, int seq_len);
+};
+
+}  // namespace homeengine::looped

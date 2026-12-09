@@ -197,7 +197,9 @@ void BufferLease::wait_for_uses_on(cudaStream_t stream) {
     std::lock_guard lock(state_->mutex);
     auto& block = state_->blocks[index_];
     for (const auto& use : block.stream_uses) {
-        if (use.recorded) {
+        // A stream is already ordered with itself. Waiting on its own most
+        // recently recorded event adds host overhead without adding a dependency.
+        if (use.recorded && use.stream != stream) {
             check_cuda(cudaStreamWaitEvent(stream, use.completion, 0),
                        "cudaStreamWaitEvent(buffer use)");
         }
@@ -225,7 +227,22 @@ DeviceBufferPool::DeviceBufferPool(int device, const std::vector<std::size_t>& c
             throw std::overflow_error("CUDA buffer pool capacity sum overflows size_t");
         }
         void* pointer = nullptr;
-        check_cuda(cudaMalloc(&pointer, capacity), "cudaMalloc(pool buffer)");
+        const cudaError_t status = cudaMalloc(&pointer, capacity);
+        if (status != cudaSuccess) {
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            const cudaError_t info_status = cudaMemGetInfo(&free_bytes, &total_bytes);
+            std::ostringstream message;
+            message << "cudaMalloc(pool buffer) failed: requested=" << capacity
+                    << " bytes, pool_reserved=" << state_->total_bytes
+                    << " bytes, device=" << device;
+            if (info_status == cudaSuccess) {
+                message << ", device_free=" << free_bytes << " bytes, device_total="
+                        << total_bytes << " bytes";
+            }
+            message << ": " << cudaGetErrorString(status);
+            throw std::runtime_error(message.str());
+        }
         state_->blocks.push_back({pointer, capacity, false, false, {}});
         state_->total_bytes += capacity;
     }

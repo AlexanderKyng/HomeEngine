@@ -1,4 +1,5 @@
 #include "homeengine/ops.hpp"
+#include "homeengine/activation_quantization.hpp"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -6,6 +7,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -69,6 +72,100 @@ __device__ __forceinline__ float load_logit_f32(const __nv_bfloat16* p, std::siz
 
 __device__ __forceinline__ float load_logit_f32(const float* p, std::size_t idx) {
     return p[idx];
+}
+
+__global__ __launch_bounds__(512)
+void grouped_rms_norm_zero_centered_4grp_f16w_quant_i8_kernel(
+    const __nv_bfloat16* __restrict__ in,
+    const __half* __restrict__ weight_f16,
+    __nv_bfloat16* __restrict__ norm_out,
+    signed char* __restrict__ act_i8,
+    float* __restrict__ act_scales,
+    int group_size,
+    float eps) {
+    constexpr int kMaxPairs = 16;  // covers group_size <= 4096 with 128 threads/group
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int grp = tid >> 7;
+    const int gtid = tid & 127;
+    const int num_pairs = group_size >> 1;
+
+    const std::size_t w_base = static_cast<std::size_t>(grp) * group_size;
+    const std::size_t row_base = static_cast<std::size_t>(row) * 4 * group_size + w_base;
+    const auto* in2 = reinterpret_cast<const __nv_bfloat162*>(in + row_base);
+    const auto* w2 = reinterpret_cast<const __half2*>(weight_f16 + w_base);
+    auto* norm_out2 = reinterpret_cast<__nv_bfloat162*>(norm_out + row_base);
+
+    float2 vals[kMaxPairs];
+    float sum_sq = 0.0f;
+    int count = 0;
+    for (int idx = gtid; idx < num_pairs && count < kMaxPairs; idx += 128, ++count) {
+        const float2 f = __bfloat1622float2(in2[idx]);
+        vals[count] = f;
+        sum_sq = fmaf(f.x, f.x, sum_sq);
+        sum_sq = fmaf(f.y, f.y, sum_sq);
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, off);
+    }
+    __shared__ float grp_warp_sums[4][4];
+    __shared__ float grp_inv_rms[4];
+    const int g_warp = gtid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) grp_warp_sums[grp][g_warp] = sum_sq;
+    __syncthreads();
+    if (gtid == 0) {
+        const float tot = grp_warp_sums[grp][0] + grp_warp_sums[grp][1] +
+                          grp_warp_sums[grp][2] + grp_warp_sums[grp][3];
+        grp_inv_rms[grp] = rsqrtf(tot / static_cast<float>(group_size) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = grp_inv_rms[grp];
+    float local_max = 0.0f;
+    for (int it = 0, idx = gtid; it < count; ++it, idx += 128) {
+        const float2 w = __half22float2(w2[idx]);
+        const __nv_bfloat162 nb = __floats2bfloat162_rn(
+            (vals[it].x * inv_rms) * (1.0f + w.x),
+            (vals[it].y * inv_rms) * (1.0f + w.y));
+        norm_out2[idx] = nb;
+        const float2 nf = __bfloat1622float2(nb);
+        vals[it] = nf;
+        local_max = fmaxf(local_max, fmaxf(fabsf(nf.x), fabsf(nf.y)));
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, off));
+    }
+    __shared__ float warp_maxima[16];
+    __shared__ float inv_row_scale;
+    const int warp_id = tid >> 5;
+    if (lane == 0) warp_maxima[warp_id] = local_max;
+    __syncthreads();
+    if (tid < 32) {
+        float m_val = (tid < 16) ? warp_maxima[tid] : 0.0f;
+        for (int off = 8; off > 0; off >>= 1) {
+            m_val = fmaxf(m_val, __shfl_down_sync(0xffffffffu, m_val, off));
+        }
+        if (tid == 0) {
+            const float scale = (m_val > 0.0f) ? (m_val / 127.0f) : 1.0f;
+            act_scales[row] = scale;
+            inv_row_scale = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+
+    const float inv_s = inv_row_scale;
+    auto* out2 = reinterpret_cast<std::uint16_t*>(act_i8 + row_base);
+    for (int it = 0, idx = gtid; it < count; ++it, idx += 128) {
+        const int q0 = max(-127, min(127, __float2int_rn(vals[it].x * inv_s)));
+        const int q1 = max(-127, min(127, __float2int_rn(vals[it].y * inv_s)));
+        const std::uint16_t packed =
+            static_cast<std::uint16_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q0))) |
+            (static_cast<std::uint16_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q1))) << 8);
+        out2[idx] = packed;
+    }
 }
 
 template <typename WeightT>
@@ -205,6 +302,123 @@ void hc_mix_streams_bf16_kernel(const __nv_bfloat16* __restrict__ up_logits,
     }
     x_mixed[static_cast<std::size_t>(row) * hidden_size + col] =
         __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+}
+
+__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256)
+void hc_dequant_down_inject_bf16_kernel(const std::int32_t* __restrict__ accum_i32,
+                                        const float* __restrict__ act_scales_f32,
+                                        const float* __restrict__ w_scales_f32,
+                                        __nv_bfloat16* __restrict__ down_act_bf16,
+                                        __nv_bfloat16* __restrict__ inject_bf16,
+                                        int hc_lowrank,
+                                        int hc_count,
+                                        int n_pad) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= hc_lowrank + hc_count) return;
+    const float raw = __int2float_rn(accum_i32[static_cast<std::size_t>(row) * n_pad + col]) *
+                      act_scales_f32[row] * w_scales_f32[col];
+    const float v = __bfloat162float(__float2bfloat16_rn(raw));
+    const float x = v / static_cast<float>(hc_count);
+    if (col < hc_lowrank) {
+        down_act_bf16[static_cast<std::size_t>(row) * hc_lowrank + col] =
+            __float2bfloat16_rn(x / (1.0f + expf(-x)));
+    } else {
+        inject_bf16[static_cast<std::size_t>(row) * hc_count + (col - hc_lowrank)] =
+            __float2bfloat16_rn(2.0f / (1.0f + expf(-x)));
+    }
+}
+
+__global__ __launch_bounds__(256)
+void hc_dequant_mix_streams_bf16_kernel(const std::int32_t* __restrict__ accum_i32,
+                                        const float* __restrict__ act_scales_f32,
+                                        const float* __restrict__ w_scales_f32,
+                                        const __nv_bfloat16* __restrict__ norm_h,
+                                        __nv_bfloat16* __restrict__ x_mixed,
+                                        int m,
+                                        int hc_count,
+                                        int hidden_size) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= m || col >= hidden_size) return;
+    const int hc_dim = hc_count * hidden_size;
+    const std::size_t base = static_cast<std::size_t>(row) * hc_dim;
+    const float act_scale = act_scales_f32[row];
+    float acc = 0.0f;
+    for (int s = 0; s < hc_count; ++s) {
+        const std::size_t w_idx = static_cast<std::size_t>(s) * hidden_size + col;
+        const std::size_t idx = base + w_idx;
+        const float u = __bfloat162float(__float2bfloat16_rn(
+            __int2float_rn(accum_i32[idx]) * act_scale * w_scales_f32[w_idx]));
+        const __nv_bfloat16 mix_w = __float2bfloat16_rn(1.0f / (1.0f + expf(-u)));
+        const __nv_bfloat16 prod = __float2bfloat16_rn(__bfloat162float(mix_w) * __bfloat162float(norm_h[idx]));
+        acc += __bfloat162float(prod);
+    }
+    x_mixed[static_cast<std::size_t>(row) * hidden_size + col] =
+        __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+}
+
+__global__ __launch_bounds__(320)
+void hc_dequant_mix_streams_bf16_vec8_kernel(const std::int32_t* __restrict__ accum_i32,
+                                             const float* __restrict__ act_scales_f32,
+                                             const float* __restrict__ w_scales_f32,
+                                             const __nv_bfloat16* __restrict__ norm_h,
+                                             __nv_bfloat16* __restrict__ x_mixed,
+                                             int m,
+                                             int hc_count,
+                                             int hidden_size) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int col8 = static_cast<int>(threadIdx.x);
+    const int stride_v8 = hidden_size >> 3;
+    if (row >= m || col8 >= stride_v8) return;
+
+    const float act_scale = act_scales_f32[row];
+    const auto* accum4 = reinterpret_cast<const int4*>(accum_i32);
+    const auto* w4 = reinterpret_cast<const float4*>(w_scales_f32);
+    const auto* nh8 = reinterpret_cast<const uint4*>(norm_h);
+    const std::size_t col_v4_0 = static_cast<std::size_t>(col8) << 1;
+    const std::size_t stride_v4 = static_cast<std::size_t>(hidden_size) >> 2;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < hc_count; ++s) {
+        const std::size_t row_s = static_cast<std::size_t>(row) * hc_count + s;
+        const std::size_t s_v4 = row_s * stride_v4 + col_v4_0;
+        const std::size_t w_v4 = static_cast<std::size_t>(s) * stride_v4 + col_v4_0;
+        const int4 a0 = accum4[s_v4 + 0];
+        const int4 a1 = accum4[s_v4 + 1];
+        const float4 ws0 = w4[w_v4 + 0];
+        const float4 ws1 = w4[w_v4 + 1];
+        const uint4 nh = nh8[row_s * stride_v8 + col8];
+        const auto* nh2 = reinterpret_cast<const __nv_bfloat162*>(&nh);
+
+        auto step4 = [&](const int4& a, const float4& ws, const __nv_bfloat162* n2, float* dst) {
+            const float2 nf0 = __bfloat1622float2(n2[0]);
+            const float2 nf1 = __bfloat1622float2(n2[1]);
+            auto one = [&](int ai, float wi, float nhi) -> float {
+                const float u = __bfloat162float(
+                    __float2bfloat16_rn(__int2float_rn(ai) * act_scale * wi));
+                const __nv_bfloat16 mw = __float2bfloat16_rn(1.0f / (1.0f + expf(-u)));
+                const __nv_bfloat16 prod = __float2bfloat16_rn(__bfloat162float(mw) * nhi);
+                return __bfloat162float(prod);
+            };
+            dst[0] += one(a.x, ws.x, nf0.x);
+            dst[1] += one(a.y, ws.y, nf0.y);
+            dst[2] += one(a.z, ws.z, nf1.x);
+            dst[3] += one(a.w, ws.w, nf1.y);
+        };
+        step4(a0, ws0, &nh2[0], &acc[0]);
+        step4(a1, ws1, &nh2[2], &acc[4]);
+    }
+
+    const float denom = static_cast<float>(hc_count);
+    uint4 out_v8;
+    auto* out2 = reinterpret_cast<__nv_bfloat162*>(&out_v8);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out2[j] = __floats2bfloat162_rn(acc[2 * j] / denom, acc[2 * j + 1] / denom);
+    }
+    reinterpret_cast<uint4*>(x_mixed)[static_cast<std::size_t>(row) * stride_v8 + col8] = out_v8;
 }
 
 __global__ __launch_bounds__(256)
@@ -382,6 +596,93 @@ void moe_router_topk_softmax_kernel(const LogitT* __restrict__ logits,
     }
 }
 
+template <typename LogitT>
+__global__ __launch_bounds__(32)
+void moe_router_topk_softmax_256_m1_kernel(const LogitT* __restrict__ logits,
+                                           std::int32_t* __restrict__ topk_ids,
+                                           float* __restrict__ topk_weights_f32,
+                                           __nv_bfloat16* __restrict__ topk_weights_bf16,
+                                           int topk,
+                                           bool norm_topk_prob) {
+    const int lane = static_cast<int>(threadIdx.x);
+    float vals[8];
+    float local_max = -1e38f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float v = load_logit_f32(logits, static_cast<std::size_t>(lane + i * 32));
+        vals[i] = v;
+        local_max = fmaxf(local_max, v);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float e = expf(vals[i] - local_max);
+        vals[i] = e;
+        local_sum += e;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+    const float inv_sum_exp = 1.0f / local_sum;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i] *= inv_sum_exp;
+    }
+
+    float picked_v[16];
+    int picked_i[16];
+    float sum_top = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        float best_v = -1.0f;
+        int best_i = 256;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = vals[i];
+            const int idx = lane + i * 32;
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((lane + i * 32) == best_i) {
+                vals[i] = -1.0f;
+            }
+        }
+        if (lane == 0) {
+            picked_v[k] = best_v;
+            picked_i[k] = best_i;
+            sum_top += best_v;
+        }
+    }
+
+    if (lane == 0) {
+        const float inv_sum = (norm_topk_prob && sum_top > 0.0f) ? (1.0f / sum_top) : 1.0f;
+        for (int k = 0; k < topk; ++k) {
+            const __nv_bfloat16 w_bf16 = __float2bfloat16_rn(picked_v[k] * inv_sum);
+            topk_ids[k] = picked_i[k];
+            topk_weights_bf16[k] = w_bf16;
+            topk_weights_f32[k] = __bfloat162float(w_bf16);
+        }
+    }
+}
+
 __global__ __launch_bounds__(256)
 void combine_moe_outputs_bf16_kernel(const __nv_bfloat16* __restrict__ routed_gpu,
                                      const __nv_bfloat16* __restrict__ routed_cpu,
@@ -435,6 +736,104 @@ void f16_to_bf16_kernel(const __half* __restrict__ in, __nv_bfloat16* __restrict
     out[idx] = __float2bfloat16_rn(__half2float(in[idx]));
 }
 
+template <typename OutT>
+__global__ __launch_bounds__(256)
+void bf16_gemv_n1_kernel(const __nv_bfloat16* __restrict__ a,
+                         const __nv_bfloat16* __restrict__ w,
+                         OutT* __restrict__ out,
+                         int k) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const __nv_bfloat16* row_ptr = a + static_cast<std::size_t>(row) * k;
+    float sum = 0.0f;
+    if ((k & 1) == 0) {
+        const int k2 = k >> 1;
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(row_ptr);
+        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(w);
+        for (int i = tid; i < k2; i += 256) {
+            const float2 af = __bfloat1622float2(a2[i]);
+            const float2 wf = __bfloat1622float2(w2[i]);
+            sum = fmaf(af.x, wf.x, sum);
+            sum = fmaf(af.y, wf.y, sum);
+        }
+    } else {
+        for (int i = tid; i < k; i += 256) {
+            sum = fmaf(__bfloat162float(row_ptr[i]), __bfloat162float(w[i]), sum);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    }
+    __shared__ float warp_sums[8];
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    if (lane_id == 0) warp_sums[warp_id] = sum;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane_id < 8) ? warp_sums[lane_id] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane_id == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                out[row] = total;
+            } else {
+                out[row] = __float2bfloat16_rn(total);
+            }
+        }
+    }
+}
+
+template <typename OutT>
+__global__ __launch_bounds__(256)
+void bf16_gemv_small_n_m1_kernel(const __nv_bfloat16* __restrict__ a,
+                                 const __nv_bfloat16* __restrict__ w_nk,
+                                 OutT* __restrict__ out,
+                                 int n,
+                                 int k) {
+    const int col = static_cast<int>(blockIdx.x);
+    if (col >= n) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int k8 = k >> 3;
+    const auto* a8 = reinterpret_cast<const uint4*>(a);
+    const auto* w8 = reinterpret_cast<const uint4*>(w_nk + static_cast<std::size_t>(col) * k);
+    float sum = 0.0f;
+    for (int i = tid; i < k8; i += 256) {
+        const uint4 av = a8[i];
+        const uint4 wv = __ldg(&w8[i]);
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 af = __bfloat1622float2(a2[j]);
+            const float2 wf = __bfloat1622float2(w2[j]);
+            sum = fmaf(af.x, wf.x, sum);
+            sum = fmaf(af.y, wf.y, sum);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    }
+    __shared__ float warp_sums[8];
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    if (lane_id == 0) warp_sums[warp_id] = sum;
+    __syncthreads();
+    if (warp_id == 0) {
+        float total = (lane_id < 8) ? warp_sums[lane_id] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane_id == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                out[col] = total;
+            } else {
+                out[col] = __float2bfloat16_rn(total);
+            }
+        }
+    }
+}
+
 void run_cublaslt_gemm(cublasLtHandle_t handle,
                        void* workspace,
                        std::size_t workspace_size,
@@ -453,6 +852,46 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
         throw std::invalid_argument("CublasBf16Gemm dimensions must be positive");
     }
     DeviceGuard guard(device);
+    if (m == 1 && n <= 256 && (k & 7) == 0 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
+        if (out_type == CUDA_R_16BF) {
+            bf16_gemv_small_n_m1_kernel<__nv_bfloat16><<<n, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<__nv_bfloat16*>(out_ptr),
+                n, k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_m1_kernel(bf16)");
+            return;
+        }
+        if (out_type == CUDA_R_32F) {
+            bf16_gemv_small_n_m1_kernel<float><<<n, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<float*>(out_ptr),
+                n, k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_m1_kernel(f32)");
+            return;
+        }
+    }
+    if (n == 1 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
+        if (out_type == CUDA_R_16BF) {
+            bf16_gemv_n1_kernel<__nv_bfloat16><<<m, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<__nv_bfloat16*>(out_ptr),
+                k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_n1_kernel(bf16)");
+            return;
+        }
+        if (out_type == CUDA_R_32F) {
+            bf16_gemv_n1_kernel<float><<<m, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr),
+                static_cast<float*>(out_ptr),
+                k);
+            cuda_check(cudaGetLastError(), "bf16_gemv_n1_kernel(f32)");
+            return;
+        }
+    }
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t w_desc = nullptr;
@@ -494,11 +933,18 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
 
         const float alpha = 1.0f;
         const float beta = 0.0f;
-        check_cublas(cublasLtMatmul(handle, op_desc, &alpha, w_nk_ptr, w_desc,
-                                    a_ptr, a_desc, &beta, out_ptr, out_desc,
-                                    out_ptr, out_desc, &heuristic.algo,
-                                    workspace, workspace_size, stream),
-                     "cublasLtMatmul");
+        const cublasStatus_t matmul_status = cublasLtMatmul(
+            handle, op_desc, &alpha, w_nk_ptr, w_desc,
+            a_ptr, a_desc, &beta, out_ptr, out_desc,
+            out_ptr, out_desc, &heuristic.algo,
+            workspace, workspace_size, stream);
+        if (matmul_status != CUBLAS_STATUS_SUCCESS) {
+            std::ostringstream msg;
+            msg << "cublasLtMatmul(m=" << m << ",n=" << n << ",k=" << k
+                << ",at=" << static_cast<int>(a_type) << ",wt=" << static_cast<int>(w_type)
+                << ",ot=" << static_cast<int>(out_type) << ")";
+            check_cublas(matmul_status, msg.str().c_str());
+        }
 
         cublasLtMatmulPreferenceDestroy(pref);
         cublasLtMatrixLayoutDestroy(out_desc);
@@ -598,6 +1044,19 @@ void CublasBf16Gemm::linear_f16_to_f32(const void* a_f16,
                       CUDA_R_16F, CUDA_R_16F, CUDA_R_32F, stream);
 }
 
+void CublasBf16Gemm::linear_to_f32(const void* a_bf16,
+                                   const void* w_nk_bf16,
+                                   float* out_f32,
+                                   int m,
+                                   int n,
+                                   int k,
+                                   cudaStream_t stream) {
+    if (!impl_) throw std::logic_error("moved-from CublasBf16Gemm");
+    run_cublaslt_gemm(impl_->handle, impl_->workspace, impl_->workspace_size, impl_->device,
+                      a_bf16, w_nk_bf16, out_f32, m, n, k,
+                      CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F, stream);
+}
+
 void repeat_streams_bf16(const void* input_bf16,
                          void* hyper_states_bf16,
                          int m,
@@ -670,6 +1129,38 @@ void grouped_rms_norm_zero_centered_f32w_bf16(const void* input_bf16,
         static_cast<const __nv_bfloat16*>(input_bf16), weight_f32,
         static_cast<__nv_bfloat16*>(output_bf16), total_dim, group_size, num_groups, eps);
     cuda_check(cudaGetLastError(), "grouped_rms_norm_zero_centered_kernel(f32w)");
+}
+
+void grouped_rms_norm_zero_centered_f16w_quant_i8(const void* input_bf16,
+                                                  const void* weight_f16,
+                                                  void* norm_out_bf16,
+                                                  signed char* act_i8,
+                                                  float* act_scales_f32,
+                                                  int rows,
+                                                  int total_dim,
+                                                  int group_size,
+                                                  float eps,
+                                                  cudaStream_t stream) {
+    if (rows <= 0) return;
+    if (total_dim <= 0 || group_size <= 0 || total_dim % group_size != 0) {
+        throw std::invalid_argument("grouped_rms_norm_zero_centered_f16w_quant_i8: invalid group_size");
+    }
+    const int num_groups = total_dim / group_size;
+    if (num_groups == 4 && (group_size & 1) == 0 && group_size <= 4096) {
+        grouped_rms_norm_zero_centered_4grp_f16w_quant_i8_kernel<<<rows, 512, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(input_bf16),
+            static_cast<const __half*>(weight_f16),
+            static_cast<__nv_bfloat16*>(norm_out_bf16),
+            act_i8,
+            act_scales_f32,
+            group_size,
+            eps);
+        cuda_check(cudaGetLastError(), "grouped_rms_norm_zero_centered_4grp_f16w_quant_i8_kernel");
+        return;
+    }
+    grouped_rms_norm_zero_centered_f16w_bf16(
+        input_bf16, weight_f16, norm_out_bf16, rows, total_dim, group_size, eps, stream);
+    quantize_bf16_to_int8_raw(norm_out_bf16, act_i8, act_scales_f32, rows, total_dim, stream);
 }
 
 void bf16_to_f16(const void* in_bf16,
@@ -781,6 +1272,383 @@ void scaled_sigmoid_bf16(const void* input_bf16,
     cuda_check(cudaGetLastError(), "scaled_sigmoid_bf16_kernel");
 }
 
+void hc_dequant_down_inject_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 void* down_act_bf16,
+                                 void* inject_bf16,
+                                 int m,
+                                 int hc_lowrank,
+                                 int hc_count,
+                                 int n_pad,
+                                 cudaStream_t stream) {
+    const int n_total = hc_lowrank + hc_count;
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned int>((n_total + 255) / 256),
+                    static_cast<unsigned int>(m));
+    hc_dequant_down_inject_bf16_kernel<<<grid, block, 0, stream>>>(
+        accum_i32, act_scales_f32, w_scales_f32,
+        static_cast<__nv_bfloat16*>(down_act_bf16),
+        static_cast<__nv_bfloat16*>(inject_bf16),
+        hc_lowrank, hc_count, n_pad);
+    cuda_check(cudaGetLastError(), "hc_dequant_down_inject_bf16_kernel");
+}
+
+void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 const void* norm_h_bf16,
+                                 void* x_mixed_bf16,
+                                 int m,
+                                 int hc_count,
+                                 int hidden_size,
+                                 cudaStream_t stream) {
+    if ((hidden_size & 7) == 0 && (hidden_size >> 3) >= 64 && (hidden_size >> 3) <= 320) {
+        const int threads = hidden_size >> 3;
+        hc_dequant_mix_streams_bf16_vec8_kernel<<<static_cast<unsigned int>(m), threads, 0, stream>>>(
+            accum_i32, act_scales_f32, w_scales_f32,
+            static_cast<const __nv_bfloat16*>(norm_h_bf16),
+            static_cast<__nv_bfloat16*>(x_mixed_bf16),
+            m, hc_count, hidden_size);
+        cuda_check(cudaGetLastError(), "hc_dequant_mix_streams_bf16_vec8_kernel");
+        return;
+    }
+    const dim3 block(256);
+    const dim3 grid(static_cast<unsigned int>((hidden_size + 255) / 256),
+                    static_cast<unsigned int>(m));
+    hc_dequant_mix_streams_bf16_kernel<<<grid, block, 0, stream>>>(
+        accum_i32, act_scales_f32, w_scales_f32,
+        static_cast<const __nv_bfloat16*>(norm_h_bf16),
+        static_cast<__nv_bfloat16*>(x_mixed_bf16),
+        m, hc_count, hidden_size);
+    cuda_check(cudaGetLastError(), "hc_dequant_mix_streams_bf16_kernel");
+}
+
+namespace {
+
+constexpr int kHcFuseSplit = 16;
+constexpr int kHcFuseBn = 32;
+constexpr int kHcFuseBh = 32;
+constexpr int kHcFuseMaxTiles = 32;   // covers down_inject_n_pad up to 1024
+constexpr int kHcFuseDoneIdx = 32;
+constexpr int kHcFuseMaxU32Idx = 33;
+constexpr int kHcFuseDepartIdx = 34;
+constexpr int kHcFuseCountersCount = 40;
+
+struct HcFuseWorkspace {
+    std::int32_t* part_i32 = nullptr;
+    __nv_bfloat16* low_bf16 = nullptr;
+    std::uint32_t* counters = nullptr;
+};
+
+HcFuseWorkspace& get_hc_fuse_workspace(int device, bool allow_alloc) {
+    static std::mutex hc_ws_mutex;
+    static std::map<int, HcFuseWorkspace> hc_ws_map;
+    std::lock_guard<std::mutex> lock(hc_ws_mutex);
+    auto& entry = hc_ws_map[device];
+    if (!entry.counters && allow_alloc) {
+        cuda_check(cudaSetDevice(device), "hc fuse ws setDevice");
+        std::int32_t* part = nullptr;
+        __nv_bfloat16* low = nullptr;
+        std::uint32_t* cnt = nullptr;
+        cuda_check(cudaMalloc(&part, static_cast<std::size_t>(kHcFuseMaxTiles) * kHcFuseSplit *
+                                         kHcFuseBn * sizeof(std::int32_t)),
+                   "hc fuse ws part");
+        cuda_check(cudaMalloc(&low, 256 * sizeof(__nv_bfloat16)), "hc fuse ws low");
+        cuda_check(cudaMalloc(&cnt, kHcFuseCountersCount * sizeof(std::uint32_t)), "hc fuse ws cnt");
+        cuda_check(cudaMemset(cnt, 0, kHcFuseCountersCount * sizeof(std::uint32_t)), "hc fuse ws memset");
+        entry.part_i32 = part;
+        entry.low_bf16 = low;
+        entry.counters = cnt;
+    }
+    return entry;
+}
+
+__device__ __forceinline__ std::uint32_t hc_ld_acquire_gpu(const std::uint32_t* ptr) {
+    std::uint32_t v;
+    asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__global__ __launch_bounds__(128)
+void hc_fused_down_up_mix_int8_m1_kernel(const signed char* __restrict__ norm_act_i8,
+                                          const float* __restrict__ norm_act_scale_f32,
+                                          const signed char* __restrict__ down_w_i8,
+                                          const float* __restrict__ down_scales_f32,
+                                          const signed char* __restrict__ up_w_i8,
+                                          const float* __restrict__ up_scales_f32,
+                                          const __nv_bfloat16* __restrict__ norm_h_bf16,
+                                          __nv_bfloat16* __restrict__ inject_out_bf16,
+                                          __nv_bfloat16* __restrict__ x_mixed_bf16,
+                                          std::int32_t* __restrict__ part_i32,
+                                          __nv_bfloat16* __restrict__ low_bf16,
+                                          std::uint32_t* __restrict__ counters,
+                                          int hc_lowrank,
+                                          int hc_count,
+                                          int hidden_size,
+                                          int down_inject_n_pad,
+                                          int nt,
+                                          int g1,
+                                          int g2) {
+    const int pid = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int hc_dim = hc_count * hidden_size;
+
+    if (pid < g1) {
+        const int pid_n = pid / kHcFuseSplit;
+        const int pid_k = pid - pid_n * kHcFuseSplit;
+        const int k_slice = hc_dim / kHcFuseSplit;
+        const int k_slice_int4 = k_slice >> 4;
+        const int k_lo_int4 = (pid_k * k_slice) >> 4;
+        const int total_k_int4 = hc_dim >> 4;
+
+        const auto* act4 = reinterpret_cast<const int4*>(norm_act_i8);
+        const auto* down4 = reinterpret_cast<const int4*>(down_w_i8);
+
+        __shared__ int4 sh_act[64];
+        const int g = lane >> 3;   // 0..3
+        const int kl = lane & 7;   // 0..7
+        const int local_row0 = warp_id * 8 + g;
+        const int row0 = pid_n * kHcFuseBn + local_row0;
+
+        int acc0 = 0;
+        int acc1 = 0;
+        for (int tile_base = 0; tile_base < k_slice_int4; tile_base += 64) {
+            const int tile_len = min(64, k_slice_int4 - tile_base);
+            if (tid < tile_len) {
+                sh_act[tid] = act4[k_lo_int4 + tile_base + tid];
+            }
+            __syncthreads();
+
+            for (int k4 = kl; k4 < tile_len; k4 += 8) {
+                const int4 a = sh_act[k4];
+                const std::size_t k_idx = static_cast<std::size_t>(k_lo_int4 + tile_base + k4);
+                if (row0 < down_inject_n_pad) {
+                    const int4 w0 = __ldg(&down4[static_cast<std::size_t>(row0) * total_k_int4 + k_idx]);
+                    acc0 = __dp4a(a.x, w0.x, acc0);
+                    acc0 = __dp4a(a.y, w0.y, acc0);
+                    acc0 = __dp4a(a.z, w0.z, acc0);
+                    acc0 = __dp4a(a.w, w0.w, acc0);
+                }
+                if (row0 + 4 < down_inject_n_pad) {
+                    const int4 w1 = __ldg(&down4[static_cast<std::size_t>(row0 + 4) * total_k_int4 + k_idx]);
+                    acc1 = __dp4a(a.x, w1.x, acc1);
+                    acc1 = __dp4a(a.y, w1.y, acc1);
+                    acc1 = __dp4a(a.z, w1.z, acc1);
+                    acc1 = __dp4a(a.w, w1.w, acc1);
+                }
+            }
+            if (tile_base + 64 < k_slice_int4) {
+                __syncthreads();
+            }
+        }
+
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+            acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
+        }
+
+        const std::size_t tile_base = static_cast<std::size_t>(pid_n) * kHcFuseSplit * kHcFuseBn;
+        if (kl == 0) {
+            part_i32[tile_base + static_cast<std::size_t>(pid_k) * kHcFuseBn + local_row0] = acc0;
+            part_i32[tile_base + static_cast<std::size_t>(pid_k) * kHcFuseBn + local_row0 + 4] = acc1;
+        }
+        __threadfence();
+        __syncthreads();
+
+        __shared__ int sh_arrived;
+        if (tid == 0) {
+            sh_arrived = static_cast<int>(atomicAdd(&counters[pid_n], 1u));
+        }
+        __syncthreads();
+
+        if (sh_arrived == kHcFuseSplit - 1) {
+            if (tid == 0) {
+                atomicExch(&counters[pid_n], 0u);
+            }
+            if (warp_id == 0) {
+                const int c = pid_n * kHcFuseBn + lane;
+                float tmax = 0.0f;
+                if (c < hc_lowrank + hc_count) {
+                    std::int32_t sum = 0;
+                    #pragma unroll
+                    for (int s = 0; s < kHcFuseSplit; ++s) {
+                        sum += __ldcg(&part_i32[tile_base + static_cast<std::size_t>(s) * kHcFuseBn + lane]);
+                    }
+                    const float raw = __int2float_rn(sum) * (*norm_act_scale_f32) * down_scales_f32[c];
+                    const float v = __bfloat162float(__float2bfloat16_rn(raw));
+                    const float x = v / static_cast<float>(hc_count);
+                    if (c < hc_lowrank) {
+                        const __nv_bfloat16 yb = __float2bfloat16_rn(x / (1.0f + expf(-x)));
+                        low_bf16[c] = yb;
+                        tmax = fabsf(__bfloat162float(yb));
+                    } else {
+                        inject_out_bf16[c - hc_lowrank] = __float2bfloat16_rn(2.0f / (1.0f + expf(-x)));
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+                }
+                if (lane == 0 && (pid_n * kHcFuseBn) < hc_lowrank) {
+                    atomicMax(&counters[kHcFuseMaxU32Idx], __float_as_uint(tmax));
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                atomicAdd(&counters[kHcFuseDoneIdx], 1u);
+            }
+        }
+        return;
+    }
+
+    // Up Role: CTAs g1 .. g1 + g2 - 1 (64 CTAs x 128 threads, warp_id = stream 0..3)
+    const int up_id = pid - g1;
+    const int col_base = up_id * kHcFuseBh;
+    const std::size_t stream_col = static_cast<std::size_t>(warp_id) * hidden_size + col_base + lane;
+
+    // Issue independent norm_h and scale loads before polling down role.
+    const float norm_val = __bfloat162float(norm_h_bf16[stream_col]);
+    const float ws = up_scales_f32[stream_col];
+
+    if (tid == 0) {
+        while (hc_ld_acquire_gpu(&counters[kHcFuseDoneIdx]) < static_cast<std::uint32_t>(nt)) {
+        }
+    }
+    __syncthreads();
+
+    const float max_val = __uint_as_float(__ldcg(&counters[kHcFuseMaxU32Idx]));
+    const float low_scale = (max_val > 0.0f) ? (max_val / 127.0f) : 1.0f;
+    const float inv_low_scale = 1.0f / low_scale;
+
+    __shared__ int4 sh_low_i8[16];
+    if (tid < 64) {
+        const uint2 l2 = __ldcg(reinterpret_cast<const uint2*>(low_bf16 + tid * 4));
+        const auto* lb2 = reinterpret_cast<const __nv_bfloat162*>(&l2);
+        const float2 f0 = __bfloat1622float2(lb2[0]);
+        const float2 f1 = __bfloat1622float2(lb2[1]);
+        auto q1 = [&](float v) -> std::uint32_t {
+            const int q = max(-127, min(127, __float2int_rn(v * inv_low_scale)));
+            return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+        };
+        const std::uint32_t packed =
+            q1(f0.x) | (q1(f0.y) << 8) | (q1(f1.x) << 16) | (q1(f1.y) << 24);
+        reinterpret_cast<std::uint32_t*>(sh_low_i8)[tid] = packed;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int dep = static_cast<int>(atomicAdd(&counters[kHcFuseDepartIdx], 1u));
+        if (dep == g2 - 1) {
+            atomicExch(&counters[kHcFuseDoneIdx], 0u);
+            atomicExch(&counters[kHcFuseMaxU32Idx], 0u);
+            atomicExch(&counters[kHcFuseDepartIdx], 0u);
+        }
+    }
+
+    __shared__ std::int32_t sh_up_i32[4][32];
+    __shared__ float sh_mix[4][32];
+
+    const int g = lane >> 4;   // 0..1 (2 rows in parallel per warp)
+    const int kl = lane & 15;  // 0..15 (16 int4s = 256 elements)
+    const int4 a = sh_low_i8[kl];
+    const auto* up4 = reinterpret_cast<const int4*>(up_w_i8);
+    const std::size_t row_off_base = static_cast<std::size_t>(warp_id) * hidden_size + col_base;
+
+    #pragma unroll
+    for (int it = 0; it < 16; ++it) {
+        const int row_local = g + it * 2;
+        const int4 w = __ldg(&up4[(row_off_base + row_local) * 16 + kl]);
+        int acc = __dp4a(a.x, w.x, __dp4a(a.y, w.y, __dp4a(a.z, w.z, __dp4a(a.w, w.w, 0))));
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        }
+        if (kl == 0) {
+            sh_up_i32[warp_id][row_local] = acc;
+        }
+    }
+    __syncwarp();
+
+    const float u = __bfloat162float(
+        __float2bfloat16_rn(__int2float_rn(sh_up_i32[warp_id][lane]) * low_scale * ws));
+    const __nv_bfloat16 mw = __float2bfloat16_rn(1.0f / (1.0f + expf(-u)));
+    const __nv_bfloat16 prod = __float2bfloat16_rn(__bfloat162float(mw) * norm_val);
+    sh_mix[warp_id][lane] = __bfloat162float(prod);
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float mixed =
+            (sh_mix[0][lane] + sh_mix[1][lane] + sh_mix[2][lane] + sh_mix[3][lane]) * 0.25f;
+        x_mixed_bf16[col_base + lane] = __float2bfloat16_rn(mixed);
+    }
+}
+
+}  // namespace
+
+bool hc_fused_down_up_mix_int8_m1(const signed char* norm_act_i8,
+                                   const float* norm_act_scale_f32,
+                                   const void* down_inject_w_i8,
+                                   const float* down_inject_scales_f32,
+                                   const void* up_w_i8,
+                                   const float* up_scales_f32,
+                                   const void* norm_h_bf16,
+                                   void* inject_bf16,
+                                   void* x_mixed_bf16,
+                                   int hc_lowrank,
+                                   int hc_count,
+                                   int hidden_size,
+                                   int down_inject_n_pad,
+                                   cudaStream_t stream) {
+    const int hc_dim = hc_count * hidden_size;
+    if (hc_count != 4 || hc_lowrank != 256 || (hidden_size % kHcFuseBh) != 0 ||
+        (hc_dim % (kHcFuseSplit * 16)) != 0 || down_inject_n_pad < hc_lowrank + hc_count) {
+        return false;
+    }
+    const int nt = (down_inject_n_pad + kHcFuseBn - 1) / kHcFuseBn;
+    if (nt <= 0 || nt > kHcFuseMaxTiles) {
+        return false;
+    }
+    int dev = 0;
+    cuda_check(cudaGetDevice(&dev), "hc fuse getDevice");
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone;
+    auto& ws = get_hc_fuse_workspace(dev, !is_capturing);
+    if (!ws.counters || !ws.part_i32 || !ws.low_bf16) {
+        return false;
+    }
+    const int g1 = nt * kHcFuseSplit;
+    const int g2 = hidden_size / kHcFuseBh;
+    hc_fused_down_up_mix_int8_m1_kernel<<<g1 + g2, 128, 0, stream>>>(
+        norm_act_i8,
+        norm_act_scale_f32,
+        static_cast<const signed char*>(down_inject_w_i8),
+        down_inject_scales_f32,
+        static_cast<const signed char*>(up_w_i8),
+        up_scales_f32,
+        static_cast<const __nv_bfloat16*>(norm_h_bf16),
+        static_cast<__nv_bfloat16*>(inject_bf16),
+        static_cast<__nv_bfloat16*>(x_mixed_bf16),
+        ws.part_i32,
+        ws.low_bf16,
+        ws.counters,
+        hc_lowrank,
+        hc_count,
+        hidden_size,
+        down_inject_n_pad,
+        nt,
+        g1,
+        g2);
+    cuda_check(cudaGetLastError(), "hc_fused_down_up_mix_int8_m1_kernel");
+    return true;
+}
+
 void hc_residual_inject_bf16(const void* hyper_in_bf16,
                              const void* branch_out_bf16,
                              const void* inject_w_bf16,
@@ -843,6 +1711,15 @@ void moe_router_topk_softmax_bf16(const void* router_logits_bf16,
     if (num_experts <= 0 || num_experts > 512 || topk <= 0 || topk > 32 || topk > num_experts) {
         throw std::invalid_argument("moe_router_topk_softmax_bf16: invalid num_experts or topk");
     }
+    if (num_tokens == 1 && num_experts == 256 && topk <= 16) {
+        moe_router_topk_softmax_256_m1_kernel<<<1, 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(router_logits_bf16),
+            topk_ids, topk_weights_f32,
+            static_cast<__nv_bfloat16*>(topk_weights_bf16),
+            topk, norm_topk_prob);
+        cuda_check(cudaGetLastError(), "moe_router_topk_softmax_256_m1_kernel(bf16)");
+        return;
+    }
     moe_router_topk_softmax_kernel<<<num_tokens, 512, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(router_logits_bf16),
         topk_ids, topk_weights_f32,
@@ -862,6 +1739,15 @@ void moe_router_topk_softmax_f32(const float* router_logits_f32,
                                  cudaStream_t stream) {
     if (num_experts <= 0 || num_experts > 512 || topk <= 0 || topk > 32 || topk > num_experts) {
         throw std::invalid_argument("moe_router_topk_softmax_f32: invalid num_experts or topk");
+    }
+    if (num_tokens == 1 && num_experts == 256 && topk <= 16) {
+        moe_router_topk_softmax_256_m1_kernel<<<1, 32, 0, stream>>>(
+            router_logits_f32,
+            topk_ids, topk_weights_f32,
+            static_cast<__nv_bfloat16*>(topk_weights_bf16),
+            topk, norm_topk_prob);
+        cuda_check(cudaGetLastError(), "moe_router_topk_softmax_256_m1_kernel(f32)");
+        return;
     }
     moe_router_topk_softmax_kernel<<<num_tokens, 512, 0, stream>>>(
         router_logits_f32,

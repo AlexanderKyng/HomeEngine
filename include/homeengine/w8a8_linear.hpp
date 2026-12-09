@@ -24,4 +24,18 @@ void w8a8_linear_prepared(W8A8Gemm& gemm,
                           int k,
                           cudaStream_t stream);
 
+// Raw-pointer W8A8 projection for persistently owned single-stream buffers.
+void w8a8_linear_prepared_raw(W8A8Gemm& gemm,
+                              const void* input_bf16,
+                              signed char* activation_int8,
+                              float* activation_scales,
+                              const void* prepared_weights_i8,
+                              const float* weight_scales_f32,
+                              std::int32_t* accumulators_int32,
+                              void* output_bf16,
+                              int m,
+                              int n,
+                              int k,
+                              cudaStream_t stream);
+
 }  // namespace homeengine::cuda

@@ -3,6 +3,7 @@
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/hybrid_moe.hpp"
 #include "homeengine/model_loader.hpp"
+#include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/qsa_attention.hpp"
 #include "homeengine/tensor.hpp"
@@ -43,6 +44,29 @@ struct Exl3ExpertFiles {
     int down_bpw = 4;
 };
 
+struct MultiLayerConfig;
+
+// Device-resident execution context (shared cuBLAS/W8A8 handles + single
+// scratch pools for HC, MoE, GDN, QSA, and inter-layer ping-pong) reused
+// across all layers executing serially on one CUDA device.
+struct SharedLayerExecutionContext {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+    explicit SharedLayerExecutionContext(std::unique_ptr<Impl> impl_in) noexcept;
+    ~SharedLayerExecutionContext();
+    SharedLayerExecutionContext(const SharedLayerExecutionContext&) = delete;
+    SharedLayerExecutionContext& operator=(const SharedLayerExecutionContext&) = delete;
+
+    [[nodiscard]] int device_id() const noexcept;
+    [[nodiscard]] void* ping_data() noexcept;
+    [[nodiscard]] void* pong_data() noexcept;
+    [[nodiscard]] std::size_t reserved_bytes() const noexcept;
+};
+
+[[nodiscard]] std::shared_ptr<SharedLayerExecutionContext>
+create_shared_layer_execution_context(const MultiLayerConfig& config);
+
 struct Layer0Config {
     std::filesystem::path checkpoint_dir;
     // Optional explicit shard list (useful when a checkpoint directory has no index.json).
@@ -51,6 +75,8 @@ struct Layer0Config {
     std::shared_ptr<cuda::DeviceBufferPool> shared_weight_pool;
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
+    std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
 
     // Signed-W8A8 path for direct GDN layer use; MultiLayerConfig enables it by default.
@@ -194,6 +220,8 @@ struct FullAttentionConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_weight_pool;
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
+    std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
     // Signed-W8A8 path for direct QSA layer use; MultiLayerConfig enables it by default.
     // Requires EXL3 precision mode and can be disabled for reference comparisons.
@@ -292,6 +320,8 @@ struct MultiLayerConfig {
     std::shared_ptr<cuda::DeviceBufferPool> shared_weight_pool;
     std::shared_ptr<cuda::DeviceBufferPool> shared_scratch_pool;
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
+    std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
+    std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
     bool enable_exl3_w8a8_dense = true;
     std::size_t gpu_memory_limit_bytes = 0;  // 0 keeps the runtime's available-memory policy.
@@ -407,6 +437,8 @@ public:
                  cudaStream_t stream = nullptr,
                  void* const* layer_outputs_dev = nullptr,
                  Qwen38FlashNextLayer0Captures* layer0_captures = nullptr);
+
+    void advance_replayed_qsa_state(MultiLayerState& state, int delta = 1) const;
 
     [[nodiscard]] const MultiLayerConfig& config() const noexcept { return config_; }
     [[nodiscard]] LayerKind layer_kind(int offset) const;

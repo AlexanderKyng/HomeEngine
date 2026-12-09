@@ -1480,8 +1480,9 @@ bool gdn_wy_v4_shape_supported(int batch_size,
                                int head_dim) noexcept {
     return batch_size > 0 &&
            seq_len >= kGdnWyMinPrefillTokens &&
-           num_k_heads == kGdnWyQualifiedKHeads &&
-           num_v_heads == kGdnWyQualifiedVHeads &&
+           num_k_heads > 0 &&
+           num_v_heads > 0 &&
+           (num_v_heads % num_k_heads) == 0 &&
            head_dim == kGdnWyHeadDim;
 }
 

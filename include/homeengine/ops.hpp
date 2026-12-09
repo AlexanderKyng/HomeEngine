@@ -48,6 +48,14 @@ public:
                            int k,
                            cudaStream_t stream);
 
+    void linear_to_f32(const void* a_bf16,
+                       const void* w_nk_bf16,
+                       float* out_f32,
+                       int m,
+                       int n,
+                       int k,
+                       cudaStream_t stream);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -88,6 +96,19 @@ void grouped_rms_norm_zero_centered_f32w_bf16(const void* input_bf16,
                                               int group_size,
                                               float eps,
                                               cudaStream_t stream);
+
+// Fused zero-centered grouped RMSNorm (F16 weight) + per-token symmetric INT8 quantization:
+// writes norm_out_bf16 [rows, total_dim], act_i8 [rows, total_dim], and act_scales_f32 [rows].
+void grouped_rms_norm_zero_centered_f16w_quant_i8(const void* input_bf16,
+                                                  const void* weight_f16,
+                                                  void* norm_out_bf16,
+                                                  signed char* act_i8,
+                                                  float* act_scales_f32,
+                                                  int rows,
+                                                  int total_dim,
+                                                  int group_size,
+                                                  float eps,
+                                                  cudaStream_t stream);
 
 void bf16_to_f16(const void* in_bf16,
                  void* out_f16,
@@ -144,6 +165,49 @@ void scaled_sigmoid_bf16(const void* input_bf16,
                          float pre_scale,
                          float post_scale,
                          cudaStream_t stream);
+
+// Fused INT8 HC down+inject dequantization and activations:
+// down_act[m, c] = bf16(silu(bf16(acc[m, c] * act_s[m] * w_s[c]) / hc_count))
+// inject[m, s]   = bf16(2 * sigmoid(bf16(acc[m, hc_lowrank+s] * act_s[m] * w_s[hc_lowrank+s]) / hc_count)).
+void hc_dequant_down_inject_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 void* down_act_bf16,
+                                 void* inject_bf16,
+                                 int m,
+                                 int hc_lowrank,
+                                 int hc_count,
+                                 int n_pad,
+                                 cudaStream_t stream);
+
+// Fused INT8 HC up-logits dequantization + sigmoid stream mix directly to [M, hidden_size] BF16.
+void hc_dequant_mix_streams_bf16(const std::int32_t* accum_i32,
+                                 const float* act_scales_f32,
+                                 const float* w_scales_f32,
+                                 const void* norm_h_bf16,
+                                 void* x_mixed_bf16,
+                                 int m,
+                                 int hc_count,
+                                 int hidden_size,
+                                 cudaStream_t stream);
+
+// Fused INT8 HC pre-mix for m == 1 decode: replaces down+inject GEMM, hc_dequant_down_inject,
+// quantize_bf16_to_int8, up GEMM, and hc_dequant_mix_streams with one cooperative launch.
+// Returns false without launching if capture-safety fallback is needed (uncaptured shapes/unwarmed).
+bool hc_fused_down_up_mix_int8_m1(const signed char* norm_act_i8,
+                                   const float* norm_act_scale_f32,
+                                   const void* down_inject_w_i8,
+                                   const float* down_inject_scales_f32,
+                                   const void* up_w_i8,
+                                   const float* up_scales_f32,
+                                   const void* norm_h_bf16,
+                                   void* inject_bf16,
+                                   void* x_mixed_bf16,
+                                   int hc_lowrank,
+                                   int hc_count,
+                                   int hidden_size,
+                                   int down_inject_n_pad,
+                                   cudaStream_t stream);
 
 // Hyper-connection residual injection:
 // hyper_out[m, s, d] = bf16(hyper_in[m, s, d] + bf16(branch_out[m, d] * inject_w[m, s])).
