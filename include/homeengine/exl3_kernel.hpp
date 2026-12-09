@@ -154,6 +154,15 @@ void exl3_linear_bf16(const void* input_bf16,
                       int m,
                       cudaStream_t stream);
 
+// FP32-output counterpart for projections consumed by FP32 post-processing.
+// Runs the same EXL3 GEMM and split-K selection, but keeps H128 + svh output in FP32.
+void exl3_linear_f32(const void* input_bf16,
+                     const Exl3GpuPtrs& proj,
+                     const Exl3LinearScratch& scratch,
+                     float* output_f32,
+                     int m,
+                     cudaStream_t stream);
+
 // Explicit EXL3 transforms for experimental signed-W8A8 execution. The input
 // helper applies suh and normalized H128; the output helper applies H128 and svh.
 void exl3_w8a8_input_transform_bf16(const void* input_bf16,
@@ -231,6 +240,19 @@ void exl3_w8a8_dequant_output_transform_bf16(const std::int32_t* accum_i32,
                                              int m,
                                              int n,
                                              cudaStream_t stream);
+
+// FP32 variant for dense W8A8 projections. With split_k == 1, accum_i32 is
+// [m, n]; otherwise it contains [split_k, m, n] INT32 partial accumulators.
+// The output stores the final normalized H128 + svh result without BF16 rounding.
+void exl3_w8a8_dequant_output_transform_f32(const std::int32_t* accum_i32,
+                                           const float* act_scales_f32,
+                                           const float* weight_scales_f32,
+                                           const void* svh_f16,
+                                           float* output_f32,
+                                           int m,
+                                           int n,
+                                           int split_k,
+                                           cudaStream_t stream);
 
 // Precompute per-output-column symmetric INT8 weight scales [proj.n] directly on
 // the GPU from compressed EXL3 trellis weights (no INT8 weight matrix stored).

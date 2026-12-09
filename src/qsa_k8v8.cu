@@ -59,11 +59,11 @@ __device__ __forceinline__ float fp16_scale(float max_abs) {
 }
 
 __global__ void qsa_k8v8_prepare_kernel(
-    const __nv_bfloat16* q_proj, const __nv_bfloat16* k_proj,
-    const __nv_bfloat16* v_proj, const __nv_bfloat16* q_norm,
+    const float* q_proj, const float* k_proj,
+    const float* v_proj, const __nv_bfloat16* q_norm,
     const __nv_bfloat16* k_norm, const __nv_bfloat16* cos_table,
     const __nv_bfloat16* sin_table, std::int8_t* q8, __half* qs,
-    __nv_bfloat16* gate, std::int8_t* k8, __half* ks,
+    float* gate, std::int8_t* k8, __half* ks,
     std::int8_t* v8, __half* vs, int seq_len, int past_len,
     int rope_capacity, int cache_capacity, int q_heads, int kv_heads,
     float eps, const int* d_past_len) {
@@ -86,7 +86,7 @@ __global__ void qsa_k8v8_prepare_kernel(
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = j * 32 + lane;
-        x[j] = __bfloat162float(is_q ? q_proj[projection + d] : k_proj[projection + d]);
+        x[j] = is_q ? q_proj[projection + d] : k_proj[projection + d];
         sum += x[j] * x[j];
         if (is_q) gate[dst + d] = q_proj[projection + 256 + d];
     }
@@ -124,7 +124,7 @@ __global__ void qsa_k8v8_prepare_kernel(
     }
     if (is_q) return;
     #pragma unroll
-    for (int j = 0; j < 8; ++j) x[j] = __bfloat162float(v_proj[projection + j * 32 + lane]);
+    for (int j = 0; j < 8; ++j) x[j] = v_proj[projection + j * 32 + lane];
     hadamard_warp(x, lane, 8);
     for (int bit = 1; bit < 8; bit <<= 1) {
         #pragma unroll
@@ -577,19 +577,19 @@ QsaK8V8Variant qsa_k8v8_variant() noexcept {
     return variant;
 }
 
-void launch_qsa_k8v8_prepare(const void* q_proj_bf16, const void* k_proj_bf16,
-                             const void* v_proj_bf16, const void* q_norm_bf16,
+void launch_qsa_k8v8_prepare(const float* q_proj_f32, const float* k_proj_f32,
+                             const float* v_proj_f32, const void* q_norm_bf16,
                              const void* k_norm_bf16, const void* pos_cos_bf16,
                              const void* pos_sin_bf16, void* q8_i8,
-                             void* q8_scales_f16, void* gate_bf16,
+                             void* q8_scales_f16, float* gate_f32,
                              void* k8_cache_i8, void* k8_scales_f16,
                              void* v8_cache_i8, void* v8_scales_f16,
                              int batch_size, int seq_len, int past_len,
                              int rope_capacity, int cache_capacity,
                              int num_q_heads, int num_kv_heads, int rotary_dim,
                              float eps, cudaStream_t stream, const int* d_past_len) {
-    if (!q_proj_bf16 || !k_proj_bf16 || !v_proj_bf16 || !q_norm_bf16 || !k_norm_bf16 ||
-        !pos_cos_bf16 || !pos_sin_bf16 || !q8_i8 || !q8_scales_f16 || !gate_bf16 ||
+    if (!q_proj_f32 || !k_proj_f32 || !v_proj_f32 || !q_norm_bf16 || !k_norm_bf16 ||
+        !pos_cos_bf16 || !pos_sin_bf16 || !q8_i8 || !q8_scales_f16 || !gate_f32 ||
         !k8_cache_i8 || !k8_scales_f16 || !v8_cache_i8 || !v8_scales_f16 ||
         batch_size <= 0 || seq_len <= 0 || rope_capacity <= 0 || cache_capacity <= 0 ||
         num_q_heads <= 0 || num_kv_heads <= 0 || rotary_dim != 64 || !(eps > 0) ||
@@ -602,15 +602,15 @@ void launch_qsa_k8v8_prepare(const void* q_proj_bf16, const void* k_proj_bf16,
     const dim3 grid(static_cast<unsigned int>(num_q_heads + num_kv_heads),
                     static_cast<unsigned int>(batch_size * seq_len));
     qsa_k8v8_prepare_kernel<<<grid, 32, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q_proj_bf16),
-        static_cast<const __nv_bfloat16*>(k_proj_bf16),
-        static_cast<const __nv_bfloat16*>(v_proj_bf16),
+        q_proj_f32,
+        k_proj_f32,
+        v_proj_f32,
         static_cast<const __nv_bfloat16*>(q_norm_bf16),
         static_cast<const __nv_bfloat16*>(k_norm_bf16),
         static_cast<const __nv_bfloat16*>(pos_cos_bf16),
         static_cast<const __nv_bfloat16*>(pos_sin_bf16),
         static_cast<std::int8_t*>(q8_i8), static_cast<__half*>(q8_scales_f16),
-        static_cast<__nv_bfloat16*>(gate_bf16), static_cast<std::int8_t*>(k8_cache_i8),
+        gate_f32, static_cast<std::int8_t*>(k8_cache_i8),
         static_cast<__half*>(k8_scales_f16), static_cast<std::int8_t*>(v8_cache_i8),
         static_cast<__half*>(v8_scales_f16), seq_len, past_len, rope_capacity,
         cache_capacity, num_q_heads, num_kv_heads, eps, d_past_len);

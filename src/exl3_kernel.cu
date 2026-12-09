@@ -536,6 +536,25 @@ __device__ __forceinline__ void had128_f32_svh_to_bf16_row(const float* __restri
     *reinterpret_cast<uint2*>(out_bf16 + lane_id * 4) = out_u2;
 }
 
+__device__ __forceinline__ void had128_f32_svh_to_f32_row(const float* __restrict__ in_f32,
+                                                          const __half* __restrict__ svh_f16,
+                                                          float* __restrict__ out_f32,
+                                                          int lane_id) {
+    const float4 v = *reinterpret_cast<const float4*>(in_f32 + lane_id * 4);
+    float v0 = v.x;
+    float v1 = v.y;
+    float v2 = v.z;
+    float v3 = v.w;
+    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+
+    const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + lane_id * 4);
+    const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+    out_f32[lane_id * 4 + 0] = v0 * __half2float(sv[0]);
+    out_f32[lane_id * 4 + 1] = v1 * __half2float(sv[1]);
+    out_f32[lane_id * 4 + 2] = v2 * __half2float(sv[2]);
+    out_f32[lane_id * 4 + 3] = v3 * __half2float(sv[3]);
+}
+
 // ============================================================================
 // Dense EXL3 linear projection kernels
 // ============================================================================
@@ -582,7 +601,7 @@ void exl3_w8a8_output_transform_kernel(const __nv_bfloat16* __restrict__ input_b
 // Each block computes a [16, 128] tile for one (m_tile, n128_block, split_k).
 // When split_k == 1, applies H_128 * svh in shared memory and writes BF16 directly.
 // When split_k > 1, writes FP32 partials to split_c_f32[split_idx, m, n].
-template <int bits, bool half_k, bool has_split_k>
+template <int bits, bool half_k, bool has_split_k, bool output_f32 = false>
 __global__ __launch_bounds__(256)
 void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
                           const std::uint16_t* __restrict__ trellis_u16,
@@ -701,14 +720,21 @@ void exl3_gemm_had_kernel(const __half* __restrict__ a_had_f16,
         }
         __syncthreads();
 
-        auto* out_bf16 = static_cast<__nv_bfloat16*>(out_ptr);
         const __half* svh_blk = svh_f16 + static_cast<std::size_t>(nb) * 128;
         for (int r = warp_id; r < valid_m; r += 8) {
-            had128_f32_svh_to_bf16_row(
-                sh_c[r],
-                svh_blk,
-                out_bf16 + static_cast<std::size_t>(m_base + r) * n + static_cast<std::size_t>(nb) * 128,
-                lane_id);
+            if constexpr (output_f32) {
+                had128_f32_svh_to_f32_row(
+                    sh_c[r],
+                    svh_blk,
+                    static_cast<float*>(out_ptr) + static_cast<std::size_t>(m_base + r) * n + static_cast<std::size_t>(nb) * 128,
+                    lane_id);
+            } else {
+                had128_f32_svh_to_bf16_row(
+                    sh_c[r],
+                    svh_blk,
+                    static_cast<__nv_bfloat16*>(out_ptr) + static_cast<std::size_t>(m_base + r) * n + static_cast<std::size_t>(nb) * 128,
+                    lane_id);
+            }
         }
     } else {
         auto* split_f32 = static_cast<float*>(out_ptr) +
@@ -770,7 +796,43 @@ void exl3_split_reduce_had128_f32_to_bf16_kernel(const float* __restrict__ split
     *reinterpret_cast<uint2*>(out_bf16 + row_off) = out_u2;
 }
 
-template <int bits, bool half_k>
+__global__ __launch_bounds__(32)
+void exl3_split_reduce_had128_f32_to_f32_kernel(const float* __restrict__ split_c_f32,
+                                                const __half* __restrict__ svh_f16,
+                                                float* __restrict__ out_f32,
+                                                int m,
+                                                int n,
+                                                int split_k) {
+    const int nb = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int lane_id = static_cast<int>(threadIdx.x);
+    const std::size_t stride_split = static_cast<std::size_t>(m) * n;
+    const std::size_t col_base = static_cast<std::size_t>(nb) * 128 + static_cast<std::size_t>(lane_id) * 4;
+    const std::size_t row_off = static_cast<std::size_t>(row) * n + col_base;
+
+    float v0 = 0.0f;
+    float v1 = 0.0f;
+    float v2 = 0.0f;
+    float v3 = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        const float4 p = *reinterpret_cast<const float4*>(split_c_f32 + static_cast<std::size_t>(s) * stride_split + row_off);
+        v0 += p.x;
+        v1 += p.y;
+        v2 += p.z;
+        v3 += p.w;
+    }
+
+    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+
+    const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
+    const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+    out_f32[row_off + 0] = v0 * __half2float(sv[0]);
+    out_f32[row_off + 1] = v1 * __half2float(sv[1]);
+    out_f32[row_off + 2] = v2 * __half2float(sv[2]);
+    out_f32[row_off + 3] = v3 * __half2float(sv[3]);
+}
+
+template <int bits, bool half_k, bool output_f32 = false>
 void launch_exl3_gemm_typed(const __half* a_had_f16,
                             const Exl3GpuPtrs& proj,
                             const Exl3LinearScratch& scratch,
@@ -783,7 +845,7 @@ void launch_exl3_gemm_typed(const __half* a_had_f16,
                     static_cast<unsigned int>((m + 15) / 16),
                     static_cast<unsigned int>(split_k));
     if (split_k == 1) {
-        exl3_gemm_had_kernel<bits, half_k, false><<<grid, block, 0, stream>>>(
+        exl3_gemm_had_kernel<bits, half_k, false, output_f32><<<grid, block, 0, stream>>>(
             a_had_f16,
             proj.trellis,
             static_cast<const __half*>(proj.svh_f16),
@@ -797,7 +859,7 @@ void launch_exl3_gemm_typed(const __half* a_had_f16,
             1);
         cuda_check(cudaGetLastError(), "exl3_gemm_had_kernel(split_k=1)");
     } else {
-        exl3_gemm_had_kernel<bits, half_k, true><<<grid, block, 0, stream>>>(
+        exl3_gemm_had_kernel<bits, half_k, true, output_f32><<<grid, block, 0, stream>>>(
             a_had_f16,
             proj.trellis,
             static_cast<const __half*>(proj.svh_f16),
@@ -813,14 +875,25 @@ void launch_exl3_gemm_typed(const __half* a_had_f16,
 
         const dim3 red_grid(static_cast<unsigned int>(proj.n / 128),
                             static_cast<unsigned int>(m));
-        exl3_split_reduce_had128_f32_to_bf16_kernel<<<red_grid, 32, 0, stream>>>(
-            scratch.split_c_f32,
-            static_cast<const __half*>(proj.svh_f16),
-            static_cast<__nv_bfloat16*>(output_bf16),
-            m,
-            proj.n,
-            split_k);
-        cuda_check(cudaGetLastError(), "exl3_split_reduce_had128_f32_to_bf16_kernel");
+        if constexpr (output_f32) {
+            exl3_split_reduce_had128_f32_to_f32_kernel<<<red_grid, 32, 0, stream>>>(
+                scratch.split_c_f32,
+                static_cast<const __half*>(proj.svh_f16),
+                static_cast<float*>(output_bf16),
+                m,
+                proj.n,
+                split_k);
+            cuda_check(cudaGetLastError(), "exl3_split_reduce_had128_f32_to_f32_kernel");
+        } else {
+            exl3_split_reduce_had128_f32_to_bf16_kernel<<<red_grid, 32, 0, stream>>>(
+                scratch.split_c_f32,
+                static_cast<const __half*>(proj.svh_f16),
+                static_cast<__nv_bfloat16*>(output_bf16),
+                m,
+                proj.n,
+                split_k);
+            cuda_check(cudaGetLastError(), "exl3_split_reduce_had128_f32_to_bf16_kernel");
+        }
     }
 }
 
@@ -843,6 +916,30 @@ void dispatch_exl3_gemm(const __half* a_had_f16,
         case 12: launch_exl3_gemm_typed<6, false>(a_had_f16, proj, scratch, output_bf16, m, split_k, stream); break;
         case 14: launch_exl3_gemm_typed<7, false>(a_had_f16, proj, scratch, output_bf16, m, split_k, stream); break;
         case 16: launch_exl3_gemm_typed<8, false>(a_had_f16, proj, scratch, output_bf16, m, split_k, stream); break;
+        default:
+            throw std::invalid_argument("Unsupported EXL3 k2 rate: " + std::to_string(proj.k2));
+    }
+}
+
+void dispatch_exl3_gemm_f32(const __half* a_had_f16,
+                            const Exl3GpuPtrs& proj,
+                            const Exl3LinearScratch& scratch,
+                            float* output_f32,
+                            int m,
+                            int split_k,
+                            cudaStream_t stream) {
+    switch (proj.k2) {
+        case 2:  launch_exl3_gemm_typed<1, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 3:  launch_exl3_gemm_typed<1, true, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 4:  launch_exl3_gemm_typed<2, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 5:  launch_exl3_gemm_typed<2, true, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 6:  launch_exl3_gemm_typed<3, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 7:  launch_exl3_gemm_typed<3, true, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 8:  launch_exl3_gemm_typed<4, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 10: launch_exl3_gemm_typed<5, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 12: launch_exl3_gemm_typed<6, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 14: launch_exl3_gemm_typed<7, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
+        case 16: launch_exl3_gemm_typed<8, false, true>(a_had_f16, proj, scratch, output_f32, m, split_k, stream); break;
         default:
             throw std::invalid_argument("Unsupported EXL3 k2 rate: " + std::to_string(proj.k2));
     }
@@ -1571,6 +1668,51 @@ void exl3_w8a8_split_reduce_had128_i32_to_bf16_kernel(const std::int32_t* __rest
     ob[0] = __floats2bfloat162_rn(v0 * __half2float(sv[0]), v1 * __half2float(sv[1]));
     ob[1] = __floats2bfloat162_rn(v2 * __half2float(sv[2]), v3 * __half2float(sv[3]));
     *reinterpret_cast<uint2*>(out_bf16 + row_off) = out_u2;
+}
+
+__global__ __launch_bounds__(32)
+void exl3_w8a8_split_reduce_had128_i32_to_f32_kernel(const std::int32_t* __restrict__ split_c_i32,
+                                                    const float* __restrict__ act_scales,
+                                                    const float* __restrict__ w_scales_f32,
+                                                    const __half* __restrict__ svh_f16,
+                                                    float* __restrict__ out_f32,
+                                                    int m,
+                                                    int n,
+                                                    int split_k) {
+    const int nb = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int lane_id = static_cast<int>(threadIdx.x);
+    const std::size_t stride_split = static_cast<std::size_t>(m) * n;
+    const std::size_t col_base = static_cast<std::size_t>(nb) * 128 + static_cast<std::size_t>(lane_id) * 4;
+    const std::size_t row_off = static_cast<std::size_t>(row) * n + col_base;
+
+    std::int32_t a0 = 0;
+    std::int32_t a1 = 0;
+    std::int32_t a2 = 0;
+    std::int32_t a3 = 0;
+    for (int s = 0; s < split_k; ++s) {
+        const int4 p = *reinterpret_cast<const int4*>(split_c_i32 + static_cast<std::size_t>(s) * stride_split + row_off);
+        a0 += p.x;
+        a1 += p.y;
+        a2 += p.z;
+        a3 += p.w;
+    }
+
+    const float sa = act_scales[row];
+    const float4 ws = *reinterpret_cast<const float4*>(w_scales_f32 + col_base);
+    float v0 = __fmul_rn(static_cast<float>(a0) * sa, ws.x);
+    float v1 = __fmul_rn(static_cast<float>(a1) * sa, ws.y);
+    float v2 = __fmul_rn(static_cast<float>(a2) * sa, ws.z);
+    float v3 = __fmul_rn(static_cast<float>(a3) * sa, ws.w);
+
+    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+
+    const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
+    const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+    out_f32[row_off + 0] = v0 * __half2float(sv[0]);
+    out_f32[row_off + 1] = v1 * __half2float(sv[1]);
+    out_f32[row_off + 2] = v2 * __half2float(sv[2]);
+    out_f32[row_off + 3] = v3 * __half2float(sv[3]);
 }
 
 template <int bits, bool half_k, int M_TILES, bool ExactDiv, bool WriteInt32Only>
@@ -4479,6 +4621,40 @@ void exl3_linear_bf16(const void* input_bf16,
     dispatch_exl3_gemm(a_had, proj, scratch, output_bf16, m, split_k, stream);
 }
 
+void exl3_linear_f32(const void* input_bf16,
+                     const Exl3GpuPtrs& proj,
+                     const Exl3LinearScratch& scratch,
+                     float* output_f32,
+                     int m,
+                     cudaStream_t stream) {
+    if (m < 0) {
+        throw std::invalid_argument("exl3_linear_f32: negative m");
+    }
+    if (m == 0) {
+        return;
+    }
+    if (!input_bf16 || !output_f32 || !proj.trellis || !proj.suh_f16 || !proj.svh_f16 || !scratch.a_had_f16) {
+        throw std::invalid_argument("exl3_linear_f32: null pointer");
+    }
+    if (proj.k <= 0 || (proj.k % 128) != 0 || proj.n <= 0 || (proj.n % 128) != 0) {
+        throw std::invalid_argument("exl3_linear_f32: K and N must be positive multiples of 128");
+    }
+
+    auto* a_had = static_cast<__half*>(scratch.a_had_f16);
+    const dim3 had_grid(static_cast<unsigned int>(proj.k / 128), static_cast<unsigned int>(m));
+    exl3_input_had128_bf16_to_f16_kernel<<<had_grid, 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input_bf16),
+        static_cast<const __half*>(proj.suh_f16),
+        a_had,
+        proj.k);
+    cuda_check(cudaGetLastError(), "exl3_input_had128_bf16_to_f16_kernel");
+
+    const int split_k = (scratch.split_c_f32 != nullptr && scratch.max_split_k > 1)
+        ? exl3_recommend_split_k(m, proj.k, proj.n, scratch.max_split_k)
+        : 1;
+    dispatch_exl3_gemm_f32(a_had, proj, scratch, output_f32, m, split_k, stream);
+}
+
 // Fused suh + normalized H128 input transform with dynamic symmetric per-row
 // INT8 quantization: reads BF16 [M,K] once, writes INT8 [M,K] and FP32 row
 // scales [M] (scale = row max / 127, round-to-nearest, clamped to [-127, 127]).
@@ -5818,6 +5994,42 @@ void exl3_i32_to_had128_bf16_epilogue_kernel(const std::int32_t* __restrict__ ac
     *reinterpret_cast<uint2*>(out_bf16 + idx) = out_u2;
 }
 
+__global__ __launch_bounds__(256)
+void exl3_i32_to_had128_f32_epilogue_kernel(const std::int32_t* __restrict__ accum_i32,
+                                           const float* __restrict__ act_scales_f32,
+                                           const float* __restrict__ w_scales_f32,
+                                           const __half* __restrict__ svh_f16,
+                                           float* __restrict__ out_f32,
+                                           int m,
+                                           int n) {
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane_id = static_cast<int>(threadIdx.x) & 31;
+    const int nb = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y) * 8 + warp_id;
+    if (row >= m) return;
+
+    const std::size_t col_base = static_cast<std::size_t>(nb) * 128 + static_cast<std::size_t>(lane_id) * 4;
+    const float4 ws = *reinterpret_cast<const float4*>(w_scales_f32 + col_base);
+    const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
+    const float sa = act_scales_f32[row];
+
+    const std::size_t idx = static_cast<std::size_t>(row) * n + col_base;
+    const int4 a = *reinterpret_cast<const int4*>(accum_i32 + idx);
+
+    float v0 = __fmul_rn(static_cast<float>(a.x) * sa, ws.x);
+    float v1 = __fmul_rn(static_cast<float>(a.y) * sa, ws.y);
+    float v2 = __fmul_rn(static_cast<float>(a.z) * sa, ws.z);
+    float v3 = __fmul_rn(static_cast<float>(a.w) * sa, ws.w);
+
+    had128_warp_4elem(v0, v1, v2, v3, lane_id);
+
+    const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+    out_f32[idx + 0] = v0 * __half2float(sv[0]);
+    out_f32[idx + 1] = v1 * __half2float(sv[1]);
+    out_f32[idx + 2] = v2 * __half2float(sv[2]);
+    out_f32[idx + 3] = v3 * __half2float(sv[3]);
+}
+
 void check_cublas_lt(cublasStatus_t status, const char* operation) {
     if (status != CUBLAS_STATUS_SUCCESS) {
         std::ostringstream msg;
@@ -6114,6 +6326,40 @@ void exl3_w8a8_dequant_output_transform_bf16(const std::int32_t* accum_i32,
         static_cast<const __half*>(svh_f16),
         static_cast<__nv_bfloat16*>(output_bf16), m, n);
     cuda_check(cudaGetLastError(), "exl3_i32_to_had128_bf16_epilogue_kernel");
+}
+
+void exl3_w8a8_dequant_output_transform_f32(const std::int32_t* accum_i32,
+                                           const float* act_scales_f32,
+                                           const float* weight_scales_f32,
+                                           const void* svh_f16,
+                                           float* output_f32,
+                                           int m,
+                                           int n,
+                                           int split_k,
+                                           cudaStream_t stream) {
+    if (m < 0 || n <= 0 || (n % 128) != 0 || split_k <= 0) {
+        throw std::invalid_argument("exl3_w8a8_dequant_output_transform_f32: invalid dimensions");
+    }
+    if (m == 0) {
+        return;
+    }
+    if (!accum_i32 || !act_scales_f32 || !weight_scales_f32 || !svh_f16 || !output_f32) {
+        throw std::invalid_argument("exl3_w8a8_dequant_output_transform_f32: null pointer");
+    }
+
+    const dim3 grid(static_cast<unsigned int>(n / 128),
+                    static_cast<unsigned int>(split_k == 1 ? (m + 7) / 8 : m));
+    if (split_k == 1) {
+        exl3_i32_to_had128_f32_epilogue_kernel<<<grid, 256, 0, stream>>>(
+            accum_i32, act_scales_f32, weight_scales_f32,
+            static_cast<const __half*>(svh_f16), output_f32, m, n);
+        cuda_check(cudaGetLastError(), "exl3_i32_to_had128_f32_epilogue_kernel");
+    } else {
+        exl3_w8a8_split_reduce_had128_i32_to_f32_kernel<<<grid, 32, 0, stream>>>(
+            accum_i32, act_scales_f32, weight_scales_f32,
+            static_cast<const __half*>(svh_f16), output_f32, m, n, split_k);
+        cuda_check(cudaGetLastError(), "exl3_w8a8_split_reduce_had128_i32_to_f32_kernel");
+    }
 }
 
 namespace {

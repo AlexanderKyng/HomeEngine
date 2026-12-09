@@ -19,7 +19,7 @@ namespace homeengine::runtime {
 // debug_qk_i32 has [B, groups, debug_tiles, 4, 32, 32] signed dot products
 // before rescaling, and debug_pv_i32 has [B, groups, debug_tiles, 32, 256].
 // For device past length, caller must keep all positions within cache capacity.
-void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, const void* gate_bf16,
+void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, const float* gate_f32,
                                const std::int8_t* k8, const void* k_scales, const std::int8_t* v8,
                                const void* v_scales, const std::int32_t* selected_indices,
                                const std::int32_t* selected_counts, const std::int32_t* union_blocks,

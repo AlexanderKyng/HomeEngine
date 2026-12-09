@@ -57,7 +57,7 @@ struct Shared {
 static_assert(sizeof(Shared) <= 48 * 1024);
 
 __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
-    const std::int8_t* q8, const __half* qs, const __nv_bfloat16* gate, const std::int8_t* k8,
+    const std::int8_t* q8, const __half* qs, const float* gate, const std::int8_t* k8,
     const __half* ks, const std::int8_t* v8, const __half* vs, const std::int32_t* selected,
     const std::int32_t* counts, const std::int32_t* blocks, const std::uint8_t* masks,
     const std::int32_t* union_counts, __nv_bfloat16* output, int seq_len, int past_len, int cache_capacity,
@@ -346,7 +346,7 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int d = j * 32 + lane;
-            const float g = __bfloat162float(gate[row * 256 + d]);
+            const float g = gate[row * 256 + d];
             output[row * 256 + d] = __float2bfloat16((x[j] * 0.0625f) / (1.0f + expf(-g)));
         }
     }
@@ -354,7 +354,7 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
 
 } // namespace
 
-void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, const void* gate_bf16,
+void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, const float* gate_f32,
                                const std::int8_t* k8, const void* k_scales, const std::int8_t* v8,
                                const void* v_scales, const std::int32_t* selected_indices,
                                const std::int32_t* selected_counts, const std::int32_t* union_blocks,
@@ -364,7 +364,7 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
                                const int* d_past_len, float* debug_logits, float* debug_probabilities,
                                std::uint8_t* debug_weights, int debug_tiles, std::int32_t* debug_qk_i32,
                                std::int32_t* debug_pv_i32) {
-    if (!q8 || !q_scales || !gate_bf16 || !k8 || !k_scales || !v8 || !v_scales || !selected_indices ||
+    if (!q8 || !q_scales || !gate_f32 || !k8 || !k_scales || !v8 || !v_scales || !selected_indices ||
         !selected_counts || !union_blocks || !union_masks || !union_counts || !output_bf16 ||
         batch_size <= 0 || batch_size > 65535 || seq_len <= 0 || seq_len > INT_MAX - 3 ||
         cache_capacity <= 0 || max_selected <= 0 || max_selected > 2051 || union_capacity <= 0 ||
@@ -376,7 +376,7 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
     const int groups = (seq_len + 3) / 4;
     const dim3 grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch_size));
     qsa_k8v8_attention_kernel<<<grid, 128, 0, stream>>>(
-        q8, static_cast<const __half*>(q_scales), static_cast<const __nv_bfloat16*>(gate_bf16), k8,
+        q8, static_cast<const __half*>(q_scales), gate_f32, k8,
         static_cast<const __half*>(k_scales), v8, static_cast<const __half*>(v_scales), selected_indices,
         selected_counts, union_blocks, union_masks, union_counts, static_cast<__nv_bfloat16*>(output_bf16),
         seq_len, past_len, cache_capacity, max_selected, union_capacity, groups, d_past_len, debug_logits,

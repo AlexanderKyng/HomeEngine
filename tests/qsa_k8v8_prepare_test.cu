@@ -43,12 +43,12 @@ float sign(int d, int band) {
     z ^= z >> 31;
     return (z & 1) ? -1.f : 1.f;
 }
-void reference(const __nv_bfloat16* in, const __nv_bfloat16* norm, const __nv_bfloat16* c,
+void reference(const float* in, const __nv_bfloat16* norm, const __nv_bfloat16* c,
                const __nv_bfloat16* s, bool value, float* out) {
     float x[256];
     double sum = 0;
     for (int d = 0; d < 256; d++) {
-        x[d] = __bfloat162float(in[d]);
+        x[d] = in[d];
         sum += double(x[d]) * x[d];
     }
     if (!value) {
@@ -77,17 +77,18 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
     const int rows = seq * batch;
     std::mt19937 gen(917 + seq);
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
-    auto rand_bf = [&]() { return __float2bfloat16(zeros ? 0.f : dist(gen)); };
-    std::vector<__nv_bfloat16> q(rows * qh * 512), k(rows * kh * 256), v(k.size()), qn(256), kn(256),
+    auto rand_proj = [&]() { return zeros ? 0.f : dist(gen); };
+    std::vector<float> q(rows * qh * 512), k(rows * kh * 256), v(k.size());
+    std::vector<__nv_bfloat16> qn(256), kn(256),
         c(batch * rope * 32), s(c.size());
     for (auto& x : q) {
-        x = rand_bf();
+        x = rand_proj();
     }
     for (auto& x : k) {
-        x = rand_bf();
+        x = rand_proj();
     }
     for (auto& x : v) {
-        x = rand_bf();
+        x = rand_proj();
     }
     for (auto& x : qn) {
         x = __float2bfloat16(dist(gen) * .05f);
@@ -100,8 +101,8 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
         c[i] = __float2bfloat16(std::cos(a));
         s[i] = __float2bfloat16(std::sin(a));
     }
-    Device<__nv_bfloat16> dq(q.size()), dk(k.size()), dv(v.size()), dqn(256), dkn(256), dc(c.size()),
-        ds(s.size()), dg(rows * qh * 256);
+    Device<float> dq(q.size()), dk(k.size()), dv(v.size()), dg(rows * qh * 256);
+    Device<__nv_bfloat16> dqn(256), dkn(256), dc(c.size()), ds(s.size());
     Device<std::int8_t> doq(rows * qh * 256), dok(batch * cap * kh * 256), dov(batch * cap * kh * 256);
     Device<__half> dqs(rows * qh * 4), dks(batch * cap * kh * 4), dvs(batch * cap * kh);
     Device<int> dp(1);
@@ -187,7 +188,7 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
                 reference(q.data() + a, qn.data(), cp, sp, false, ref);
                 validate(ref, oq.data() + out, sq.data() + (row * qh + h) * 4, true, "Q");
                 for (int d = 0; d < 256; d++) {
-                    if (__bfloat16_as_ushort(gate[out + d]) != __bfloat16_as_ushort(q[a + 256 + d])) {
+                    if (gate[out + d] != q[a + 256 + d]) {
                         std::fprintf(stderr, "gate mismatch\n");
                         std::exit(1);
                     }

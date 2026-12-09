@@ -31,22 +31,23 @@ constexpr int kQsaK8V8SignSeed = 11;
 // Maximum selected keys supported by the K8V8 simulation forward.
 constexpr int kQsaK8V8MaxSelected = 2051;
 
-// Prepare contiguous Q and causal K/V from BF16 projection outputs. RMSNorm,
+// Prepare contiguous Q and causal K/V from FP32 projection outputs. RMSNorm,
 // RoPE and Hadamard transforms use FP32 without a BF16 intermediate. Q/K use
 // signed H64D and four FP16 scales; V uses H256 and one FP16 scale. The gate
-// is copied from the interleaved Q projection. Caches are [B, capacity, Hkv, 256].
+// is copied from the interleaved Q projection as FP32. Caches are
+// [B, capacity, Hkv, 256].
 // If d_past_len is supplied it is read on device, including during graph replay;
 // the caller must keep d_past_len + seq_len within both capacities.
-void launch_qsa_k8v8_prepare(const void* q_proj_bf16,
-                             const void* k_proj_bf16,
-                             const void* v_proj_bf16,
+void launch_qsa_k8v8_prepare(const float* q_proj_f32,
+                             const float* k_proj_f32,
+                             const float* v_proj_f32,
                              const void* q_norm_bf16,
                              const void* k_norm_bf16,
                              const void* pos_cos_bf16,
                              const void* pos_sin_bf16,
                              void* q8_i8,
                              void* q8_scales_f16,
-                             void* gate_bf16,
+                             float* gate_f32,
                              void* k8_cache_i8,
                              void* k8_scales_f16,
                              void* v8_cache_i8,

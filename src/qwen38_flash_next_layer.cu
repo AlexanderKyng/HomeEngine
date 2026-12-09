@@ -2317,14 +2317,20 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
     const int idx_qk_dim = (attn.indexer_num_heads + 1) * idx_head_dim;
     const int max_blocks = std::max(1, S / attn.indexer_block_size);
     const int max_selected = attn.max_selected_tokens();
+    const bool native_k8v8 = qsa_kv_k8v8_enabled();
+    if (native_k8v8 && !use_exl3) {
+        throw std::invalid_argument("native QSA K8V8 requires EXL3 QKV projections with FP32 epilogues");
+    }
+    const auto qkv_output_type = native_k8v8 ? safetensors::DType::F32 : safetensors::DType::BF16;
 
-    qs.q_proj_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, 2 * q_dim});
-    qs.k_proj_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, kv_dim});
-    qs.v_proj_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, kv_dim});
+    qs.q_proj_out = cuda::DeviceTensor::allocate(pool, qkv_output_type, {M, 2 * q_dim});
+    qs.k_proj_out = cuda::DeviceTensor::allocate(pool, qkv_output_type, {M, kv_dim});
+    qs.v_proj_out = cuda::DeviceTensor::allocate(pool, qkv_output_type, {M, kv_dim});
     if (!qsa_kv_k8v8_enabled()) {
         qs.q_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
     }
-    qs.gate_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
+    qs.gate_states = cuda::DeviceTensor::allocate(
+        pool, native_k8v8 ? safetensors::DType::F32 : safetensors::DType::BF16, {M, q_dim});
     qs.attn_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
     qs.idx_qk_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, idx_qk_dim});
     qs.idx_q_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, idx_q_dim});
@@ -2652,6 +2658,42 @@ void run_linear_weight(LinearWeight& w,
         w.n,
         w.k,
         stream);
+}
+
+void run_qsa_linear_weight_f32(LinearWeight& w,
+                               cuda::DeviceTensor& input,
+                               cuda::DeviceTensor& output,
+                               int m,
+                               const LinearScratchRefs& s,
+                               cudaStream_t stream) {
+    if (w.mode != LayerPrecisionMode::Exl3) {
+        throw std::logic_error("native QSA K8V8 requires EXL3 QKV projections");
+    }
+    if (w.w8a8_prepared_i8) {
+        if (!s.w8a8_gemm || !s.w8a8_act_i8 || !s.w8a8_act_scales_f32 || !s.w8a8_accum_i32) {
+            throw std::logic_error("EXL3 W8A8 QKV projection scratch was not initialized");
+        }
+        const auto exl3 = w.exl3_w.ptrs();
+        cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+            input.data(), exl3.suh_f16, s.w8a8_act_i8->data_as<std::int8_t>(),
+            s.w8a8_act_scales_f32->data_as<float>(), m, w.k, stream);
+        s.w8a8_gemm->matmul_prepared_raw(
+            s.w8a8_act_i8->data(), w.w8a8_prepared_i8.data(), s.w8a8_accum_i32->data(),
+            m, w.n, w.k, stream);
+        cuda::exl3_w8a8_dequant_output_transform_f32(
+            s.w8a8_accum_i32->data_as<const std::int32_t>(),
+            s.w8a8_act_scales_f32->data_as<const float>(),
+            w.w8a8_scale_f32.data_as<const float>(), exl3.svh_f16,
+            output.data_as<float>(), m, w.n, 1, stream);
+        return;
+    }
+
+    cuda::Exl3LinearScratch lin_s{
+        s.exl3_lin_a_had_f16->data(),
+        s.exl3_lin_split_c_f32->data_as<float>(),
+        16,
+    };
+    cuda::exl3_linear_f32(input.data(), w.exl3_w.ptrs(), lin_s, output.data_as<float>(), m, stream);
 }
 
 }  // namespace
@@ -4728,9 +4770,15 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     }
 
     // 3. Linear projections for Main GQA Attention and QSA Indexer.
-    run_linear_weight(impl_->q_proj, hc_s.branch_in, qs.q_proj_out, m, lin_scratch, stream);
-    run_linear_weight(impl_->k_proj, hc_s.branch_in, qs.k_proj_out, m, lin_scratch, stream);
-    run_linear_weight(impl_->v_proj, hc_s.branch_in, qs.v_proj_out, m, lin_scratch, stream);
+    if (native_k8v8) {
+        run_qsa_linear_weight_f32(impl_->q_proj, hc_s.branch_in, qs.q_proj_out, m, lin_scratch, stream);
+        run_qsa_linear_weight_f32(impl_->k_proj, hc_s.branch_in, qs.k_proj_out, m, lin_scratch, stream);
+        run_qsa_linear_weight_f32(impl_->v_proj, hc_s.branch_in, qs.v_proj_out, m, lin_scratch, stream);
+    } else {
+        run_linear_weight(impl_->q_proj, hc_s.branch_in, qs.q_proj_out, m, lin_scratch, stream);
+        run_linear_weight(impl_->k_proj, hc_s.branch_in, qs.k_proj_out, m, lin_scratch, stream);
+        run_linear_weight(impl_->v_proj, hc_s.branch_in, qs.v_proj_out, m, lin_scratch, stream);
+    }
     run_linear_weight(impl_->idx_qk_proj, hc_s.branch_in, qs.idx_qk_out, m, lin_scratch, stream);
 
     // 4. QSA Indexer: prep normed+RoPE'd idx_q, cache unrotated idx_k, pool 4-token blocks, select Top-512.
@@ -4835,9 +4883,10 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     if (native_k8v8) {
         const int union_capacity = 4 * (max_selected / 4);
         launch_qsa_k8v8_prepare(
-            qs.q_proj_out.data(), qs.k_proj_out.data(), qs.v_proj_out.data(),
+            qs.q_proj_out.data_as<const float>(), qs.k_proj_out.data_as<const float>(),
+            qs.v_proj_out.data_as<const float>(),
             impl_->q_norm_w.data(), impl_->k_norm_w.data(), state.pos_cos.data(), state.pos_sin.data(),
-            qs.q8.data(), qs.q8_scales.data(), qs.gate_states.data(),
+            qs.q8.data(), qs.q8_scales.data(), qs.gate_states.data_as<float>(),
             state.k8_cache.data(), state.k8_scales.data(), state.v8_cache.data(), state.v8_scales.data(),
             batch_size, seq_len, past_len, state.max_seq_len, state.max_seq_len,
             local_q_heads, local_kv_heads, config_.attn.rotary_dim(), config_.rms_norm_eps, stream, d_past_ptr);
@@ -4846,7 +4895,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             qs.union_blocks.data_as<std::int32_t>(), qs.union_masks.data_as<std::uint8_t>(),
             qs.union_counts.data_as<std::int32_t>(), batch_size, seq_len, max_selected, union_capacity, stream);
         launch_qsa_k8v8_attention(
-            qs.q8.data_as<std::int8_t>(), qs.q8_scales.data(), qs.gate_states.data(),
+            qs.q8.data_as<std::int8_t>(), qs.q8_scales.data(), qs.gate_states.data_as<const float>(),
             state.k8_cache.data_as<std::int8_t>(), state.k8_scales.data(),
             state.v8_cache.data_as<std::int8_t>(), state.v8_scales.data(),
             qs.selected_indices.data_as<std::int32_t>(), qs.selected_counts.data_as<std::int32_t>(),

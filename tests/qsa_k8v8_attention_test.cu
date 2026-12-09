@@ -45,7 +45,7 @@ template <bool Long> void verify(bool graph) {
     std::mt19937 rng(1549);
     std::vector<std::int8_t> q(batch * seq * heads * dim), k(batch * cache * dim), v(batch * cache * dim);
     std::vector<__half> qs(batch * seq * heads * 4), ks(batch * cache * 4), vs(batch * cache);
-    std::vector<__nv_bfloat16> gate(batch * seq * heads * dim);
+    std::vector<float> gate(batch * seq * heads * dim);
     for (auto& x : q) {
         x = static_cast<int>(rng() % 61) - 30;
     }
@@ -65,7 +65,7 @@ template <bool Long> void verify(bool graph) {
         x = __float2half(0.002f + (rng() % 20) * 0.0004f);
     }
     for (auto& x : gate) {
-        x = __float2bfloat16((static_cast<int>(rng() % 101) - 50) * 0.02f);
+        x = (static_cast<int>(rng() % 101) - 50) * 0.02f;
     }
     std::vector<std::int32_t> indices(batch * seq * maxsel, -5), counts(batch * seq, 0),
         blocks(batch * groups * unioncap, -1), ucounts(batch * groups);
@@ -141,7 +141,8 @@ template <bool Long> void verify(bool graph) {
     }
     Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
     Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
-    Device<__nv_bfloat16> dgate(gate.size()), dout(gate.size());
+    Device<float> dgate(gate.size());
+    Device<__nv_bfloat16> dout(gate.size());
     Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(blocks.size()),
         ducounts(ucounts.size()), dpast(1);
     Device<std::uint8_t> dmasks(masks.size());
@@ -324,7 +325,7 @@ template <bool Long> void verify(bool graph) {
                     }
                     float expected =
                         (sum / 16) /
-                        (1 + std::exp(-__bfloat162float(gate[((b * seq + token) * 8 + qr % 8) * 256 + d])));
+                        (1 + std::exp(-gate[((b * seq + token) * 8 + qr % 8) * 256 + d]));
                     float actual = __bfloat162float(out[((b * seq + token) * 8 + qr % 8) * 256 + d]);
                     if (std::abs(actual - expected) > 0.003f + std::abs(expected) * 0.005f) {
                         std::fprintf(stderr, "output mismatch t=%d h=%d d=%d actual=%g expected=%g\n", token,
@@ -346,7 +347,7 @@ void verify_union_invariance() {
     std::vector<__half> ks(cache * 4), vs(cache);
     std::vector<std::int8_t> q_one(heads * dim), q_group(4 * heads * dim);
     std::vector<__half> qs_one(heads * 4), qs_group(4 * heads * 4);
-    std::vector<__nv_bfloat16> gate_one(heads * dim), gate_group(4 * heads * dim);
+    std::vector<float> gate_one(heads * dim), gate_group(4 * heads * dim);
     for (auto& x : k) x = static_cast<std::int8_t>(static_cast<int>(rng() % 101) - 50);
     for (auto& x : v) x = static_cast<std::int8_t>(static_cast<int>(rng() % 101) - 50);
     for (int i = 0; i < cache; ++i) {
@@ -357,12 +358,12 @@ void verify_union_invariance() {
     }
     for (auto& x : q_one) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
     for (auto& x : qs_one) x = __float2half(0.006f + (rng() % 17) * 0.0005f);
-    std::fill(gate_one.begin(), gate_one.end(), __float2bfloat16(0.0f));
+    std::fill(gate_one.begin(), gate_one.end(), 0.0f);
     std::copy(q_one.begin(), q_one.end(), q_group.begin());
     std::copy(qs_one.begin(), qs_one.end(), qs_group.begin());
     std::copy(gate_one.begin(), gate_one.end(), gate_group.begin());
     for (std::size_t i = heads * dim; i < gate_group.size(); ++i) {
-        gate_group[i] = __float2bfloat16(0.0f);
+        gate_group[i] = 0.0f;
     }
     for (int token = 1; token < 4; ++token) {
         for (int i = 0; i < heads * dim; ++i) {
@@ -402,12 +403,13 @@ void verify_union_invariance() {
     };
 
     auto run = [&](int seq, const std::vector<std::int8_t>& q,
-                   const std::vector<__half>& qs, const std::vector<__nv_bfloat16>& gate,
+                   const std::vector<__half>& qs, const std::vector<float>& gate,
                    auto& sel) {
         auto& [indices, counts, blocks, masks, union_counts, union_map] = sel;
         Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
         Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
-        Device<__nv_bfloat16> dgate(gate.size()), dout(gate.size());
+        Device<float> dgate(gate.size());
+        Device<__nv_bfloat16> dout(gate.size());
         Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(blocks.size()),
             ducounts(union_counts.size());
         Device<std::uint8_t> dmasks(masks.size());
