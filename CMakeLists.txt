@@ -602,6 +602,16 @@ if(BUILD_TESTING)
     target_include_directories(qsa_k8v8_attention_test PRIVATE include)
     target_link_libraries(qsa_k8v8_attention_test PRIVATE homeengine_runtime CUDA::cudart)
     add_test(NAME qsa_k8v8_attention COMMAND qsa_k8v8_attention_test)
+    add_test(NAME homeattention_k8v8_pv_u16_parity COMMAND qsa_k8v8_attention_test)
+    set_tests_properties(homeattention_k8v8_pv_u16_parity PROPERTIES
+        ENVIRONMENT "HOMEENGINE_QSA_K8V8_PV_U16=1"
+    )
+    add_test(NAME homeattention_k8v8_parity
+        COMMAND ${CMAKE_COMMAND}
+            "-DPREPARE_TEST=$<TARGET_FILE:qsa_k8v8_prepare_test>"
+            "-DATTENTION_TEST=$<TARGET_FILE:qsa_k8v8_attention_test>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/homeattention_k8v8_parity.cmake"
+    )
 
     add_executable(qsa_k8v8_state_test tests/qsa_k8v8_state_test.cu)
     target_include_directories(qsa_k8v8_state_test PRIVATE include)
