@@ -491,15 +491,17 @@ std::vector<float> decode_split_reference(const std::vector<std::int8_t>& q,
                                           int count,
                                           int past,
                                           int cache,
-                                          bool pv_u16) {
+                                          bool pv_u16,
+                                          bool split_scales) {
     constexpr int heads = 8, dim = 256, tile_keys = homeengine::runtime::kQsaK8V8DecodeKeysPerSplit;
-    float max_vscale = 0.0f;
-    for (int i = 0; i < count; ++i) {
-        if (selected[i] >= 0 && selected[i] < cache && selected[i] <= past) {
-            max_vscale = std::max(max_vscale, __half2float(vs[selected[i]]));
+    float global_max_vscale = 0.0f;
+    if (!split_scales) {
+        for (int i = 0; i < count; ++i) {
+            if (selected[i] >= 0 && selected[i] < cache && selected[i] <= past) {
+                global_max_vscale = std::max(global_max_vscale, __half2float(vs[selected[i]]));
+            }
         }
     }
-    const float weight_scale = max_vscale > 0.0f ? max_vscale / 255.0f : 1.0f;
     std::vector<float> output(heads * dim, 0.0f);
     for (int head = 0; head < heads; ++head) {
         std::vector<float> scores(count, -std::numeric_limits<float>::infinity());
@@ -530,6 +532,16 @@ std::vector<float> decode_split_reference(const std::vector<std::int8_t>& q,
             Partial part;
             for (int i = begin; i < end; ++i) part.max = std::max(part.max, scores[i]);
             if (part.max != -std::numeric_limits<float>::infinity()) {
+                float max_vscale = global_max_vscale;
+                if (split_scales) {
+                    for (int i = begin; i < end; ++i) {
+                        const int position = selected[i];
+                        if (position >= 0 && position < cache && position <= past) {
+                            max_vscale = std::max(max_vscale, __half2float(vs[position]));
+                        }
+                    }
+                }
+                const float weight_scale = max_vscale > 0.0f ? max_vscale / 255.0f : 1.0f;
                 std::vector<int> high(dim, 0), low(pv_u16 ? dim : 0, 0);
                 for (int i = begin; i < end; ++i) {
                     if (!std::isfinite(scores[i])) continue;
@@ -584,7 +596,7 @@ std::vector<float> decode_split_reference(const std::vector<std::int8_t>& q,
 }
 
 void verify_decode_split_graph(bool force_decode_split) {
-    constexpr int heads = 8, dim = 256, cache = 2112, maxsel = 2051, unioncap = 2048;
+    constexpr int heads = 8, dim = 256, cache = 2112, maxsel = 2051;
     std::mt19937 rng(11029);
     std::vector<std::int8_t> q(heads * dim), k(cache * dim), v(cache * dim);
     std::vector<__half> qs(heads * 4), ks(cache * 4), vs(cache);
@@ -597,28 +609,23 @@ void verify_decode_split_graph(bool force_decode_split) {
     for (int i = 0; i < cache; ++i) {
         vs[i] = __float2half(0.002f + (i % 37) * 0.0004f);
     }
-    vs[2050] = __float2half(0.08f); // A late selected-scale outlier must bound every split.
+    vs[2050] = __float2half(0.08f); // Future scale must not affect any causal split.
     for (auto& x : gate) x = (static_cast<int>(rng() % 101) - 50) * 0.02f;
 
-    std::vector<std::int32_t> indices(maxsel, -1), counts(1, 0), blocks(unioncap, -1), union_counts(1, 0);
-    std::vector<std::uint8_t> masks(unioncap, 0);
+    std::vector<std::int32_t> indices(maxsel, -1), counts(1, 0);
     Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
     Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
-    Device<float> dgate(gate.size()), partials(homeengine::runtime::kQsaK8V8DecodePartialFloats), dscale(1);
+    Device<float> dgate(gate.size()), partials(homeengine::runtime::kQsaK8V8DecodePartialFloats);
     Device<__nv_bfloat16> dout(gate.size());
-    Device<std::int32_t> dsel(indices.size()), dcounts(1), dblocks(blocks.size()), ducounts(1), dpast(1);
-    Device<std::uint8_t> dmasks(masks.size());
+    Device<std::int32_t> dsel(indices.size()), dcounts(1), dpast(1);
     dq.put(q); dk.put(k); dv.put(v); dqs.put(qs); dks.put(ks); dvs.put(vs); dgate.put(gate);
-    dblocks.put(blocks); dmasks.put(masks); ducounts.put(union_counts);
     cudaStream_t stream;
     check(cudaStreamCreate(&stream));
     auto launch = [&]() {
-        homeengine::runtime::launch_qsa_block_union(
-            dsel.p, dcounts.p, dblocks.p, dmasks.p, ducounts.p, 1, 1, maxsel, unioncap, stream);
         homeengine::runtime::launch_qsa_k8v8_attention(
-            dq.p, dqs.p, dgate.p, dk.p, dks.p, dv.p, dvs.p, dsel.p, dcounts.p, dblocks.p, dmasks.p,
-            ducounts.p, dout.p, 1, 1, 2048, cache, maxsel, unioncap, stream, dpast.p,
-            nullptr, nullptr, nullptr, 0, nullptr, nullptr, partials.p, dscale.p, force_decode_split);
+            dq.p, dqs.p, dgate.p, dk.p, dks.p, dv.p, dvs.p, dsel.p, dcounts.p,
+            nullptr, nullptr, nullptr, dout.p, 1, 1, 2048, cache, maxsel, 0, stream, dpast.p,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr, partials.p, force_decode_split);
     };
     cudaGraph_t graph;
     cudaGraphExec_t executable;
@@ -648,7 +655,7 @@ void verify_decode_split_graph(bool force_decode_split) {
         check(cudaStreamSynchronize(stream));
         const auto actual = dout.get(gate.size());
         const auto expected = decode_split_reference(q, qs, gate, k, ks, v, vs, indices, count, past,
-                                                     cache, pv_u16);
+                                                     cache, pv_u16, force_decode_split || count >= 256);
         if (!force_decode_split && count == 2051 && past == 2048) {
             future_scale_high_output = actual;
         }
@@ -707,7 +714,7 @@ void verify_decode_split_graph(bool force_decode_split) {
     check(cudaStreamSynchronize(stream));
     const auto invalid_index_output = dout.get(gate.size());
     const auto invalid_index_expected = decode_split_reference(
-        q, qs, gate, k, ks, v, vs, invalid_indices, 2051, past, cache, pv_u16);
+        q, qs, gate, k, ks, v, vs, invalid_indices, 2051, past, cache, pv_u16, true);
     for (std::size_t i = 0; i < invalid_index_output.size(); ++i) {
         const float got = __bfloat162float(invalid_index_output[i]);
         const float error = std::abs(got - invalid_index_expected[i]);
@@ -828,7 +835,7 @@ void verify_prefix_dispatch() {
         prefix, dq8.p, dqs.p, dgate.p, dk8.p, dks.p, dv8.p, dvs.p,
         dsel.p, dcounts.p, dblocks.p, dmasks.p, ducounts.p, actual.p,
         batch, seq, 0, cache, max_selected, union_capacity, heads, kv_heads, dim,
-        0, stream, nullptr, nullptr, nullptr);
+        0, stream, nullptr, nullptr);
     check(cudaGetLastError());
     check(cudaStreamSynchronize(stream));
 
@@ -857,7 +864,7 @@ void verify_prefix_dispatch() {
         prefix, dq8.p, dqs.p, dgate.p, dk8.p, dks.p, dv8.p, dvs.p,
         dsel.p + 255 * max_selected, dcounts.p + 255, dblocks.p, dmasks.p, ducounts.p, actual.p,
         1, 1, past_at_capture, cache, max_selected, union_capacity, heads, kv_heads, dim,
-        0, stream, dpast.p, nullptr, nullptr);
+        0, stream, dpast.p, nullptr);
     check(cudaStreamEndCapture(stream, &graph));
     check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
     for (const int past : {254, 255}) {

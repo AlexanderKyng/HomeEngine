@@ -2102,7 +2102,6 @@ struct QsaScratch {
     cuda::DeviceTensor union_masks;
     cuda::DeviceTensor union_counts;
     cuda::DeviceTensor k8v8_decode_partials;
-    cuda::DeviceTensor k8v8_decode_vscale;
     cuda::DeviceTensor prefix_gate_states;
     cuda::DeviceTensor qsa_tc_partial_f32;
     cuda::DeviceTensor vis_pos;
@@ -2281,7 +2280,6 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
         caps.push_back(groups * union_capacity);
         caps.push_back(groups * sizeof(std::int32_t));
         caps.push_back(B * kQsaK8V8DecodePartialFloats * sizeof(float));
-        caps.push_back(B * sizeof(float));
         caps.push_back(M * q_dim * sizeof(std::uint16_t));
         caps.push_back(M * q_dim * sizeof(std::uint16_t));
     }
@@ -2365,7 +2363,6 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
             pool, safetensors::DType::F32,
             {static_cast<std::int64_t>(B) *
              static_cast<std::int64_t>(kQsaK8V8DecodePartialFloats)});
-        qs.k8v8_decode_vscale = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {B});
         qs.prefix_gate_states = cuda::DeviceTensor::allocate(
             pool, safetensors::DType::BF16, {M, q_dim});
     }
@@ -4926,7 +4923,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             qs.union_counts.data_as<std::int32_t>(), qs.attn_out.data(), batch_size, seq_len, past_len,
             state.max_seq_len, max_selected, union_capacity, local_q_heads, local_kv_heads,
             config_.attn.head_dim, config_.layer_idx, stream, d_past_ptr,
-            qs.k8v8_decode_partials.data_as<float>(), qs.k8v8_decode_vscale.data_as<float>());
+            qs.k8v8_decode_partials.data_as<float>());
     } else {
         launch_qsa_prep_qkv_rope_cache(
             qs.q_proj_out.data(),
