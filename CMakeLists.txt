@@ -121,42 +121,12 @@ add_executable(qwen38_long_context_eval
 target_include_directories(qwen38_long_context_eval PRIVATE include)
 target_link_libraries(qwen38_long_context_eval PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 
-add_executable(qwen4_layer_footprint_probe
-    benchmarks/qwen4_layer_footprint_probe.cu
-    src/looped_qwen4_runtime.cu
-)
-target_include_directories(qwen4_layer_footprint_probe PRIVATE include)
-target_link_libraries(qwen4_layer_footprint_probe PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
-set_target_properties(qwen4_layer_footprint_probe PROPERTIES CUDA_ARCHITECTURES 86)
-
 add_executable(qwen4_decode_check
     benchmarks/qwen4_decode_check.cu
 )
 target_include_directories(qwen4_decode_check PRIVATE include)
 target_link_libraries(qwen4_decode_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_decode_check PROPERTIES CUDA_ARCHITECTURES 86)
-
-add_executable(qwen4_layer_chunkcheck
-    benchmarks/qwen4_layer_chunkcheck.cu
-    src/looped_qwen4_runtime.cu
-)
-target_include_directories(qwen4_layer_chunkcheck PRIVATE include)
-target_link_libraries(qwen4_layer_chunkcheck PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
-set_target_properties(qwen4_layer_chunkcheck PROPERTIES CUDA_ARCHITECTURES 86)
-
-add_executable(qwen4_tp2_chunkcheck
-    benchmarks/qwen4_tp2_chunkcheck.cu
-)
-target_include_directories(qwen4_tp2_chunkcheck PRIVATE include)
-target_link_libraries(qwen4_tp2_chunkcheck PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
-set_target_properties(qwen4_tp2_chunkcheck PROPERTIES CUDA_ARCHITECTURES 86)
-
-add_executable(qwen4_gdn_stagecheck
-    benchmarks/qwen4_gdn_stagecheck.cu
-)
-target_include_directories(qwen4_gdn_stagecheck PRIVATE include)
-target_link_libraries(qwen4_gdn_stagecheck PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
-set_target_properties(qwen4_gdn_stagecheck PROPERTIES CUDA_ARCHITECTURES 86)
 
 add_executable(looped_qwen4_bench
     benchmarks/looped_qwen4_bench.cu
@@ -174,13 +144,6 @@ add_executable(qsa_sm86_bench
 )
 set_target_properties(qsa_sm86_bench PROPERTIES CUDA_ARCHITECTURES 86)
 target_link_libraries(qsa_sm86_bench PRIVATE CUDA::cudart)
-
-add_executable(qsa_qwen4_capture_bench
-    benchmarks/qsa_qwen4_capture_bench.cu
-)
-target_include_directories(qsa_qwen4_capture_bench PRIVATE include)
-set_target_properties(qsa_qwen4_capture_bench PROPERTIES CUDA_ARCHITECTURES 86)
-target_link_libraries(qsa_qwen4_capture_bench PRIVATE homeengine_runtime CUDA::cudart)
 
 find_package(OpenMP REQUIRED)
 
