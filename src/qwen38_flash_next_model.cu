@@ -1481,8 +1481,11 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
                                                 layer.gdn.recurrent_state.byte_size();
             } else {
                 report.qsa_state_bytes += layer.qsa.k_cache.byte_size() + layer.qsa.v_cache.byte_size() +
-                    layer.qsa.indexer_k_cache.byte_size() + layer.qsa.pos_cos.byte_size() +
-                    layer.qsa.pos_sin.byte_size() + layer.qsa.valid_mask.byte_size();
+                    layer.qsa.k8_cache.byte_size() + layer.qsa.k8_scales.byte_size() +
+                    layer.qsa.v8_cache.byte_size() + layer.qsa.v8_scales.byte_size() +
+                    layer.qsa.indexer_k_cache.byte_size() + layer.qsa.block_keys.byte_size() +
+                    layer.qsa.pos_cos.byte_size() + layer.qsa.pos_sin.byte_size() +
+                    layer.qsa.valid_mask.byte_size() + layer.qsa.d_past_len.byte_size();
             }
         }
     }

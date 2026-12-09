@@ -473,6 +473,7 @@ std::vector<std::size_t> cuda_used_by_device() {
 }
 
 std::vector<std::uint8_t> copy_tensor_bytes(const homeengine::cuda::DeviceTensor& tensor) {
+    if (!tensor) return {};
     std::vector<std::uint8_t> bytes(tensor.byte_size());
     int original = 0;
     cuda_check(cudaGetDevice(&original), "get CUDA device for state comparison");
@@ -498,6 +499,10 @@ std::uint64_t hash_state(const homeengine::runtime::Qwen38FlashNextTextState& st
         } else {
             mix(layer.qsa.k_cache);
             mix(layer.qsa.v_cache);
+            mix(layer.qsa.k8_cache);
+            mix(layer.qsa.k8_scales);
+            mix(layer.qsa.v8_cache);
+            mix(layer.qsa.v8_scales);
             mix(layer.qsa.indexer_k_cache);
             mix(layer.qsa.pos_cos);
             mix(layer.qsa.pos_sin);
