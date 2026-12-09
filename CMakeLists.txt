@@ -602,6 +602,18 @@ if(BUILD_TESTING)
     target_include_directories(qsa_k8v8_attention_test PRIVATE include)
     target_link_libraries(qsa_k8v8_attention_test PRIVATE homeengine_runtime CUDA::cudart)
     add_test(NAME qsa_k8v8_attention COMMAND qsa_k8v8_attention_test)
+
+    add_executable(qsa_k8v8_state_test tests/qsa_k8v8_state_test.cu)
+    target_include_directories(qsa_k8v8_state_test PRIVATE include)
+    target_link_libraries(qsa_k8v8_state_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME qsa_k8v8_state_native COMMAND qsa_k8v8_state_test native)
+    set_tests_properties(qsa_k8v8_state_native PROPERTIES ENVIRONMENT "HOMEENGINE_QSA_KV_K8V8=1;HOMEENGINE_QSA_K8V8=off")
+    add_test(NAME qsa_k8v8_state_default COMMAND qsa_k8v8_state_test bf16)
+    set_tests_properties(qsa_k8v8_state_default PROPERTIES ENVIRONMENT "HOMEENGINE_QSA_KV_K8V8=0;HOMEENGINE_QSA_K8V8=off")
+    add_test(NAME qsa_k8v8_state_conflict COMMAND qsa_k8v8_state_test conflict)
+    set_tests_properties(qsa_k8v8_state_conflict PROPERTIES ENVIRONMENT "HOMEENGINE_QSA_KV_K8V8=1;HOMEENGINE_QSA_K8V8=h64d-g64")
+    add_test(NAME qsa_k8v8_state_legacy COMMAND qsa_k8v8_state_test legacy)
+    set_tests_properties(qsa_k8v8_state_legacy PROPERTIES ENVIRONMENT "HOMEENGINE_QSA_KV_K8V8=0;HOMEENGINE_QSA_K8V8=h64d-g64")
     set_tests_properties(qsa_dense_attention PROPERTIES
         PASS_REGULAR_EXPRESSION "QSA_DENSE_ATTENTION_TEST_STATUS: PASS"
         TIMEOUT 120

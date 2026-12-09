@@ -2050,6 +2050,14 @@ std::size_t qsa_sparse_gqa_tc_workspace_bytes(int max_rows,
            static_cast<std::size_t>(head_dim + 2) * sizeof(float);
 }
 
+bool qsa_kv_k8v8_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HOMEENGINE_QSA_KV_K8V8");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
                              int batch,
                              int max_seq,
@@ -2059,12 +2067,23 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
     }
     batch_size = batch;
     max_seq_len = max_seq;
-    k_cache = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16,
-        {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
-    v_cache = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16,
-        {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
+    const bool native_k8v8 = qsa_kv_k8v8_enabled();
+    if (native_k8v8 && qsa_k8v8_enabled()) {
+        throw std::invalid_argument("native QSA K8V8 and legacy simulation cannot be enabled together");
+    }
+    if (native_k8v8 && (cfg.num_attention_heads != 8 || cfg.num_key_value_heads != 1 ||
+                        cfg.head_dim != 256 || cfg.rotary_dim() != 64 ||
+                        cfg.indexer_block_size != 4 || cfg.indexer_topk_blocks != 512)) {
+        throw std::invalid_argument("native QSA K8V8 requires Qwen4 TP=2 attention geometry");
+    }
+    if (!native_k8v8) {
+        k_cache = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::BF16,
+            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
+        v_cache = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::BF16,
+            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
+    }
     indexer_k_cache = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::BF16,
         {batch, max_seq, cfg.indexer_head_dim});
@@ -2082,7 +2101,7 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         pool, safetensors::DType::U8, {batch, max_seq});
     d_past_len = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::I32, {1});
-    if (qsa_k8v8_enabled()) {
+    if (native_k8v8 || qsa_k8v8_enabled()) {
         k8_cache = cuda::DeviceTensor::allocate(
             pool, safetensors::DType::I8,
             {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
@@ -2098,11 +2117,13 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
 }
 
 void QsaLayerState::reset(cudaStream_t stream) {
-    if (!k_cache || !v_cache || !indexer_k_cache || !block_keys || !pos_cos || !pos_sin ||
+    if ((!qsa_kv_k8v8_enabled() && (!k_cache || !v_cache)) ||
+        (qsa_kv_k8v8_enabled() && (!k8_cache || !k8_scales || !v8_cache || !v8_scales)) ||
+        !indexer_k_cache || !block_keys || !pos_cos || !pos_sin ||
         !valid_mask || !d_past_len) {
         throw std::logic_error("QsaLayerState::reset called on unallocated state");
     }
-    cuda::DeviceGuard guard(k_cache.device());
+    cuda::DeviceGuard guard(indexer_k_cache.device());
     auto zero_buf = [&](cuda::DeviceTensor& t, const char* name) {
         if (stream != nullptr) {
             cuda::cuda_check(cudaMemsetAsync(t.data(), 0, t.byte_size(), stream), name);
@@ -2110,8 +2131,8 @@ void QsaLayerState::reset(cudaStream_t stream) {
             cuda::cuda_check(cudaMemset(t.data(), 0, t.byte_size()), name);
         }
     };
-    zero_buf(k_cache, "reset qsa k_cache");
-    zero_buf(v_cache, "reset qsa v_cache");
+    if (k_cache) zero_buf(k_cache, "reset qsa k_cache");
+    if (v_cache) zero_buf(v_cache, "reset qsa v_cache");
     zero_buf(indexer_k_cache, "reset qsa indexer_k_cache");
     zero_buf(block_keys, "reset qsa block_keys");
     zero_buf(pos_cos, "reset qsa pos_cos");

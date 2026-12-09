@@ -114,6 +114,9 @@ struct QsaLayerState {
     void reset(cudaStream_t stream = nullptr);
 };
 
+// Selects the experimental INT8-only QSA cache and attention path at startup.
+bool qsa_kv_k8v8_enabled() noexcept;
+
 // Precomputes interleaved M-RoPE cos/sin into state.pos_cos / state.pos_sin at positions [past_len .. past_len + seq_len - 1].
 // If position_ids_3bt_dev is nullptr, uses sequential positions [past_len + t] for T, H, W streams.
 void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,

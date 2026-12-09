@@ -1,6 +1,8 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
 #include "homeengine/runtime_profile.hpp"
 #include "homeengine/qsa_k8v8.hpp"
+#include "homeengine/qsa_block_union.hpp"
+#include "homeengine/qsa_k8v8_attention.hpp"
 
 #include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/exl3_kernel.hpp"
@@ -2094,6 +2096,11 @@ struct QsaScratch {
     cuda::DeviceTensor decode_candidates;
     cuda::DeviceTensor selected_indices;
     cuda::DeviceTensor selected_counts;
+    cuda::DeviceTensor q8;
+    cuda::DeviceTensor q8_scales;
+    cuda::DeviceTensor union_blocks;
+    cuda::DeviceTensor union_masks;
+    cuda::DeviceTensor union_counts;
     cuda::DeviceTensor qsa_tc_partial_f32;
     cuda::DeviceTensor vis_pos;
     cuda::DeviceTensor vis_prefix;
@@ -2247,7 +2254,9 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(M * (2 * q_dim) * sizeof(std::uint16_t));
     caps.push_back(M * kv_dim * sizeof(std::uint16_t));
     caps.push_back(M * kv_dim * sizeof(std::uint16_t));
-    caps.push_back(M * q_dim * sizeof(std::uint16_t));
+    if (!qsa_kv_k8v8_enabled()) {
+        caps.push_back(M * q_dim * sizeof(std::uint16_t));
+    }
     caps.push_back(M * q_dim * sizeof(std::uint16_t));
     caps.push_back(M * q_dim * sizeof(std::uint16_t));
     caps.push_back(M * idx_qk_dim * sizeof(std::uint16_t));
@@ -2260,9 +2269,20 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(B * ((max_blocks + 2047) / 2048) * 512 * sizeof(std::int32_t));
     caps.push_back(M * max_selected * sizeof(std::int32_t));
     caps.push_back(M * sizeof(std::int32_t));
+    if (qsa_kv_k8v8_enabled()) {
+        const std::size_t groups = B * ((M / B + 3) / 4);
+        const std::size_t union_capacity = 4 * (max_selected / 4);
+        caps.push_back(M * q_dim);
+        caps.push_back(M * static_cast<std::size_t>(attn.num_attention_heads) * 4 * sizeof(std::uint16_t));
+        caps.push_back(groups * union_capacity * sizeof(std::int32_t));
+        caps.push_back(groups * union_capacity);
+        caps.push_back(groups * sizeof(std::int32_t));
+    }
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
-    caps.push_back(qsa_sparse_gqa_tc_workspace_bytes(
-        static_cast<int>(M), attn.max_selected_tokens(), attn.num_attention_heads, attn.head_dim));
+    if (!qsa_kv_k8v8_enabled()) {
+        caps.push_back(qsa_sparse_gqa_tc_workspace_bytes(
+            static_cast<int>(M), attn.max_selected_tokens(), attn.num_attention_heads, attn.head_dim));
+    }
 #endif
     caps.push_back(B * S * sizeof(std::int32_t));
     caps.push_back(B * S * sizeof(std::int32_t));
@@ -2301,7 +2321,9 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
     qs.q_proj_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, 2 * q_dim});
     qs.k_proj_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, kv_dim});
     qs.v_proj_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, kv_dim});
-    qs.q_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
+    if (!qsa_kv_k8v8_enabled()) {
+        qs.q_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
+    }
     qs.gate_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
     qs.attn_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
     qs.idx_qk_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, idx_qk_dim});
@@ -2317,12 +2339,26 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
         {B, ((max_blocks + 2047) / 2048) * 512});
     qs.selected_indices = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M, max_selected});
     qs.selected_counts = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {M});
+    if (qsa_kv_k8v8_enabled()) {
+        const int groups = B * ((M / B + 3) / 4);
+        const int union_capacity = 4 * (max_selected / 4);
+        qs.q8 = cuda::DeviceTensor::allocate(pool, safetensors::DType::I8, {M, q_dim});
+        qs.q8_scales = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F16, {M, attn.num_attention_heads, 4});
+        qs.union_blocks = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::I32, {groups, union_capacity});
+        qs.union_masks = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::U8, {groups, union_capacity});
+        qs.union_counts = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {groups});
+    }
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
-    const std::size_t qsa_tc_workspace_bytes = qsa_sparse_gqa_tc_workspace_bytes(
-        M, max_selected, attn.num_attention_heads, attn.head_dim);
-    qs.qsa_tc_partial_f32 = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::F32,
-        {static_cast<std::int64_t>(qsa_tc_workspace_bytes / sizeof(float))});
+    if (!qsa_kv_k8v8_enabled()) {
+        const std::size_t qsa_tc_workspace_bytes = qsa_sparse_gqa_tc_workspace_bytes(
+            M, max_selected, attn.num_attention_heads, attn.head_dim);
+        qs.qsa_tc_partial_f32 = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F32,
+            {static_cast<std::int64_t>(qsa_tc_workspace_bytes / sizeof(float))});
+    }
 #endif
     qs.vis_pos = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {B, S});
     qs.vis_prefix = cuda::DeviceTensor::allocate(pool, safetensors::DType::I32, {B, S});
@@ -3935,13 +3971,16 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
                                      sizeof(std::uint8_t);
     const std::size_t k8_scales_bytes = B * S * local_kv_heads * 4 * sizeof(std::uint16_t);
     const std::size_t v8_scales_bytes = B * S * local_kv_heads * 1 * sizeof(std::uint16_t);
-    const bool k8v8 = qsa_k8v8_enabled();
+    const bool native_k8v8 = qsa_kv_k8v8_enabled();
+    const bool k8v8 = native_k8v8 || qsa_k8v8_enabled();
 
     std::vector<std::size_t> caps;
     caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * (k8v8 ? 12 : 8));
     for (int i = 0; i < cfg.max_state_slots; ++i) {
-        caps.push_back(kv_bytes);
-        caps.push_back(kv_bytes);
+        if (!native_k8v8) {
+            caps.push_back(kv_bytes);
+            caps.push_back(kv_bytes);
+        }
         caps.push_back(idx_k_bytes);
         caps.push_back(idx_blk_bytes);
         caps.push_back(pos_bytes);
@@ -4618,9 +4657,15 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         seq_len <= 0 || seq_len > config_.effective_max_forward_seq_len()) {
         throw std::invalid_argument("forward: batch_size or seq_len exceeds FullAttentionConfig bounds");
     }
+    const bool native_k8v8 = qsa_kv_k8v8_enabled();
     if (state.batch_size != batch_size || state.max_seq_len != config_.max_seq_len ||
-        !state.k_cache || !state.v_cache || !state.indexer_k_cache) {
+        (!native_k8v8 && (!state.k_cache || !state.v_cache)) ||
+        (native_k8v8 && (!state.k8_cache || !state.k8_scales || !state.v8_cache || !state.v8_scales)) ||
+        !state.indexer_k_cache) {
         throw std::invalid_argument("forward: QsaLayerState does not match config or is unallocated");
+    }
+    if (native_k8v8 && (valid_mask_u8 != nullptr || !state.all_valid_history)) {
+        throw std::invalid_argument("native QSA K8V8 does not support padded sequences");
     }
     if (state.current_seq_len + seq_len > state.max_seq_len) {
         throw std::out_of_range("forward: sequence length exceeds QsaLayerState::max_seq_len");
@@ -4786,101 +4831,124 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         d_past_ptr,
         qs.decode_candidates.data_as<std::int32_t>());
 
-    // 5. Main GQA: split Q/gate, apply zero-centered q/k_norm + partial RoPE, update K/V cache, sparse GQA + sigmoid(gate).
-    launch_qsa_prep_qkv_rope_cache(
-        qs.q_proj_out.data(),
-        qs.k_proj_out.data(),
-        qs.v_proj_out.data(),
-        impl_->q_norm_w.data(),
-        impl_->k_norm_w.data(),
-        state.pos_cos.data(),
-        state.pos_sin.data(),
-        qs.q_states.data(),
-        qs.gate_states.data(),
-        state.k_cache.data(),
-        state.v_cache.data(),
-        batch_size,
-        seq_len,
-        past_len,
-        state.max_seq_len,
-        state.max_seq_len,
-        local_q_heads,
-        local_kv_heads,
-        config_.attn.head_dim,
-        config_.attn.rotary_dim(),
-        config_.rms_norm_eps,
-        stream,
-        d_past_ptr);
-
-    if (qsa_k8v8_enabled()) {
-        // HomeAttention-K8V8 Step 1: opt-in INT8 K/V simulation path. The cache is
-        // quantized at write time from the freshly written BF16 positions, then the
-        // sparse GQA runs over the INT8 caches. Default path is untouched while off.
-        if (!state.k8_cache || !state.k8_scales || !state.v8_cache || !state.v8_scales) {
-            throw std::logic_error("K8V8 enabled but INT8 QSA caches are not allocated");
-        }
-        launch_qsa_k8v8_quant_cache(
+    // 5. Main GQA: prepare Q/K/V and run sparse attention.
+    if (native_k8v8) {
+        const int union_capacity = 4 * (max_selected / 4);
+        launch_qsa_k8v8_prepare(
+            qs.q_proj_out.data(), qs.k_proj_out.data(), qs.v_proj_out.data(),
+            impl_->q_norm_w.data(), impl_->k_norm_w.data(), state.pos_cos.data(), state.pos_sin.data(),
+            qs.q8.data(), qs.q8_scales.data(), qs.gate_states.data(),
+            state.k8_cache.data(), state.k8_scales.data(), state.v8_cache.data(), state.v8_scales.data(),
+            batch_size, seq_len, past_len, state.max_seq_len, state.max_seq_len,
+            local_q_heads, local_kv_heads, config_.attn.rotary_dim(), config_.rms_norm_eps, stream, d_past_ptr);
+        launch_qsa_block_union(
+            qs.selected_indices.data_as<std::int32_t>(), qs.selected_counts.data_as<std::int32_t>(),
+            qs.union_blocks.data_as<std::int32_t>(), qs.union_masks.data_as<std::uint8_t>(),
+            qs.union_counts.data_as<std::int32_t>(), batch_size, seq_len, max_selected, union_capacity, stream);
+        launch_qsa_k8v8_attention(
+            qs.q8.data_as<std::int8_t>(), qs.q8_scales.data(), qs.gate_states.data(),
+            state.k8_cache.data_as<std::int8_t>(), state.k8_scales.data(),
+            state.v8_cache.data_as<std::int8_t>(), state.v8_scales.data(),
+            qs.selected_indices.data_as<std::int32_t>(), qs.selected_counts.data_as<std::int32_t>(),
+            qs.union_blocks.data_as<std::int32_t>(), qs.union_masks.data_as<std::uint8_t>(),
+            qs.union_counts.data_as<std::int32_t>(), qs.attn_out.data(), batch_size, seq_len, past_len,
+            state.max_seq_len, max_selected, union_capacity, stream, d_past_ptr);
+    } else {
+        launch_qsa_prep_qkv_rope_cache(
+            qs.q_proj_out.data(),
+            qs.k_proj_out.data(),
+            qs.v_proj_out.data(),
+            impl_->q_norm_w.data(),
+            impl_->k_norm_w.data(),
+            state.pos_cos.data(),
+            state.pos_sin.data(),
+            qs.q_states.data(),
+            qs.gate_states.data(),
             state.k_cache.data(),
             state.v_cache.data(),
-            state.k8_cache.data(),
-            state.k8_scales.data(),
-            state.v8_cache.data(),
-            state.v8_scales.data(),
             batch_size,
             seq_len,
             past_len,
             state.max_seq_len,
-            local_kv_heads,
-            config_.attn.head_dim,
-            stream,
-            d_past_ptr);
-        launch_qsa_k8v8_forward(
-            qs.q_states.data(),
-            qs.gate_states.data(),
-            state.k_cache.data(),
-            state.k8_cache.data(),
-            state.k8_scales.data(),
-            state.v8_cache.data(),
-            state.v8_scales.data(),
-            qs.selected_indices.data_as<std::int32_t>(),
-            qs.selected_counts.data_as<std::int32_t>(),
-            qs.attn_out.data(),
-            batch_size,
-            seq_len,
-            config_.max_seq_len,
-            max_selected,
+            state.max_seq_len,
             local_q_heads,
             local_kv_heads,
             config_.attn.head_dim,
+            config_.attn.rotary_dim(),
+            config_.rms_norm_eps,
             stream,
             d_past_ptr);
-    } else {
-        launch_qsa_sparse_gqa_forward(
-            qs.q_states.data(),
-            qs.gate_states.data(),
-            state.k_cache.data(),
-            state.v_cache.data(),
-            qs.selected_indices.data_as<std::int32_t>(),
-            qs.selected_counts.data_as<std::int32_t>(),
-            qs.attn_out.data(),
-            batch_size,
-            seq_len,
-            config_.max_seq_len,
-            max_selected,
-            local_q_heads,
-            local_kv_heads,
-            config_.attn.head_dim,
-            past_len,
-            config_.layer_idx,
-            stream,
+
+        if (qsa_k8v8_enabled()) {
+            // HomeAttention-K8V8 Step 1: opt-in INT8 K/V simulation path. The cache is
+            // quantized at write time from the freshly written BF16 positions, then the
+            // sparse GQA runs over the INT8 caches. Default path is untouched while off.
+            if (!state.k8_cache || !state.k8_scales || !state.v8_cache || !state.v8_scales) {
+                throw std::logic_error("K8V8 enabled but INT8 QSA caches are not allocated");
+            }
+            launch_qsa_k8v8_quant_cache(
+                state.k_cache.data(),
+                state.v_cache.data(),
+                state.k8_cache.data(),
+                state.k8_scales.data(),
+                state.v8_cache.data(),
+                state.v8_scales.data(),
+                batch_size,
+                seq_len,
+                past_len,
+                state.max_seq_len,
+                local_kv_heads,
+                config_.attn.head_dim,
+                stream,
+                d_past_ptr);
+            launch_qsa_k8v8_forward(
+                qs.q_states.data(),
+                qs.gate_states.data(),
+                state.k_cache.data(),
+                state.k8_cache.data(),
+                state.k8_scales.data(),
+                state.v8_cache.data(),
+                state.v8_scales.data(),
+                qs.selected_indices.data_as<std::int32_t>(),
+                qs.selected_counts.data_as<std::int32_t>(),
+                qs.attn_out.data(),
+                batch_size,
+                seq_len,
+                config_.max_seq_len,
+                max_selected,
+                local_q_heads,
+                local_kv_heads,
+                config_.attn.head_dim,
+                stream,
+                d_past_ptr);
+        } else {
+            launch_qsa_sparse_gqa_forward(
+                qs.q_states.data(),
+                qs.gate_states.data(),
+                state.k_cache.data(),
+                state.v_cache.data(),
+                qs.selected_indices.data_as<std::int32_t>(),
+                qs.selected_counts.data_as<std::int32_t>(),
+                qs.attn_out.data(),
+                batch_size,
+                seq_len,
+                config_.max_seq_len,
+                max_selected,
+                local_q_heads,
+                local_kv_heads,
+                config_.attn.head_dim,
+                past_len,
+                config_.layer_idx,
+                stream,
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
-            qs.qsa_tc_partial_f32.data(),
-            qs.qsa_tc_partial_f32.byte_size(),
+                qs.qsa_tc_partial_f32.data(),
+                qs.qsa_tc_partial_f32.byte_size(),
 #else
-            nullptr,
-            0,
+                nullptr,
+                0,
 #endif
-            d_past_ptr);
+                d_past_ptr);
+        }
     }
 
     state.current_seq_len = total_kv_len;
