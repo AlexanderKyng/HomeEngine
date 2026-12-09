@@ -20,6 +20,10 @@ void check(cudaError_t s) {
         std::exit(1);
     }
 }
+bool pv_u16_enabled() {
+    const char* value = std::getenv("HOMEENGINE_QSA_K8V8_PV_U16");
+    return value && value[0] == '1' && value[1] == '\0';
+}
 template <class T> struct Device {
     T* p = nullptr;
     explicit Device(std::size_t n) {
@@ -128,6 +132,7 @@ template <bool Long> void verify(bool graph) {
         }
     }
     std::vector<float> row_weight_scales(batch * seq, 1.0f);
+    const bool pv_u16 = pv_u16_enabled();
     for (int row = 0; row < batch * seq; ++row) {
         float max_vscale = 0.0f;
         const int batch_idx = row / seq;
@@ -149,7 +154,7 @@ template <bool Long> void verify(bool graph) {
     constexpr std::size_t db_count = batch * groups * debug_tiles * 32 * 32;
     constexpr std::size_t qk_count = db_count * 4, pv_count = batch * groups * debug_tiles * 32 * 256;
     Device<float> dlog(db_count), dprob(db_count);
-    Device<std::uint8_t> dweights(db_count);
+    Device<std::uint8_t> dweights(db_count * (pv_u16 ? 2 : 1));
     Device<std::int32_t> dqk(qk_count), dpv(pv_count);
     dq.put(q);
     dk.put(k);
@@ -197,7 +202,7 @@ template <bool Long> void verify(bool graph) {
     auto out = dout.get(gate.size());
     auto log = dlog.get(db_count);
     auto prob = dprob.get(db_count);
-    auto weights = dweights.get(db_count);
+    auto weights = dweights.get(db_count * (pv_u16 ? 2 : 1));
     auto qk = dqk.get(qk_count);
     auto pv = dpv.get(pv_count);
     for (int b = 0; b < batch; ++b) {
@@ -274,39 +279,54 @@ template <bool Long> void verify(bool graph) {
                         sum += ps[key];
                     }
                     const float scale = row_weight_scales[b * seq + token];
+                    int effective_weights[32] = {}, debug_effective_weights[32] = {};
                     for (int key = 0; key < 32; ++key) {
                         const auto di = ((gi * debug_tiles + tile) * 32 + qr) * 32 + key;
                         if (std::abs(prob[di] - ps[key]) > 2e-6f) {
                             std::fprintf(stderr, "prob mismatch\n");
                             std::exit(1);
                         }
-                        int ref =
-                            pos[key] >= 0
-                                ? std::max(
-                                      0, std::min(255, int(std::nearbyint(
-                                                           ps[key] * __half2float(vs[b * cache + pos[key]]) /
-                                                           scale))))
-                                : 0;
-                        if (std::abs(int(weights[di]) - ref) > 1) {
-                            std::fprintf(stderr, "weights mismatch\n");
+                        const float scaled = pos[key] >= 0
+                            ? std::clamp(
+                                  ps[key] * __half2float(vs[b * cache + pos[key]]) / scale, 0.0f, 255.0f)
+                            : 0.0f;
+                        int high = 0, low = 0;
+                        if (pv_u16) {
+                            high = std::clamp(static_cast<int>(std::floor(scaled)), 0, 255);
+                            low = std::clamp(static_cast<int>(std::nearbyint((scaled - high) * 255.0f)), 0, 255);
+                        } else {
+                            high = std::clamp(static_cast<int>(std::nearbyint(scaled)), 0, 255);
+                        }
+                        const int gpu_high = int(weights[pv_u16 ? 2 * di : di]);
+                        const int gpu_low = pv_u16 ? int(weights[2 * di + 1]) : 0;
+                        if ((pv_u16 && std::abs(gpu_high * 255 + gpu_low - high * 255 - low) > 1) ||
+                            (!pv_u16 && std::abs(int(weights[di]) - high) > 1)) {
+                            std::fprintf(stderr,
+                                         "weights mismatch q=%d key=%d actual=(%d,%d) ref=(%d,%d) scaled=%.9g\n",
+                                         qr, key, gpu_high, gpu_low, high, low, scaled);
                             std::exit(1);
                         }
+                        effective_weights[key] = pv_u16 ? high * 255 + low : int(weights[di]);
+                        debug_effective_weights[key] = pv_u16
+                            ? gpu_high * 255 + gpu_low
+                            : int(weights[di]);
                     }
                     for (int d = 0; d < 256; ++d) {
-                        int p = 0;
+                        int p = 0, debug_p = 0;
                         for (int key = 0; key < 32; ++key) {
                             if (pos[key] >= 0) {
-                                p += int(v[(b * cache + pos[key]) * 256 + d]) *
-                                     int(weights[((gi * debug_tiles + tile) * 32 + qr) * 32 + key]);
+                                const int value = int(v[(b * cache + pos[key]) * 256 + d]);
+                                p += value * effective_weights[key];
+                                debug_p += value * debug_effective_weights[key];
                             }
                         }
                         const auto pi = ((gi * debug_tiles + tile) * 32 + qr) * 256 + d;
-                        if (pv[pi] != p) {
+                        if (pv[pi] != debug_p) {
                             std::fprintf(stderr, "PV mismatch g=%d tile=%d q=%d d=%d actual=%d ref=%d\n", g,
-                                         tile, qr, d, pv[pi], p);
+                                         tile, qr, d, pv[pi], debug_p);
                             std::exit(1);
                         }
-                        accum[qr][d] = accum[qr][d] * alpha + p * scale;
+                        accum[qr][d] = accum[qr][d] * alpha + p * (pv_u16 ? scale / 255.0f : scale);
                     }
                     l[qr] = l[qr] * alpha + sum;
                     m[qr] = newmax;

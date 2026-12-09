@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace homeengine::runtime {
@@ -41,6 +42,14 @@ __device__ __forceinline__ std::uint32_t pack4(int a, int b, int c, int d) {
            (static_cast<unsigned>(c & 255) << 16) | (static_cast<unsigned>(d & 255) << 24);
 }
 
+bool qsa_k8v8_pv_u16_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HOMEENGINE_QSA_K8V8_PV_U16");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 struct Shared {
     alignas(16) std::int8_t query[32][256];
     alignas(16) std::int8_t key[32][256];
@@ -61,10 +70,12 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
     const __half* ks, const std::int8_t* v8, const __half* vs, const std::int32_t* selected,
     const std::int32_t* counts, const std::int32_t* blocks, const std::uint8_t* masks,
     const std::int32_t* union_counts, __nv_bfloat16* output, int seq_len, int past_len, int cache_capacity,
-    int max_selected, int union_capacity, int groups_per_batch, const int* d_past, float* debug_logits,
+    int max_selected, int union_capacity, int groups_per_batch, const int* d_past, bool pv_u16,
+    float* debug_logits,
     float* debug_prob, std::uint8_t* debug_weights, int debug_tiles, std::int32_t* debug_qk,
     std::int32_t* debug_pv) {
     __shared__ Shared sh;
+    extern __shared__ std::uint8_t weight_low[];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const int group_id = lane >> 2, sub = lane & 3;
@@ -254,9 +265,18 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int key = sub * 4 + (i & 3) + (i >= 4 ? 16 : 0);
-            const int quant =
-                min(255, max(0, __float2int_rn(probabilities[i] * sh.vscale[key] / weight_scale)));
-            sh.weights[qr][key] = static_cast<std::uint8_t>(quant);
+            const float scaled = fminf(
+                255.0f, fmaxf(0.0f, probabilities[i] * sh.vscale[key] / weight_scale));
+            const int high = pv_u16
+                ? min(255, max(0, static_cast<int>(floorf(scaled))))
+                : min(255, max(0, __float2int_rn(scaled)));
+            const int low = pv_u16
+                ? min(255, max(0, __float2int_rn((scaled - high) * 255.0f)))
+                : 0;
+            sh.weights[qr][key] = static_cast<std::uint8_t>(high);
+            if (pv_u16) {
+                weight_low[qr * 32 + key] = static_cast<std::uint8_t>(low);
+            }
             if (tile < debug_tiles) {
                 const std::size_t di =
                     ((static_cast<std::size_t>(group_index) * debug_tiles + tile) * 32 + qr) * 32 + key;
@@ -267,7 +287,12 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
                     debug_prob[di] = probabilities[i];
                 }
                 if (debug_weights) {
-                    debug_weights[di] = static_cast<std::uint8_t>(quant);
+                    if (pv_u16) {
+                        debug_weights[2 * di] = static_cast<std::uint8_t>(high);
+                        debug_weights[2 * di + 1] = static_cast<std::uint8_t>(low);
+                    } else {
+                        debug_weights[di] = static_cast<std::uint8_t>(high);
+                    }
                 }
             }
         }
@@ -279,6 +304,8 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
         const float alpha1 = __shfl_sync(0xffffffffu, alpha, head1 * 4);
         const float scale0 = __shfl_sync(0xffffffffu, weight_scale, head0 * 4);
         const float scale1 = __shfl_sync(0xffffffffu, weight_scale, head1 * 4);
+        const float low_scale0 = scale0 / 255.0f;
+        const float low_scale1 = scale1 / 255.0f;
 #pragma unroll
         for (int dt = 0; dt < 16; ++dt) {
             const int d0 = dt * 16 + group_id, d1 = d0 + 8;
@@ -287,23 +314,33 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
                 return pack4(sh.value[key][d], sh.value[key + 1][d], sh.value[key + 2][d],
                              sh.value[key + 3][d]);
             };
-            std::int32_t result[4] = {};
+            std::int32_t result[4] = {}, low_result[4] = {};
             const int weight_row = warp * 8 + group_id;
             mma_s8u8(result, vpack(d0, key0), vpack(d1, key0), vpack(d0, key0 + 16), vpack(d1, key0 + 16),
                      *reinterpret_cast<const std::uint32_t*>(&sh.weights[weight_row][key0]),
                      *reinterpret_cast<const std::uint32_t*>(&sh.weights[weight_row][key0 + 16]));
+            if (pv_u16) {
+                mma_s8u8(low_result, vpack(d0, key0), vpack(d1, key0), vpack(d0, key0 + 16),
+                         vpack(d1, key0 + 16),
+                         *reinterpret_cast<const std::uint32_t*>(&weight_low[weight_row * 32 + key0]),
+                         *reinterpret_cast<const std::uint32_t*>(&weight_low[weight_row * 32 + key0 + 16]));
+            }
             if (debug_pv && tile < debug_tiles) {
                 const std::size_t base =
                     (static_cast<std::size_t>(group_index) * debug_tiles + tile) * 32 * 256;
-                debug_pv[base + (warp * 8 + head0) * 256 + d0] = result[0];
-                debug_pv[base + (warp * 8 + head1) * 256 + d0] = result[1];
-                debug_pv[base + (warp * 8 + head0) * 256 + d1] = result[2];
-                debug_pv[base + (warp * 8 + head1) * 256 + d1] = result[3];
+                debug_pv[base + (warp * 8 + head0) * 256 + d0] =
+                    pv_u16 ? result[0] * 255 + low_result[0] : result[0];
+                debug_pv[base + (warp * 8 + head1) * 256 + d0] =
+                    pv_u16 ? result[1] * 255 + low_result[1] : result[1];
+                debug_pv[base + (warp * 8 + head0) * 256 + d1] =
+                    pv_u16 ? result[2] * 255 + low_result[2] : result[2];
+                debug_pv[base + (warp * 8 + head1) * 256 + d1] =
+                    pv_u16 ? result[3] * 255 + low_result[3] : result[3];
             }
-            accum[dt][0] = accum[dt][0] * alpha0 + result[0] * scale0;
-            accum[dt][1] = accum[dt][1] * alpha1 + result[1] * scale1;
-            accum[dt][2] = accum[dt][2] * alpha0 + result[2] * scale0;
-            accum[dt][3] = accum[dt][3] * alpha1 + result[3] * scale1;
+            accum[dt][0] = accum[dt][0] * alpha0 + result[0] * scale0 + low_result[0] * low_scale0;
+            accum[dt][1] = accum[dt][1] * alpha1 + result[1] * scale1 + low_result[1] * low_scale1;
+            accum[dt][2] = accum[dt][2] * alpha0 + result[2] * scale0 + low_result[2] * low_scale0;
+            accum[dt][3] = accum[dt][3] * alpha1 + result[3] * scale1 + low_result[3] * low_scale1;
         }
         __syncthreads();
     }
@@ -375,11 +412,14 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
     }
     const int groups = (seq_len + 3) / 4;
     const dim3 grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch_size));
-    qsa_k8v8_attention_kernel<<<grid, 128, 0, stream>>>(
+    const bool pv_u16 = qsa_k8v8_pv_u16_enabled();
+    const std::size_t dynamic_shared_bytes = pv_u16 ? 32 * 32 * sizeof(std::uint8_t) : 0;
+    qsa_k8v8_attention_kernel<<<grid, 128, dynamic_shared_bytes, stream>>>(
         q8, static_cast<const __half*>(q_scales), gate_f32, k8,
         static_cast<const __half*>(k_scales), v8, static_cast<const __half*>(v_scales), selected_indices,
         selected_counts, union_blocks, union_masks, union_counts, static_cast<__nv_bfloat16*>(output_bf16),
-        seq_len, past_len, cache_capacity, max_selected, union_capacity, groups, d_past_len, debug_logits,
+        seq_len, past_len, cache_capacity, max_selected, union_capacity, groups, d_past_len,
+        pv_u16, debug_logits,
         debug_probabilities, debug_weights, debug_tiles, debug_qk_i32, debug_pv_i32);
     cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_attention_kernel");
 }
