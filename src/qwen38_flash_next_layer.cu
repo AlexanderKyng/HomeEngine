@@ -2250,14 +2250,16 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     const std::size_t idx_qk_dim = static_cast<std::size_t>(attn.indexer_num_heads + 1) * idx_head_dim;
     const std::size_t max_blocks = std::max<std::size_t>(1, S / static_cast<std::size_t>(attn.indexer_block_size));
     const std::size_t max_selected = static_cast<std::size_t>(attn.max_selected_tokens());
+    const bool native_k8v8 = qsa_kv_k8v8_enabled();
+    const std::size_t qkv_element_bytes = native_k8v8 ? sizeof(float) : sizeof(std::uint16_t);
 
-    caps.push_back(M * (2 * q_dim) * sizeof(std::uint16_t));
-    caps.push_back(M * kv_dim * sizeof(std::uint16_t));
-    caps.push_back(M * kv_dim * sizeof(std::uint16_t));
-    if (!qsa_kv_k8v8_enabled()) {
+    caps.push_back(M * (2 * q_dim) * qkv_element_bytes);
+    caps.push_back(M * kv_dim * qkv_element_bytes);
+    caps.push_back(M * kv_dim * qkv_element_bytes);
+    if (!native_k8v8) {
         caps.push_back(M * q_dim * sizeof(std::uint16_t));
     }
-    caps.push_back(M * q_dim * sizeof(std::uint16_t));
+    caps.push_back(M * q_dim * qkv_element_bytes);
     caps.push_back(M * q_dim * sizeof(std::uint16_t));
     caps.push_back(M * idx_qk_dim * sizeof(std::uint16_t));
     caps.push_back(M * idx_q_dim * sizeof(std::uint16_t));
