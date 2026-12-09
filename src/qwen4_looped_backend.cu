@@ -8,6 +8,7 @@
 #include "homeengine/model_loader.hpp"
 #include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/ops.hpp"
+#include "homeengine/qsa_attention.hpp"
 #include "homeengine/qwen38_checkpoint.hpp"
 #include "homeengine/qwen38_flash_next_model.hpp"
 #include "homeengine/w8a8_linear.hpp"
@@ -1607,6 +1608,7 @@ public:
         cudaGraphExec_t decode_graph_exec[2] = {nullptr, nullptr};
         bool decode_warmup_done = false;
         int max_seen_m = 1;
+        int sequence_len = 0;
     };
 
     [[nodiscard]] std::unique_ptr<Session> create_session() override {
@@ -1701,6 +1703,7 @@ public:
                 executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
                 launch_final_all_ranks(0);
                 qs.decode_warmup_done = true;
+                ++qs.sequence_len;
                 return decode_host_logits();
             }
 
@@ -1752,15 +1755,21 @@ public:
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");
                 cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "launch rank0 decode graph");
                 rank1_launcher_->wait();
-                return decode_host_logits();
+                auto logits = decode_host_logits();
+                ++qs.sequence_len;
+                if (qs.sequence_len == 256 && runtime::qsa_kv_k8v8_enabled()) qs.destroy_graphs();
+                return logits;
             }
 
             rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
             cuda_check(cudaSetDevice(cfg_.devices[0]), "replay rank0 setDevice");
             cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "replay rank0 decode graph");
             rank1_launcher_->wait();
+            auto logits = decode_host_logits();
             executor_->advance_replayed_state(qs.state, 1);
-            return decode_host_logits();
+            ++qs.sequence_len;
+            if (qs.sequence_len == 256 && runtime::qsa_kv_k8v8_enabled()) qs.destroy_graphs();
+            return logits;
         }
 
         std::vector<float> last_logits;
@@ -1800,6 +1809,7 @@ public:
                 launch_final_all_ranks(m - 1);
                 last_logits = decode_host_logits();
             }
+            qs.sequence_len += m;
         }
         return last_logits;
     }

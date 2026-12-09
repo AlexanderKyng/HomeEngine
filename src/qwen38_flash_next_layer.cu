@@ -2103,6 +2103,7 @@ struct QsaScratch {
     cuda::DeviceTensor union_counts;
     cuda::DeviceTensor k8v8_decode_partials;
     cuda::DeviceTensor k8v8_decode_vscale;
+    cuda::DeviceTensor prefix_gate_states;
     cuda::DeviceTensor qsa_tc_partial_f32;
     cuda::DeviceTensor vis_pos;
     cuda::DeviceTensor vis_prefix;
@@ -2258,9 +2259,7 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
     caps.push_back(M * (2 * q_dim) * qkv_element_bytes);
     caps.push_back(M * kv_dim * qkv_element_bytes);
     caps.push_back(M * kv_dim * qkv_element_bytes);
-    if (!native_k8v8) {
-        caps.push_back(M * q_dim * sizeof(std::uint16_t));
-    }
+    caps.push_back(M * q_dim * sizeof(std::uint16_t));
     caps.push_back(M * q_dim * qkv_element_bytes);
     caps.push_back(M * q_dim * sizeof(std::uint16_t));
     caps.push_back(M * idx_qk_dim * sizeof(std::uint16_t));
@@ -2283,6 +2282,8 @@ void append_qsa_only_scratch_capacities(std::vector<std::size_t>& caps,
         caps.push_back(groups * sizeof(std::int32_t));
         caps.push_back(B * kQsaK8V8DecodePartialFloats * sizeof(float));
         caps.push_back(B * sizeof(float));
+        caps.push_back(M * q_dim * sizeof(std::uint16_t));
+        caps.push_back(M * q_dim * sizeof(std::uint16_t));
     }
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
     if (!qsa_kv_k8v8_enabled()) {
@@ -2332,9 +2333,7 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
     qs.q_proj_out = cuda::DeviceTensor::allocate(pool, qkv_output_type, {M, 2 * q_dim});
     qs.k_proj_out = cuda::DeviceTensor::allocate(pool, qkv_output_type, {M, kv_dim});
     qs.v_proj_out = cuda::DeviceTensor::allocate(pool, qkv_output_type, {M, kv_dim});
-    if (!qsa_kv_k8v8_enabled()) {
-        qs.q_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
-    }
+    qs.q_states = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
     qs.gate_states = cuda::DeviceTensor::allocate(
         pool, native_k8v8 ? safetensors::DType::F32 : safetensors::DType::BF16, {M, q_dim});
     qs.attn_out = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, {M, q_dim});
@@ -2367,6 +2366,8 @@ void allocate_qsa_scratch(cuda::DeviceBufferPool& pool,
             {static_cast<std::int64_t>(B) *
              static_cast<std::int64_t>(kQsaK8V8DecodePartialFloats)});
         qs.k8v8_decode_vscale = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {B});
+        qs.prefix_gate_states = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::BF16, {M, q_dim});
     }
 #if HOMEENGINE_ENABLE_QSA_BF16_TC
     if (!qsa_kv_k8v8_enabled()) {
@@ -4026,9 +4027,13 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
     const std::size_t v8_scales_bytes = B * S * local_kv_heads * 1 * sizeof(std::uint16_t);
     const bool native_k8v8 = qsa_kv_k8v8_enabled();
     const bool k8v8 = native_k8v8 || qsa_k8v8_enabled();
+    const std::size_t prefix_bf16_bytes = B * kPrefixBf16Cap * local_kv_heads *
+                                          static_cast<std::size_t>(cfg.attn.head_dim) *
+                                          sizeof(std::uint16_t);
 
     std::vector<std::size_t> caps;
-    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * (k8v8 ? 12 : 8));
+    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) *
+                  ((k8v8 ? 12 : 8) + (native_k8v8 ? 2 : 0)));
     for (int i = 0; i < cfg.max_state_slots; ++i) {
         if (!native_k8v8) {
             caps.push_back(kv_bytes);
@@ -4045,6 +4050,10 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
             caps.push_back(kv_i8_bytes);
             caps.push_back(k8_scales_bytes);
             caps.push_back(v8_scales_bytes);
+        }
+        if (native_k8v8) {
+            caps.push_back(prefix_bf16_bytes);
+            caps.push_back(prefix_bf16_bytes);
         }
     }
     return caps;
@@ -4900,20 +4909,23 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             qs.q8.data(), qs.q8_scales.data(), qs.gate_states.data_as<float>(),
             state.k8_cache.data(), state.k8_scales.data(), state.v8_cache.data(), state.v8_scales.data(),
             batch_size, seq_len, past_len, state.max_seq_len, state.max_seq_len,
-            local_q_heads, local_kv_heads, config_.attn.rotary_dim(), config_.rms_norm_eps, stream, d_past_ptr);
-        launch_qsa_block_union(
-            qs.selected_indices.data_as<std::int32_t>(), qs.selected_counts.data_as<std::int32_t>(),
-            qs.union_blocks.data_as<std::int32_t>(), qs.union_masks.data_as<std::uint8_t>(),
-            qs.union_counts.data_as<std::int32_t>(), batch_size, seq_len, max_selected, union_capacity, stream);
-        launch_qsa_k8v8_attention(
-            qs.q8.data_as<std::int8_t>(), qs.q8_scales.data(), qs.gate_states.data_as<const float>(),
-            state.k8_cache.data_as<std::int8_t>(), state.k8_scales.data(),
-            state.v8_cache.data_as<std::int8_t>(), state.v8_scales.data(),
-            qs.selected_indices.data_as<std::int32_t>(), qs.selected_counts.data_as<std::int32_t>(),
+            local_q_heads, local_kv_heads, config_.attn.rotary_dim(), config_.rms_norm_eps, stream, d_past_ptr,
+            qs.q_states.data(), qs.prefix_gate_states.data(),
+            state.k_bf16_prefix.data(), state.v_bf16_prefix.data());
+
+        const QsaK8V8PrefixBuffers prefix{
+            qs.q_states.data(), qs.prefix_gate_states.data(),
+            state.k_bf16_prefix.data(), state.v_bf16_prefix.data()};
+        launch_qsa_k8v8_attention_with_prefix(
+            prefix,
+            qs.q8.data_as<const std::int8_t>(), qs.q8_scales.data(), qs.gate_states.data_as<const float>(),
+            state.k8_cache.data_as<const std::int8_t>(), state.k8_scales.data(),
+            state.v8_cache.data_as<const std::int8_t>(), state.v8_scales.data(),
+            qs.selected_indices.data_as<const std::int32_t>(), qs.selected_counts.data_as<const std::int32_t>(),
             qs.union_blocks.data_as<std::int32_t>(), qs.union_masks.data_as<std::uint8_t>(),
             qs.union_counts.data_as<std::int32_t>(), qs.attn_out.data(), batch_size, seq_len, past_len,
-            state.max_seq_len, max_selected, union_capacity, stream, d_past_ptr,
-            nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+            state.max_seq_len, max_selected, union_capacity, local_q_heads, local_kv_heads,
+            config_.attn.head_dim, config_.layer_idx, stream, d_past_ptr,
             qs.k8v8_decode_partials.data_as<float>(), qs.k8v8_decode_vscale.data_as<float>());
     } else {
         launch_qsa_prep_qkv_rope_cache(

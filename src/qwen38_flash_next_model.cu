@@ -3,6 +3,7 @@
 #include "homeengine/cpu_exl3_expert.hpp"
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/ops.hpp"
+#include "homeengine/qsa_k8v8.hpp"
 #include "homeengine/runtime_profile.hpp"
 #include "homeengine/w8a8_gemm.hpp"
 #include "homeengine/w8a8_linear.hpp"
@@ -1483,6 +1484,7 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
                 report.qsa_state_bytes += layer.qsa.k_cache.byte_size() + layer.qsa.v_cache.byte_size() +
                     layer.qsa.k8_cache.byte_size() + layer.qsa.k8_scales.byte_size() +
                     layer.qsa.v8_cache.byte_size() + layer.qsa.v8_scales.byte_size() +
+                    layer.qsa.k_bf16_prefix.byte_size() + layer.qsa.v_bf16_prefix.byte_size() +
                     layer.qsa.indexer_k_cache.byte_size() + layer.qsa.block_keys.byte_size() +
                     layer.qsa.pos_cos.byte_size() + layer.qsa.pos_sin.byte_size() +
                     layer.qsa.valid_mask.byte_size() + layer.qsa.d_past_len.byte_size();

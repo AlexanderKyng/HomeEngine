@@ -1,4 +1,7 @@
 #include "homeengine/qsa_k8v8_attention.hpp"
+#include "homeengine/qsa_block_union.hpp"
+#include "homeengine/qsa_attention.hpp"
+#include "homeengine/qsa_k8v8.hpp"
 #include "homeengine/tensor.hpp"
 
 #include <cuda_bf16.h>
@@ -618,6 +621,112 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
             pv_u16, false, false, 0, nullptr, nullptr, debug_logits,
             debug_probabilities, debug_weights, debug_tiles, debug_qk_i32, debug_pv_i32);
         cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_attention_kernel");
+    }
+}
+
+void launch_qsa_k8v8_attention_with_prefix(
+    const QsaK8V8PrefixBuffers& prefix,
+    const std::int8_t* q8,
+    const void* q_scales,
+    const float* gate_f32,
+    const std::int8_t* k8,
+    const void* k_scales,
+    const std::int8_t* v8,
+    const void* v_scales,
+    const std::int32_t* selected_indices,
+    const std::int32_t* selected_counts,
+    std::int32_t* union_blocks,
+    std::uint8_t* union_masks,
+    std::int32_t* union_counts,
+    void* output_bf16,
+    int batch_size,
+    int seq_len,
+    int past_len,
+    int cache_capacity,
+    int max_selected,
+    int union_capacity,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int layer_idx,
+    cudaStream_t stream,
+    const int* d_past_len,
+    float* decode_partials_f32,
+    float* decode_vscale_f32) {
+    if (!q8 || !q_scales || !gate_f32 || !k8 || !k_scales || !v8 || !v_scales ||
+        !selected_indices || !selected_counts || !output_bf16 || batch_size <= 0 || seq_len <= 0 ||
+        cache_capacity <= 0 || max_selected <= 0 || max_selected > kQsaK8V8MaxSelected ||
+        union_capacity <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 || head_dim != 256) {
+        throw std::invalid_argument("K8V8 prefix attention requires valid Qwen4 buffers and geometry");
+    }
+
+    const int prefix_rows = qsa_k8v8_prefix_rows(past_len, seq_len);
+    if (prefix_rows == 0) {
+        launch_qsa_block_union(selected_indices, selected_counts, union_blocks, union_masks, union_counts,
+                               batch_size, seq_len, max_selected, union_capacity, stream);
+        launch_qsa_k8v8_attention(q8, q_scales, gate_f32, k8, k_scales, v8, v_scales,
+                                  selected_indices, selected_counts, union_blocks, union_masks,
+                                  union_counts, output_bf16, batch_size, seq_len, past_len,
+                                  cache_capacity, max_selected, union_capacity, stream, d_past_len,
+                                  nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                                  decode_partials_f32, decode_vscale_f32);
+        return;
+    }
+
+    if (!prefix.q_bf16 || !prefix.gate_bf16 || !prefix.k_bf16 || !prefix.v_bf16) {
+        throw std::invalid_argument("K8V8 prefix attention requires BF16 Q/K/V prefix buffers");
+    }
+    const int suffix_rows = seq_len - prefix_rows;
+    const std::size_t q_dim = static_cast<std::size_t>(num_q_heads) * head_dim;
+    const std::size_t kv_dim = static_cast<std::size_t>(num_kv_heads) * head_dim;
+    const std::size_t q_scale_stride = static_cast<std::size_t>(num_q_heads) * 4;
+
+    for (int batch = 0; batch < batch_size; ++batch) {
+        const std::size_t row_offset = static_cast<std::size_t>(batch) * seq_len;
+        const std::size_t prefix_query_offset = row_offset * q_dim;
+        const std::size_t prefix_kv_offset =
+            static_cast<std::size_t>(batch) * kPrefixBf16Cap * kv_dim;
+
+        launch_qsa_sparse_gqa_forward(
+            static_cast<const __nv_bfloat16*>(prefix.q_bf16) + prefix_query_offset,
+            static_cast<const __nv_bfloat16*>(prefix.gate_bf16) + prefix_query_offset,
+            static_cast<const __nv_bfloat16*>(prefix.k_bf16) + prefix_kv_offset,
+            static_cast<const __nv_bfloat16*>(prefix.v_bf16) + prefix_kv_offset,
+            selected_indices + row_offset * max_selected,
+            selected_counts + row_offset,
+            static_cast<__nv_bfloat16*>(output_bf16) + row_offset * q_dim,
+            1, prefix_rows, kPrefixBf16Cap, max_selected, num_q_heads, num_kv_heads, head_dim,
+            past_len, layer_idx, stream, nullptr, 0, prefix_rows == 1 ? d_past_len : nullptr);
+
+        if (suffix_rows == 0) {
+            continue;
+        }
+
+        const std::size_t suffix_offset = row_offset + prefix_rows;
+        const auto* suffix_indices = selected_indices + suffix_offset * max_selected;
+        const auto* suffix_counts = selected_counts + suffix_offset;
+        launch_qsa_block_union(suffix_indices, suffix_counts, union_blocks, union_masks, union_counts,
+                               1, suffix_rows, max_selected, union_capacity, stream);
+
+        const std::size_t cache_offset = static_cast<std::size_t>(batch) * cache_capacity * kv_dim;
+        const std::size_t k_scale_offset =
+            static_cast<std::size_t>(batch) * cache_capacity * num_kv_heads * 4;
+        const std::size_t v_scale_offset =
+            static_cast<std::size_t>(batch) * cache_capacity * num_kv_heads;
+        const int suffix_past = past_len + prefix_rows;
+        launch_qsa_k8v8_attention(
+            q8 + suffix_offset * q_dim,
+            static_cast<const std::uint16_t*>(q_scales) + suffix_offset * q_scale_stride,
+            gate_f32 + suffix_offset * q_dim,
+            k8 + cache_offset,
+            static_cast<const std::uint16_t*>(k_scales) + k_scale_offset,
+            v8 + cache_offset,
+            static_cast<const std::uint16_t*>(v_scales) + v_scale_offset,
+            suffix_indices, suffix_counts, union_blocks, union_masks, union_counts,
+            static_cast<__nv_bfloat16*>(output_bf16) + suffix_offset * q_dim,
+            1, suffix_rows, suffix_past, cache_capacity, max_selected, union_capacity, stream,
+            nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+            decode_partials_f32, decode_vscale_f32);
     }
 }
 

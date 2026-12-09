@@ -1,5 +1,7 @@
 #include "homeengine/qsa_k8v8_attention.hpp"
 #include "homeengine/qsa_block_union.hpp"
+#include "homeengine/qsa_attention.hpp"
+#include "homeengine/qsa_k8v8.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -760,6 +762,115 @@ void run_prefill_profile_case() {
     check(cudaStreamSynchronize(stream));
     check(cudaStreamDestroy(stream));
 }
+
+void verify_prefix_dispatch() {
+    constexpr int batch = 1, seq = 257, heads = 8, kv_heads = 1, dim = 256;
+    constexpr int max_selected = 4, union_capacity = 4, prefix_cap = 256, cache = 257;
+    if (homeengine::runtime::qsa_k8v8_prefix_rows(0, seq) != 256 ||
+        homeengine::runtime::qsa_k8v8_prefix_rows(255, 4) != 1 ||
+        homeengine::runtime::qsa_k8v8_prefix_rows(256, 1) != 0) {
+        std::fprintf(stderr, "K8V8 prefix row boundary mismatch\n");
+        std::exit(1);
+    }
+
+    std::mt19937 rng(2931);
+    std::vector<__nv_bfloat16> q_prefix(prefix_cap * heads * dim), gate_prefix(q_prefix.size());
+    std::vector<__nv_bfloat16> k_prefix(prefix_cap * kv_heads * dim), v_prefix(k_prefix.size());
+    std::vector<std::int8_t> q8(seq * heads * dim), k8(cache * kv_heads * dim), v8(k8.size());
+    std::vector<__half> q_scales(seq * heads * 4, __float2half(0.01f));
+    std::vector<__half> k_scales(cache * kv_heads * 4, __float2half(0.01f));
+    std::vector<__half> v_scales(cache * kv_heads, __float2half(0.01f));
+    std::vector<float> gate_f32(seq * heads * dim, 0.0f);
+    std::vector<std::int32_t> indices(seq * max_selected, -1), counts(seq, 1);
+    for (auto& x : q_prefix) x = __float2bfloat16((static_cast<int>(rng() % 101) - 50) * 0.02f);
+    for (auto& x : gate_prefix) x = __float2bfloat16((static_cast<int>(rng() % 101) - 50) * 0.02f);
+    for (auto& x : k_prefix) x = __float2bfloat16((static_cast<int>(rng() % 101) - 50) * 0.02f);
+    for (auto& x : v_prefix) x = __float2bfloat16((static_cast<int>(rng() % 101) - 50) * 0.02f);
+    for (auto& x : q8) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : k8) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : v8) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (int row = 0; row < seq; ++row) indices[row * max_selected] = row;
+    for (int i = 0; i < dim * heads; ++i) gate_f32[256 * dim * heads + i] = 0.15f;
+
+    Device<__nv_bfloat16> dq_prefix(q_prefix.size()), dgate_prefix(gate_prefix.size()),
+        dk_prefix(k_prefix.size()), dv_prefix(v_prefix.size());
+    Device<std::int8_t> dq8(q8.size()), dk8(k8.size()), dv8(v8.size());
+    Device<__half> dqs(q_scales.size()), dks(k_scales.size()), dvs(v_scales.size());
+    Device<float> dgate(gate_f32.size());
+    Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(union_capacity),
+        ducounts(1);
+    Device<int> dpast(1);
+    Device<std::uint8_t> dmasks(union_capacity);
+    Device<__nv_bfloat16> actual(seq * heads * dim), expected_prefix(prefix_cap * heads * dim),
+        expected_suffix(heads * dim);
+    dq_prefix.put(q_prefix); dgate_prefix.put(gate_prefix); dk_prefix.put(k_prefix); dv_prefix.put(v_prefix);
+    dq8.put(q8); dk8.put(k8); dv8.put(v8); dqs.put(q_scales); dks.put(k_scales); dvs.put(v_scales);
+    dgate.put(gate_f32); dsel.put(indices); dcounts.put(counts);
+
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    homeengine::runtime::launch_qsa_sparse_gqa_forward(
+        dq_prefix.p, dgate_prefix.p, dk_prefix.p, dv_prefix.p, dsel.p, dcounts.p,
+        expected_prefix.p, 1, prefix_cap, prefix_cap, max_selected, heads, kv_heads, dim,
+        0, 0, stream);
+    homeengine::runtime::launch_qsa_block_union(
+        dsel.p + prefix_cap * max_selected, dcounts.p + prefix_cap, dblocks.p, dmasks.p, ducounts.p,
+        1, 1, max_selected, union_capacity, stream);
+    homeengine::runtime::launch_qsa_k8v8_attention(
+        dq8.p + prefix_cap * heads * dim, dqs.p + prefix_cap * heads * 4,
+        dgate.p + prefix_cap * heads * dim, dk8.p, dks.p, dv8.p, dvs.p,
+        dsel.p + prefix_cap * max_selected, dcounts.p + prefix_cap,
+        dblocks.p, dmasks.p, ducounts.p, expected_suffix.p, 1, 1, prefix_cap,
+        cache, max_selected, union_capacity, stream);
+    const homeengine::runtime::QsaK8V8PrefixBuffers prefix{
+        dq_prefix.p, dgate_prefix.p, dk_prefix.p, dv_prefix.p};
+    homeengine::runtime::launch_qsa_k8v8_attention_with_prefix(
+        prefix, dq8.p, dqs.p, dgate.p, dk8.p, dks.p, dv8.p, dvs.p,
+        dsel.p, dcounts.p, dblocks.p, dmasks.p, ducounts.p, actual.p,
+        batch, seq, 0, cache, max_selected, union_capacity, heads, kv_heads, dim,
+        0, stream, nullptr, nullptr, nullptr);
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+
+    const auto got = actual.get(seq * heads * dim);
+    const auto first_256 = expected_prefix.get(prefix_cap * heads * dim);
+    const auto last = expected_suffix.get(heads * dim);
+    for (std::size_t i = 0; i < first_256.size(); ++i) {
+        if (got[i] != first_256[i]) {
+            std::fprintf(stderr, "BF16 prefix dispatch mismatch at element %zu\n", i);
+            std::exit(1);
+        }
+    }
+    for (std::size_t i = 0; i < last.size(); ++i) {
+        if (got[prefix_cap * heads * dim + i] != last[i]) {
+            std::fprintf(stderr, "K8V8 suffix dispatch mismatch at element %zu\n", i);
+            std::exit(1);
+        }
+    }
+
+    const int past_at_capture = 255;
+    check(cudaMemcpy(dpast.p, &past_at_capture, sizeof(int), cudaMemcpyHostToDevice));
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    homeengine::runtime::launch_qsa_k8v8_attention_with_prefix(
+        prefix, dq8.p, dqs.p, dgate.p, dk8.p, dks.p, dv8.p, dvs.p,
+        dsel.p + 255 * max_selected, dcounts.p + 255, dblocks.p, dmasks.p, ducounts.p, actual.p,
+        1, 1, past_at_capture, cache, max_selected, union_capacity, heads, kv_heads, dim,
+        0, stream, dpast.p, nullptr, nullptr);
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (const int past : {254, 255}) {
+        check(cudaMemcpyAsync(dpast.p, &past, sizeof(int), cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(dsel.p + 255 * max_selected, &past, sizeof(std::int32_t),
+                              cudaMemcpyHostToDevice, stream));
+        check(cudaGraphLaunch(executable, stream));
+        check(cudaStreamSynchronize(stream));
+    }
+    check(cudaGraphExecDestroy(executable));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(stream));
+}
 } // namespace
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--decode-split-only") == 0) {
@@ -777,6 +888,7 @@ int main(int argc, char** argv) {
     verify<false>(true);
     verify<true>(false);
     verify_union_invariance();
+    verify_prefix_dispatch();
     verify_decode_split_graph(true);
     verify_decode_split_graph(false);
     std::puts("QSA K8V8 attention intermediate CPU parity PASS");

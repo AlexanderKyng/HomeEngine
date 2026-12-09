@@ -45,6 +45,10 @@ int main(int argc, char** argv) {
         caps.insert(caps.end(), {kv, batch * seq * 4 * sizeof(std::uint16_t), kv,
                                  batch * seq * sizeof(std::uint16_t)});
     }
+    if (mode == "native") {
+        const std::size_t prefix_kv = batch * 256 * cfg.num_key_value_heads * 256 * sizeof(std::uint16_t);
+        caps.insert(caps.end(), {prefix_kv, prefix_kv});
+    }
     homeengine::cuda::DeviceBufferPool pool(0, caps);
     homeengine::runtime::QsaLayerState state;
     if (mode == "conflict") {
@@ -76,8 +80,14 @@ int main(int argc, char** argv) {
                 "native K scales size mismatch");
         require(state.v8_scales.byte_size() == batch * seq * sizeof(std::uint16_t),
                 "native V scales size mismatch");
+        const std::size_t prefix_kv = batch * 256 * cfg.num_key_value_heads * 256 * sizeof(std::uint16_t);
+        require(state.k_bf16_prefix.byte_size() == prefix_kv &&
+                    state.v_bf16_prefix.byte_size() == prefix_kv,
+                "native BF16 prefix size mismatch");
         check(cudaMemset(state.k8_cache.data(), 7, kv));
         check(cudaMemset(state.v8_cache.data(), 7, kv));
+        check(cudaMemset(state.k_bf16_prefix.data(), 7, prefix_kv));
+        check(cudaMemset(state.v_bf16_prefix.data(), 7, prefix_kv));
         state.current_seq_len = 17;
         state.reset();
         std::vector<std::int8_t> values(kv);
@@ -85,6 +95,13 @@ int main(int argc, char** argv) {
         for (auto v : values) require(v == 0, "K cache reset failed");
         check(cudaMemcpy(values.data(), state.v8_cache.data(), kv, cudaMemcpyDeviceToHost));
         for (auto v : values) require(v == 0, "V cache reset failed");
+        std::vector<std::uint8_t> prefix_values(prefix_kv);
+        check(cudaMemcpy(prefix_values.data(), state.k_bf16_prefix.data(), prefix_kv,
+                         cudaMemcpyDeviceToHost));
+        for (auto v : prefix_values) require(v == 0, "K BF16 prefix reset failed");
+        check(cudaMemcpy(prefix_values.data(), state.v_bf16_prefix.data(), prefix_kv,
+                         cudaMemcpyDeviceToHost));
+        for (auto v : prefix_values) require(v == 0, "V BF16 prefix reset failed");
         require(state.current_seq_len == 0, "state length reset failed");
     } else {
         require(mode == "bf16" || mode == "legacy", "unexpected mode");

@@ -6,6 +6,13 @@
 
 namespace homeengine::runtime {
 
+struct QsaK8V8PrefixBuffers {
+    const void* q_bf16 = nullptr;
+    const void* gate_bf16 = nullptr;
+    const void* k_bf16 = nullptr;
+    const void* v_bf16 = nullptr;
+};
+
 inline constexpr int kQsaK8V8DecodeKeysPerSplit = 32;
 inline constexpr int kQsaK8V8DecodeSplitCount = (2051 + kQsaK8V8DecodeKeysPerSplit - 1) /
                                                 kQsaK8V8DecodeKeysPerSplit;
@@ -46,5 +53,37 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
                                float* decode_partials_f32 = nullptr,
                                float* decode_vscale_f32 = nullptr,
                                bool force_decode_split = false);
+
+// Uses BF16 K/V for query positions below kPrefixBf16Cap and K8V8 for any
+// suffix. Q/gate are chunk-local [B, seq, heads, dim]; K/V are [B, 256, H, 256].
+void launch_qsa_k8v8_attention_with_prefix(
+    const QsaK8V8PrefixBuffers& prefix,
+    const std::int8_t* q8,
+    const void* q_scales,
+    const float* gate_f32,
+    const std::int8_t* k8,
+    const void* k_scales,
+    const std::int8_t* v8,
+    const void* v_scales,
+    const std::int32_t* selected_indices,
+    const std::int32_t* selected_counts,
+    std::int32_t* union_blocks,
+    std::uint8_t* union_masks,
+    std::int32_t* union_counts,
+    void* output_bf16,
+    int batch_size,
+    int seq_len,
+    int past_len,
+    int cache_capacity,
+    int max_selected,
+    int union_capacity,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int layer_idx,
+    cudaStream_t stream,
+    const int* d_past_len,
+    float* decode_partials_f32,
+    float* decode_vscale_f32);
 
 } // namespace homeengine::runtime

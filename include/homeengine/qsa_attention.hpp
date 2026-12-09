@@ -93,6 +93,8 @@ struct QsaLayerState {
     cuda::DeviceTensor k8_scales;        // [B, max_seq_len, num_kv_heads, 4] F16 (K8V8 opt-in)
     cuda::DeviceTensor v8_cache;         // [B, max_seq_len, num_kv_heads, head_dim] I8 (K8V8 opt-in)
     cuda::DeviceTensor v8_scales;        // [B, max_seq_len, num_kv_heads, 1] F16 (K8V8 opt-in)
+    cuda::DeviceTensor k_bf16_prefix;    // [B, 256, num_kv_heads, head_dim] BF16 (native K8V8 only)
+    cuda::DeviceTensor v_bf16_prefix;    // [B, 256, num_kv_heads, head_dim] BF16 (native K8V8 only)
     cuda::DeviceTensor indexer_k_cache;  // [B, max_seq_len, indexer_head_dim] BF16 (unrotated raw)
     cuda::DeviceTensor block_keys;       // [B, max_blocks, indexer_head_dim] BF16 (cached pooled indexer keys)
     cuda::DeviceTensor pos_cos;          // [B, max_seq_len, half_rotary_dim] BF16

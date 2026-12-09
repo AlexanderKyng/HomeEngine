@@ -2113,12 +2113,21 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         v8_scales = cuda::DeviceTensor::allocate(
             pool, safetensors::DType::F16, {batch, max_seq, cfg.num_key_value_heads, 1});
     }
+    if (native_k8v8) {
+        k_bf16_prefix = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::BF16,
+            {batch, kPrefixBf16Cap, cfg.num_key_value_heads, cfg.head_dim});
+        v_bf16_prefix = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::BF16,
+            {batch, kPrefixBf16Cap, cfg.num_key_value_heads, cfg.head_dim});
+    }
     reset(nullptr);
 }
 
 void QsaLayerState::reset(cudaStream_t stream) {
     if ((!qsa_kv_k8v8_enabled() && (!k_cache || !v_cache)) ||
         (qsa_kv_k8v8_enabled() && (!k8_cache || !k8_scales || !v8_cache || !v8_scales)) ||
+        (qsa_kv_k8v8_enabled() && (!k_bf16_prefix || !v_bf16_prefix)) ||
         !indexer_k_cache || !block_keys || !pos_cos || !pos_sin ||
         !valid_mask || !d_past_len) {
         throw std::logic_error("QsaLayerState::reset called on unallocated state");
@@ -2145,6 +2154,8 @@ void QsaLayerState::reset(cudaStream_t stream) {
         zero_buf(v8_cache, "reset qsa v8_cache");
         zero_buf(v8_scales, "reset qsa v8_scales");
     }
+    if (k_bf16_prefix) zero_buf(k_bf16_prefix, "reset qsa k_bf16_prefix");
+    if (v_bf16_prefix) zero_buf(v_bf16_prefix, "reset qsa v_bf16_prefix");
     current_seq_len = 0;
     pooled_blocks_count = 0;
     all_valid_history = true;

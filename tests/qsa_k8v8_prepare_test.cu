@@ -72,8 +72,29 @@ void reference(const float* in, const __nv_bfloat16* norm, const __nv_bfloat16* 
         out[d] = float(accum / (value ? 16.0 : 8.0));
     }
 }
+void normalized_rope(const float* in, const __nv_bfloat16* norm, const __nv_bfloat16* c,
+                     const __nv_bfloat16* s, float* out) {
+    float x[256];
+    float sum = 0.0f;
+    for (int d = 0; d < 256; ++d) {
+        x[d] = in[d];
+        sum += x[d] * x[d];
+    }
+    const float inv = 1.0f / std::sqrt(sum / 256.0f + 1e-6f);
+    for (int d = 0; d < 256; ++d) {
+        x[d] *= inv * (1.0f + __bfloat162float(norm[d]));
+    }
+    for (int d = 0; d < 32; ++d) {
+        const float a = x[d], b = x[d + 32];
+        const float co = __bfloat162float(c[d]), si = __bfloat162float(s[d]);
+        x[d] = a * co - b * si;
+        x[d + 32] = b * co + a * si;
+    }
+    std::copy(x, x + 256, out);
+}
 void test(int seq, int batch, int past, bool graph, bool zeros) {
-    constexpr int qh = 2, kh = 1, cap = 45, rope = 47;
+    constexpr int qh = 2, kh = 1;
+    const int cap = std::max(45, past + seq + 1), rope = cap + 2;
     const int rows = seq * batch;
     std::mt19937 gen(917 + seq);
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
@@ -103,6 +124,10 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
     }
     Device<float> dq(q.size()), dk(k.size()), dv(v.size()), dg(rows * qh * 256);
     Device<__nv_bfloat16> dqn(256), dkn(256), dc(c.size()), ds(s.size());
+    const size_t q_prefix_count = static_cast<size_t>(rows) * qh * 256;
+    const size_t kv_prefix_count = static_cast<size_t>(batch) * 256 * kh * 256;
+    Device<__nv_bfloat16> dq_prefix(q_prefix_count), dgate_prefix(q_prefix_count),
+        dk_prefix(kv_prefix_count), dv_prefix(kv_prefix_count);
     Device<std::int8_t> doq(rows * qh * 256), dok(batch * cap * kh * 256), dov(batch * cap * kh * 256);
     Device<__half> dqs(rows * qh * 4), dks(batch * cap * kh * 4), dvs(batch * cap * kh);
     Device<int> dp(1);
@@ -115,13 +140,18 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
     ds.upload(s);
     check(cudaMemset(dok.p, 0x55, batch * cap * kh * 256));
     check(cudaMemset(dov.p, 0x55, batch * cap * kh * 256));
+    check(cudaMemset(dq_prefix.p, 0x55, q_prefix_count * sizeof(__nv_bfloat16)));
+    check(cudaMemset(dgate_prefix.p, 0x55, q_prefix_count * sizeof(__nv_bfloat16)));
+    check(cudaMemset(dk_prefix.p, 0x55, kv_prefix_count * sizeof(__nv_bfloat16)));
+    check(cudaMemset(dv_prefix.p, 0x55, kv_prefix_count * sizeof(__nv_bfloat16)));
     check(cudaMemcpy(dp.p, &past, sizeof(int), cudaMemcpyHostToDevice));
     cudaStream_t stream;
     check(cudaStreamCreate(&stream));
     auto launch = [&]() {
         homeengine::runtime::launch_qsa_k8v8_prepare(dq.p, dk.p, dv.p, dqn.p, dkn.p, dc.p, ds.p, doq.p, dqs.p,
                                                      dg.p, dok.p, dks.p, dov.p, dvs.p, batch, seq, past, rope,
-                                                     cap, qh, kh, 64, 1e-6f, stream, graph ? dp.p : nullptr);
+                                                     cap, qh, kh, 64, 1e-6f, stream, graph ? dp.p : nullptr,
+                                                     dq_prefix.p, dgate_prefix.p, dk_prefix.p, dv_prefix.p);
     };
     if (graph) {
         cudaGraph_t g;
@@ -136,6 +166,10 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
         check(cudaStreamSynchronize(stream));
         check(cudaMemsetAsync(dok.p, 0x55, batch * cap * kh * 256, stream));
         check(cudaMemsetAsync(dov.p, 0x55, batch * cap * kh * 256, stream));
+        check(cudaMemsetAsync(dq_prefix.p, 0x55, q_prefix_count * sizeof(__nv_bfloat16), stream));
+        check(cudaMemsetAsync(dgate_prefix.p, 0x55, q_prefix_count * sizeof(__nv_bfloat16), stream));
+        check(cudaMemsetAsync(dk_prefix.p, 0x55, kv_prefix_count * sizeof(__nv_bfloat16), stream));
+        check(cudaMemsetAsync(dv_prefix.p, 0x55, kv_prefix_count * sizeof(__nv_bfloat16), stream));
         check(cudaMemcpyAsync(dp.p, &past, sizeof(int), cudaMemcpyHostToDevice, stream));
         check(cudaGraphLaunch(e, stream));
         check(cudaStreamSynchronize(stream));
@@ -152,6 +186,10 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
     auto sq = dqs.download(rows * qh * 4), sk = dks.download(batch * cap * kh * 4),
          sv = dvs.download(batch * cap * kh);
     auto gate = dg.download(rows * qh * 256);
+    auto q_prefix = dq_prefix.download(q_prefix_count);
+    auto gate_prefix = dgate_prefix.download(q_prefix_count);
+    auto k_prefix = dk_prefix.download(kv_prefix_count);
+    auto v_prefix = dv_prefix.download(kv_prefix_count);
     auto validate = [&](const float* ref, const std::int8_t* codes, const __half* scales, bool grouped,
                         const char* label) {
         for (int group = 0; group < (grouped ? 4 : 1); ++group) {
@@ -187,6 +225,21 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
                 size_t a = (row * qh + h) * 512, out = (row * qh + h) * 256;
                 reference(q.data() + a, qn.data(), cp, sp, false, ref);
                 validate(ref, oq.data() + out, sq.data() + (row * qh + h) * 4, true, "Q");
+                const int prefix_pos = past + t;
+                if (prefix_pos < 256) {
+                    float prefix_ref[256];
+                    normalized_rope(q.data() + a, qn.data(), cp, sp, prefix_ref);
+                    const size_t prefix_out = static_cast<size_t>(row) * qh * 256 + h * 256;
+                    for (int d = 0; d < 256; ++d) {
+                        if (std::abs(__bfloat162float(q_prefix[prefix_out + d]) - prefix_ref[d]) > 0.03f ||
+                            q_prefix[prefix_out + d] != __float2bfloat16_rn(prefix_ref[d]) ||
+                            gate_prefix[prefix_out + d] != __float2bfloat16_rn(q[a + 256 + d])) {
+                            std::fprintf(stderr, "BF16 Q/gate prefix mismatch pos=%d head=%d dim=%d\n",
+                                         prefix_pos, h, d);
+                            std::exit(1);
+                        }
+                    }
+                }
                 for (int d = 0; d < 256; d++) {
                     if (gate[out + d] != q[a + 256 + d]) {
                         std::fprintf(stderr, "gate mismatch\n");
@@ -199,6 +252,51 @@ void test(int seq, int batch, int past, bool graph, bool zeros) {
             validate(ref, ok.data() + out, sk.data() + scale * 4, true, "K");
             reference(v.data() + in, nullptr, nullptr, nullptr, true, ref);
             validate(ref, ov.data() + out, sv.data() + scale, false, "V");
+            const int prefix_pos = past + t;
+            if (prefix_pos < 256) {
+                float prefix_ref[256];
+                normalized_rope(k.data() + in, kn.data(), cp, sp, prefix_ref);
+                const size_t prefix_out = (static_cast<size_t>(b) * 256 + prefix_pos) * kh * 256;
+                for (int d = 0; d < 256; ++d) {
+                    if (std::abs(__bfloat162float(k_prefix[prefix_out + d]) - prefix_ref[d]) > 0.03f ||
+                        k_prefix[prefix_out + d] != __float2bfloat16_rn(prefix_ref[d])) {
+                        std::fprintf(stderr, "BF16 K prefix mismatch pos=%d dim=%d\n", prefix_pos, d);
+                        std::exit(1);
+                    }
+                    if (v_prefix[prefix_out + d] != __float2bfloat16_rn(v[row * 256 + d])) {
+                        std::fprintf(stderr, "BF16 V prefix mismatch pos=%d dim=%d\n", prefix_pos, d);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+    }
+    for (int row = 0; row < rows; ++row) {
+        const int pos = past + row % seq;
+        if (pos >= 256) {
+            for (int d = 0; d < qh * 256; ++d) {
+                const size_t offset = static_cast<size_t>(row) * qh * 256 + d;
+                if (reinterpret_cast<const std::uint16_t*>(q_prefix.data())[offset] != 0x5555 ||
+                    reinterpret_cast<const std::uint16_t*>(gate_prefix.data())[offset] != 0x5555) {
+                    std::fprintf(stderr, "BF16 Q/gate prefix wrote for pos>=256\n");
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    for (int b = 0; b < batch; ++b) {
+        for (int pos = 0; pos < 256; ++pos) {
+            const bool written = pos >= past && pos < past + seq;
+            if (!written) {
+                for (int d = 0; d < kh * 256; ++d) {
+                    const size_t offset = (static_cast<size_t>(b) * 256 + pos) * kh * 256 + d;
+                    if (reinterpret_cast<const std::uint16_t*>(k_prefix.data())[offset] != 0x5555 ||
+                        reinterpret_cast<const std::uint16_t*>(v_prefix.data())[offset] != 0x5555) {
+                        std::fprintf(stderr, "BF16 K/V prefix wrote outside pos<256 interval\n");
+                        std::exit(1);
+                    }
+                }
+            }
         }
     }
     for (int b = 0; b < batch; b++) {
@@ -220,6 +318,7 @@ int main() {
     test(1, 1, 0, false, false);
     test(3, 2, 7, false, false);
     test(33, 1, 5, true, false);
+    test(3, 1, 255, false, false);
     test(1, 1, 3, false, true);
     std::puts("K8V8 prepare CPU/GPU parity PASS");
 }

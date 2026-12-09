@@ -31,6 +31,15 @@ constexpr int kQsaK8V8SignSeed = 11;
 // Maximum selected keys supported by the K8V8 simulation forward.
 constexpr int kQsaK8V8MaxSelected = 2051;
 
+// K/V prefix kept in BF16 for exact short-context attention.
+inline constexpr int kPrefixBf16Cap = 256;
+
+constexpr int qsa_k8v8_prefix_rows(int past_len, int seq_len) noexcept {
+    return past_len >= 0 && past_len < kPrefixBf16Cap && seq_len > 0
+        ? (seq_len < kPrefixBf16Cap - past_len ? seq_len : kPrefixBf16Cap - past_len)
+        : 0;
+}
+
 // Prepare contiguous Q and causal K/V from FP32 projection outputs. RMSNorm,
 // RoPE and Hadamard transforms use FP32 without a BF16 intermediate. Q/K use
 // signed H64D and four FP16 scales; V uses H256 and one FP16 scale. The gate
@@ -62,7 +71,11 @@ void launch_qsa_k8v8_prepare(const float* q_proj_f32,
                              int rotary_dim,
                              float eps,
                              cudaStream_t stream,
-                             const int* d_past_len = nullptr);
+                             const int* d_past_len = nullptr,
+                             void* q_bf16_prefix = nullptr,
+                             void* gate_bf16_prefix = nullptr,
+                             void* k_bf16_prefix = nullptr,
+                             void* v_bf16_prefix = nullptr);
 
 // Quantizes the newly written K/V cache positions [eff_past, eff_past + seq_len)
 // from the BF16 caches (post-RoPE K, raw V) into INT8 caches with fp16 scales:
