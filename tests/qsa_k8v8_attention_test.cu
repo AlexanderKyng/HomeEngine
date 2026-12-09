@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -124,6 +125,18 @@ template <bool Long> void verify(bool graph) {
                 ++u;
             }
             ucounts[gi] = u;
+        }
+    }
+    std::vector<float> row_weight_scales(batch * seq, 1.0f);
+    for (int row = 0; row < batch * seq; ++row) {
+        float max_vscale = 0.0f;
+        const int batch_idx = row / seq;
+        for (int i = 0; i < counts[row]; ++i) {
+            const int position = indices[row * maxsel + i];
+            max_vscale = std::max(max_vscale, __half2float(vs[batch_idx * cache + position]));
+        }
+        if (max_vscale > 0.0f) {
+            row_weight_scales[row] = max_vscale / 255.0f;
         }
     }
     Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
@@ -254,15 +267,12 @@ template <bool Long> void verify(bool graph) {
                     }
                     const float newmax = std::max(m[qr], localmax);
                     const float alpha = l[qr] == 0 ? 0 : std::exp(m[qr] - newmax);
-                    float ps[32], sum = 0, wmax = 0;
+                    float ps[32], sum = 0;
                     for (int key = 0; key < 32; ++key) {
                         ps[key] = std::isfinite(scores[key]) ? std::exp(scores[key] - newmax) : 0;
                         sum += ps[key];
-                        if (pos[key] >= 0) {
-                            wmax = std::max(wmax, ps[key] * __half2float(vs[b * cache + pos[key]]));
-                        }
                     }
-                    float scale = wmax > 0 ? wmax / 255.f : 1.f;
+                    const float scale = row_weight_scales[b * seq + token];
                     for (int key = 0; key < 32; ++key) {
                         const auto di = ((gi * debug_tiles + tile) * 32 + qr) * 32 + key;
                         if (std::abs(prob[di] - ps[key]) > 2e-6f) {
@@ -327,10 +337,127 @@ template <bool Long> void verify(bool graph) {
     }
     check(cudaStreamDestroy(stream));
 }
+
+void verify_union_invariance() {
+    constexpr int heads = 8, dim = 256, past = 2048, cache = 2112, maxsel = 2051;
+    constexpr int unioncap = 2048, debug_tiles = 70;
+    std::mt19937 rng(7921);
+    std::vector<std::int8_t> k(cache * dim), v(cache * dim);
+    std::vector<__half> ks(cache * 4), vs(cache);
+    std::vector<std::int8_t> q_one(heads * dim), q_group(4 * heads * dim);
+    std::vector<__half> qs_one(heads * 4), qs_group(4 * heads * 4);
+    std::vector<__nv_bfloat16> gate_one(heads * dim), gate_group(4 * heads * dim);
+    for (auto& x : k) x = static_cast<std::int8_t>(static_cast<int>(rng() % 101) - 50);
+    for (auto& x : v) x = static_cast<std::int8_t>(static_cast<int>(rng() % 101) - 50);
+    for (int i = 0; i < cache; ++i) {
+        vs[i] = __float2half(0.002f + (i % 37) * 0.0007f);
+        for (int band = 0; band < 4; ++band) {
+            ks[i * 4 + band] = __float2half(0.004f + ((i + band * 3) % 23) * 0.0005f);
+        }
+    }
+    for (auto& x : q_one) x = static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+    for (auto& x : qs_one) x = __float2half(0.006f + (rng() % 17) * 0.0005f);
+    std::fill(gate_one.begin(), gate_one.end(), __float2bfloat16(0.0f));
+    std::copy(q_one.begin(), q_one.end(), q_group.begin());
+    std::copy(qs_one.begin(), qs_one.end(), qs_group.begin());
+    std::copy(gate_one.begin(), gate_one.end(), gate_group.begin());
+    for (std::size_t i = heads * dim; i < gate_group.size(); ++i) {
+        gate_group[i] = __float2bfloat16(0.0f);
+    }
+    for (int token = 1; token < 4; ++token) {
+        for (int i = 0; i < heads * dim; ++i) {
+            q_group[token * heads * dim + i] =
+                static_cast<std::int8_t>(static_cast<int>(rng() % 61) - 30);
+        }
+        for (int i = 0; i < heads * 4; ++i) {
+            qs_group[token * heads * 4 + i] = __float2half(0.006f + (rng() % 17) * 0.0005f);
+        }
+    }
+
+    auto selections = [&](int seq, int pattern) {
+        std::vector<std::int32_t> indices(seq * maxsel, -1), counts(seq, 0), blocks(unioncap, -1),
+            ucounts(1, 0);
+        std::vector<std::uint8_t> masks(unioncap, 0);
+        std::map<int, unsigned> union_map;
+        for (int token = 0; token < seq; ++token) {
+            const int residue = token == 0 ? 0 : 1 + ((token - 1 + pattern * 3) % 7);
+            int count = 0;
+            for (int block = residue; block < 512; block += 8) {
+                for (int j = 0; j < 4; ++j) {
+                    indices[token * maxsel + count++] = block * 4 + j;
+                }
+                union_map[block] |= 1u << token;
+            }
+            counts[token] = count;
+        }
+        int slot = 0;
+        for (const auto& [block, mask] : union_map) {
+            blocks[slot] = block;
+            masks[slot] = static_cast<std::uint8_t>(mask);
+            ++slot;
+        }
+        ucounts[0] = slot;
+        return std::tuple{std::move(indices), std::move(counts), std::move(blocks),
+                          std::move(masks), std::move(ucounts), std::move(union_map)};
+    };
+
+    auto run = [&](int seq, const std::vector<std::int8_t>& q,
+                   const std::vector<__half>& qs, const std::vector<__nv_bfloat16>& gate,
+                   auto& sel) {
+        auto& [indices, counts, blocks, masks, union_counts, union_map] = sel;
+        Device<std::int8_t> dq(q.size()), dk(k.size()), dv(v.size());
+        Device<__half> dqs(qs.size()), dks(ks.size()), dvs(vs.size());
+        Device<__nv_bfloat16> dgate(gate.size()), dout(gate.size());
+        Device<std::int32_t> dsel(indices.size()), dcounts(counts.size()), dblocks(blocks.size()),
+            ducounts(union_counts.size());
+        Device<std::uint8_t> dmasks(masks.size());
+        dq.put(q);
+        dk.put(k);
+        dv.put(v);
+        dqs.put(qs);
+        dks.put(ks);
+        dvs.put(vs);
+        dgate.put(gate);
+        dsel.put(indices);
+        dcounts.put(counts);
+        dblocks.put(blocks);
+        dmasks.put(masks);
+        ducounts.put(union_counts);
+        cudaStream_t stream;
+        check(cudaStreamCreate(&stream));
+        homeengine::runtime::launch_qsa_k8v8_attention(
+            dq.p, dqs.p, dgate.p, dk.p, dks.p, dv.p, dvs.p, dsel.p, dcounts.p,
+            dblocks.p, dmasks.p, ducounts.p, dout.p, 1, seq, past, cache, maxsel,
+            unioncap, stream, nullptr, nullptr, nullptr, nullptr, debug_tiles);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        auto out = dout.get(gate.size());
+        check(cudaStreamDestroy(stream));
+        return out;
+    };
+
+    auto one = selections(1, 0);
+    const auto out_one = run(1, q_one, qs_one, gate_one, one);
+    for (int pattern = 0; pattern < 7; ++pattern) {
+        auto grouped = selections(4, pattern);
+        const auto out_grouped = run(4, q_group, qs_group, gate_group, grouped);
+        float max_abs = 0.0f;
+        for (int i = 0; i < heads * dim; ++i) {
+            max_abs = std::max(max_abs, std::abs(__bfloat162float(out_one[i]) -
+                                                  __bfloat162float(out_grouped[i])));
+        }
+        if (max_abs > 0.00391f) {
+            std::fprintf(stderr, "causal union invariance mismatch pattern=%d max_abs=%g\n",
+                         pattern, max_abs);
+            std::exit(1);
+        }
+    }
+}
 } // namespace
 int main() {
     verify<false>(false);
     verify<false>(true);
     verify<true>(false);
+    verify_union_invariance();
     std::puts("QSA K8V8 attention intermediate CPU parity PASS");
 }

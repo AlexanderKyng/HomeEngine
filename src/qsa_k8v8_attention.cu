@@ -48,6 +48,7 @@ struct Shared {
     float qscale[32][4];
     float kscale[32][4];
     float vscale[32];
+    float query_vscale[4];
     float logits[32][32];
     std::uint8_t weights[32][32];
     int positions[32];
@@ -87,6 +88,55 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
         sh.qscale[qr][band] = token < seq_len ? __half2float(qs[row * 4 + band]) : 0.0f;
     }
     __syncthreads();
+
+    // Keep the PV quantization scale local to each query. The block union changes
+    // tile boundaries when neighboring queries select different blocks, so a
+    // per-tile maximum would make the scale depend on those neighbors. Since
+    // p_tilde <= 1, the query's maximum selected s_V bounds the whole row.
+    if (warp == 0) {
+        float row_max[4] = {};
+        for (int slot = lane; slot < union_count; slot += 32) {
+            const std::size_t offset =
+                static_cast<std::size_t>(group_index) * union_capacity + slot;
+            const int block_id = blocks[offset];
+            const unsigned int query_mask = masks[offset];
+            for (int key = 0; key < 4; ++key) {
+                const int position = block_id * 4 + key;
+                const float scale =
+                    __half2float(vs[static_cast<std::size_t>(batch) * cache_capacity + position]);
+#pragma unroll
+                for (int query = 0; query < 4; ++query) {
+                    if (query_mask & (1u << query)) {
+                        row_max[query] = fmaxf(row_max[query], scale);
+                    }
+                }
+            }
+        }
+        if (lane < 4) {
+            const int token = group * 4 + lane;
+            if (token < seq_len) {
+                const std::size_t row = static_cast<std::size_t>(batch) * seq_len + token;
+                const int tail = counts[row] % 4;
+                for (int i = 0; i < tail; ++i) {
+                    const int position = selected[row * max_selected + counts[row] - tail + i];
+                    row_max[lane] = fmaxf(
+                        row_max[lane],
+                        __half2float(vs[static_cast<std::size_t>(batch) * cache_capacity + position]));
+                }
+            }
+        }
+        for (int query = 0; query < 4; ++query) {
+            float value = row_max[query];
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+            }
+            if (lane == 0) {
+                sh.query_vscale[query] = value;
+            }
+        }
+    }
+    __syncthreads();
+
     float running_max = -CUDART_INF_F;
     float running_sum = 0.0f;
     float accum[16][4] = {};
@@ -191,19 +241,16 @@ __global__ __launch_bounds__(128) void qsa_k8v8_attention_kernel(
         const float new_max = fmaxf(running_max, tile_max);
         const bool any = new_max != -CUDART_INF_F;
         const float alpha = running_sum == 0.0f ? 0.0f : expf(running_max - new_max);
-        float sum = 0.0f, max_weight = 0.0f;
+        float sum = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int key = sub * 4 + (i & 3) + (i >= 4 ? 16 : 0);
             probabilities[i] = any && scores[i] != -CUDART_INF_F ? expf(scores[i] - new_max) : 0.0f;
             sum += probabilities[i];
-            max_weight = fmaxf(max_weight, probabilities[i] * sh.vscale[key]);
         }
         sum += __shfl_xor_sync(0xffffffffu, sum, 1);
         sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-        max_weight = fmaxf(max_weight, __shfl_xor_sync(0xffffffffu, max_weight, 1));
-        max_weight = fmaxf(max_weight, __shfl_xor_sync(0xffffffffu, max_weight, 2));
-        const float weight_scale = max_weight > 0.0f ? max_weight / 255.0f : 1.0f;
+        const float max_vscale = sh.query_vscale[warp];
+        const float weight_scale = max_vscale > 0.0f ? max_vscale / 255.0f : 1.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int key = sub * 4 + (i & 3) + (i >= 4 ? 16 : 0);
