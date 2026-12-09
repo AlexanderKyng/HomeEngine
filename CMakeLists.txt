@@ -585,6 +585,11 @@ if(BUILD_TESTING)
     target_include_directories(qsa_indexer_parity_test PRIVATE include)
     target_link_libraries(qsa_indexer_parity_test PRIVATE homeengine_runtime CUDA::cudart)
     add_test(NAME qsa_indexer_parity COMMAND qsa_indexer_parity_test)
+
+    add_executable(qsa_k8v8_prepare_test tests/qsa_k8v8_prepare_test.cu)
+    target_include_directories(qsa_k8v8_prepare_test PRIVATE include)
+    target_link_libraries(qsa_k8v8_prepare_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME qsa_k8v8_prepare COMMAND qsa_k8v8_prepare_test)
     set_tests_properties(qsa_dense_attention PROPERTIES
         PASS_REGULAR_EXPRESSION "QSA_DENSE_ATTENTION_TEST_STATUS: PASS"
         TIMEOUT 120

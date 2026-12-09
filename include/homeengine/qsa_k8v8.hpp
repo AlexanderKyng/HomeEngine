@@ -31,6 +31,38 @@ constexpr int kQsaK8V8SignSeed = 11;
 // Maximum selected keys supported by the K8V8 simulation forward.
 constexpr int kQsaK8V8MaxSelected = 2051;
 
+// Prepare contiguous Q and causal K/V from BF16 projection outputs. RMSNorm,
+// RoPE and Hadamard transforms use FP32 without a BF16 intermediate. Q/K use
+// signed H64D and four FP16 scales; V uses H256 and one FP16 scale. The gate
+// is copied from the interleaved Q projection. Caches are [B, capacity, Hkv, 256].
+// If d_past_len is supplied it is read on device, including during graph replay;
+// the caller must keep d_past_len + seq_len within both capacities.
+void launch_qsa_k8v8_prepare(const void* q_proj_bf16,
+                             const void* k_proj_bf16,
+                             const void* v_proj_bf16,
+                             const void* q_norm_bf16,
+                             const void* k_norm_bf16,
+                             const void* pos_cos_bf16,
+                             const void* pos_sin_bf16,
+                             void* q8_i8,
+                             void* q8_scales_f16,
+                             void* gate_bf16,
+                             void* k8_cache_i8,
+                             void* k8_scales_f16,
+                             void* v8_cache_i8,
+                             void* v8_scales_f16,
+                             int batch_size,
+                             int seq_len,
+                             int past_len,
+                             int rope_capacity,
+                             int cache_capacity,
+                             int num_q_heads,
+                             int num_kv_heads,
+                             int rotary_dim,
+                             float eps,
+                             cudaStream_t stream,
+                             const int* d_past_len = nullptr);
+
 // Quantizes the newly written K/V cache positions [eff_past, eff_past + seq_len)
 // from the BF16 caches (post-RoPE K, raw V) into INT8 caches with fp16 scales:
 //   K: signed Hadamard rotation in FP32 (never re-rounded to BF16), then INT8 with

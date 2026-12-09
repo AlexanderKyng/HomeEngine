@@ -40,6 +40,117 @@ __device__ __forceinline__ int k8v8_quantize(float x, float scale) {
     return q > 127 ? 127 : q;
 }
 
+__device__ __forceinline__ void hadamard_warp(float (&x)[8], int lane, int segments) {
+    for (int bit = 1; bit < 32; bit <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i < segments) {
+                const float other = __shfl_xor_sync(0xffffffffu, x[i], bit);
+                x[i] = (lane & bit) ? other - x[i] : x[i] + other;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float fp16_scale(float max_abs) {
+    // Keep a positive representable FP16 scale even for zero/subnormal vectors.
+    const float s = fminf(65504.0f, fmaxf(max_abs / 127.0f, 0x1p-24f));
+    return __half2float(__float2half_rn(s));
+}
+
+__global__ void qsa_k8v8_prepare_kernel(
+    const __nv_bfloat16* q_proj, const __nv_bfloat16* k_proj,
+    const __nv_bfloat16* v_proj, const __nv_bfloat16* q_norm,
+    const __nv_bfloat16* k_norm, const __nv_bfloat16* cos_table,
+    const __nv_bfloat16* sin_table, std::int8_t* q8, __half* qs,
+    __nv_bfloat16* gate, std::int8_t* k8, __half* ks,
+    std::int8_t* v8, __half* vs, int seq_len, int past_len,
+    int rope_capacity, int cache_capacity, int q_heads, int kv_heads,
+    float eps, const int* d_past_len) {
+    const int head = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int batch = row / seq_len;
+    const int pos = (d_past_len ? *d_past_len : past_len) + row % seq_len;
+    const bool is_q = head < q_heads;
+    const int kv_head = head - q_heads;
+    const std::size_t projection = is_q
+        ? (static_cast<std::size_t>(row) * q_heads + head) * 512
+        : (static_cast<std::size_t>(row) * kv_heads + kv_head) * 256;
+    const std::size_t dst = is_q
+        ? (static_cast<std::size_t>(row) * q_heads + head) * 256
+        : ((static_cast<std::size_t>(batch) * cache_capacity + pos) * kv_heads + kv_head) * 256;
+    const std::size_t scale_index = dst / 256;
+    float x[8];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = j * 32 + lane;
+        x[j] = __bfloat162float(is_q ? q_proj[projection + d] : k_proj[projection + d]);
+        sum += x[j] * x[j];
+        if (is_q) gate[dst + d] = q_proj[projection + 256 + d];
+    }
+    for (int bit = 16; bit; bit >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, bit);
+    const float inv = rsqrtf(sum / 256.0f + eps);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = j * 32 + lane;
+        x[j] *= inv * (1.0f + __bfloat162float(is_q ? q_norm[d] : k_norm[d]));
+    }
+    const std::size_t table = (static_cast<std::size_t>(batch) * rope_capacity + pos) * 32 + lane;
+    const float c = __bfloat162float(cos_table[table]);
+    const float s = __bfloat162float(sin_table[table]);
+    const float x0 = x[0], x1 = x[1];
+    x[0] = x0 * c - x1 * s;
+    x[1] = x1 * c + x0 * s;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = j * 32 + lane;
+        x[j] *= k8v8_sign(d, d >> 6, kQsaK8V8SignSeed);
+    }
+    hadamard_warp(x, lane, 8);
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = x[j], b = x[j + 1];
+        x[j] = (a + b) * 0.125f;
+        x[j + 1] = (a - b) * 0.125f;
+        float max_abs = fmaxf(fabsf(x[j]), fabsf(x[j + 1]));
+        for (int bit = 16; bit; bit >>= 1)
+            max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, bit));
+        const float scale = fp16_scale(max_abs);
+        if (lane == 0) (is_q ? qs : ks)[scale_index * 4 + j / 2] = __float2half_rn(scale);
+        (is_q ? q8 : k8)[dst + j * 32 + lane] = static_cast<std::int8_t>(k8v8_quantize(x[j], scale));
+        (is_q ? q8 : k8)[dst + (j + 1) * 32 + lane] = static_cast<std::int8_t>(k8v8_quantize(x[j + 1], scale));
+    }
+    if (is_q) return;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] = __bfloat162float(v_proj[projection + j * 32 + lane]);
+    hadamard_warp(x, lane, 8);
+    for (int bit = 1; bit < 8; bit <<= 1) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (!(j & bit)) {
+                const float a = x[j], b = x[j | bit];
+                x[j] = a + b;
+                x[j | bit] = a - b;
+            }
+        }
+    }
+    float max_abs = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        x[j] *= 0.0625f;
+        max_abs = fmaxf(max_abs, fabsf(x[j]));
+    }
+    for (int bit = 16; bit; bit >>= 1)
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, bit));
+    const float scale = fp16_scale(max_abs);
+    if (lane == 0) vs[scale_index] = __float2half_rn(scale);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v8[dst + j * 32 + lane] = static_cast<std::int8_t>(k8v8_quantize(x[j], scale));
+}
+
 // Signed Hadamard rotation of one 256-wide vector held in shared memory into
 // out[]: g64 mode rotates each 64-dim band independently with its own signs;
 // g256 mode rotates the full vector with one sign vector. FP32 throughout —
@@ -464,6 +575,46 @@ QsaK8V8Variant qsa_k8v8_variant() noexcept {
         return QsaK8V8Variant::kOff;
     }();
     return variant;
+}
+
+void launch_qsa_k8v8_prepare(const void* q_proj_bf16, const void* k_proj_bf16,
+                             const void* v_proj_bf16, const void* q_norm_bf16,
+                             const void* k_norm_bf16, const void* pos_cos_bf16,
+                             const void* pos_sin_bf16, void* q8_i8,
+                             void* q8_scales_f16, void* gate_bf16,
+                             void* k8_cache_i8, void* k8_scales_f16,
+                             void* v8_cache_i8, void* v8_scales_f16,
+                             int batch_size, int seq_len, int past_len,
+                             int rope_capacity, int cache_capacity,
+                             int num_q_heads, int num_kv_heads, int rotary_dim,
+                             float eps, cudaStream_t stream, const int* d_past_len) {
+    if (!q_proj_bf16 || !k_proj_bf16 || !v_proj_bf16 || !q_norm_bf16 || !k_norm_bf16 ||
+        !pos_cos_bf16 || !pos_sin_bf16 || !q8_i8 || !q8_scales_f16 || !gate_bf16 ||
+        !k8_cache_i8 || !k8_scales_f16 || !v8_cache_i8 || !v8_scales_f16 ||
+        batch_size <= 0 || seq_len <= 0 || rope_capacity <= 0 || cache_capacity <= 0 ||
+        num_q_heads <= 0 || num_kv_heads <= 0 || rotary_dim != 64 || !(eps > 0) ||
+        static_cast<std::int64_t>(batch_size) * seq_len > 65535 ||
+        (d_past_len == nullptr && (past_len < 0 ||
+         static_cast<std::int64_t>(past_len) + seq_len > rope_capacity ||
+         static_cast<std::int64_t>(past_len) + seq_len > cache_capacity))) {
+        throw std::invalid_argument("qsa_k8v8_prepare requires valid buffers and Qwen4 geometry");
+    }
+    const dim3 grid(static_cast<unsigned int>(num_q_heads + num_kv_heads),
+                    static_cast<unsigned int>(batch_size * seq_len));
+    qsa_k8v8_prepare_kernel<<<grid, 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q_proj_bf16),
+        static_cast<const __nv_bfloat16*>(k_proj_bf16),
+        static_cast<const __nv_bfloat16*>(v_proj_bf16),
+        static_cast<const __nv_bfloat16*>(q_norm_bf16),
+        static_cast<const __nv_bfloat16*>(k_norm_bf16),
+        static_cast<const __nv_bfloat16*>(pos_cos_bf16),
+        static_cast<const __nv_bfloat16*>(pos_sin_bf16),
+        static_cast<std::int8_t*>(q8_i8), static_cast<__half*>(q8_scales_f16),
+        static_cast<__nv_bfloat16*>(gate_bf16), static_cast<std::int8_t*>(k8_cache_i8),
+        static_cast<__half*>(k8_scales_f16), static_cast<std::int8_t*>(v8_cache_i8),
+        static_cast<__half*>(v8_scales_f16), seq_len, past_len, rope_capacity,
+        cache_capacity, num_q_heads, num_kv_heads, eps, d_past_len);
+    cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_prepare_kernel");
 }
 
 void launch_qsa_k8v8_quant_cache(const void* k_cache_bf16,
