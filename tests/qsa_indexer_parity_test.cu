@@ -62,14 +62,17 @@ int main() {
       int p = ctx - 1;
       CK(cudaMemcpy(past, &p, sizeof(int), cudaMemcpyHostToDevice));
       auto candidate = [&] {
+        unsetenv("HOMEENGINE_QSA_PREFILL_TC");
         launch_qsa_score_select_blocks(q, k, nullptr, nullptr, a, ia, ca, 1, 1,
                                        p, MAX, NB, S, 4, 128, 4, 512, stream,
                                        past, candidates);
       };
       auto ref = [&] {
+        setenv("HOMEENGINE_QSA_PREFILL_TC", "0", 1);
         launch_qsa_score_select_blocks(q, k, nullptr, nullptr, b, ib, cb, 1, 2,
                                        p, MAX, NB, S, 4, 128, 4, 512, stream,
                                        nullptr);
+        unsetenv("HOMEENGINE_QSA_PREFILL_TC");
       };
       ref();
       candidate();
@@ -109,11 +112,11 @@ int main() {
   for (int rows : {17, ROWS}) {
     for (int ctx : {2048, 8192, CONTEXT - 1, CONTEXT}) {
       int p = ctx - rows;
-      unsetenv("HOMEENGINE_QSA_PREFILL_TC");
+      setenv("HOMEENGINE_QSA_PREFILL_TC", "0", 1);
       launch_qsa_score_select_blocks(pq, k, nullptr, nullptr, pr, pi, pc, 1, rows,
                                      p, CONTEXT, BLOCKS, S, 4, 128, 4, 512,
                                      stream, nullptr, nullptr);
-      setenv("HOMEENGINE_QSA_PREFILL_TC", "1", 1);
+      unsetenv("HOMEENGINE_QSA_PREFILL_TC");
       launch_qsa_score_select_blocks(pq, k, nullptr, nullptr, pt, pj, pd, 1, rows,
                                      p, CONTEXT, BLOCKS, S, 4, 128, 4, 512,
                                      stream, nullptr, nullptr);

@@ -30,7 +30,7 @@ namespace {
 
 bool qsa_prefill_tc_enabled() {
     const char* value = std::getenv("HOMEENGINE_QSA_PREFILL_TC");
-    return value && value[0] == '1' && value[1] == '\0';
+    return !(value && value[0] == '0' && value[1] == '\0');
 }
 
 constexpr std::size_t kW8A8WorkspaceBytes = 32ull * 1024 * 1024;

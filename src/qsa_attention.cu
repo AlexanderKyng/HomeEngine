@@ -911,8 +911,8 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
 constexpr int kIndexerTopBlocks = 512;
 constexpr int kIndexerTileBlocks = 2048;
 
-// Approximate BF16 tensor-core scores for one key tile. The resulting top-k
-// can differ from the scalar FP32 reduction, so this path is opt-in.
+// Approximate BF16 tensor-core scores for one key tile (enabled by default;
+// set HOMEENGINE_QSA_PREFILL_TC=0 to fall back to the scalar FP32 reduction).
 __global__ void qsa_prefill_tc_score_kernel(const __nv_bfloat16 *q, const __nv_bfloat16 *keys, unsigned *out,
                                             int offset, int head_dim) {
     using namespace nvcuda;
@@ -2541,7 +2541,8 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
         throw std::invalid_argument("qsa_score_select_blocks requires num_idx_heads == 4 and idx_head_dim == 128");
     }
     const char* prefill_tc_flag = std::getenv("HOMEENGINE_QSA_PREFILL_TC");
-    const bool prefill_tc_enabled = prefill_tc_flag && prefill_tc_flag[0] == '1' && prefill_tc_flag[1] == '\0';
+    const bool prefill_tc_enabled =
+        !(prefill_tc_flag && prefill_tc_flag[0] == '0' && prefill_tc_flag[1] == '\0');
     const bool use_prefill_tc = prefill_tc_enabled && batch_size == 1 && seq_len > 1 &&
         seq_len % 16 == 0 && max_blocks >= 4096 && max_blocks % 16 == 0 &&
         past_len + seq_len > 2048 && block_size == 4 && topk_blocks == 512 &&
@@ -2590,7 +2591,7 @@ void launch_qsa_score_select_blocks(const void* idx_q_bf16,
             max_blocks, block_size, d_past_len);
         cuda::cuda_check(cudaGetLastError(), "qsa_decode_local_topk_kernel");
     }
-    // The opt-in workspace is bounded; process fallback query rows in batches when needed.
+    // The tiled TC workspace is bounded; process fallback query rows in batches when needed.
     const int scratch_rows = prefill_tc_enabled && seq_len > 1 && max_blocks > 4096
         ? std::max(1, std::min(seq_len, static_cast<int>(static_cast<std::int64_t>(seq_len) * 4096 / max_blocks)))
         : seq_len;
