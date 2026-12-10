@@ -24,6 +24,7 @@
 
 namespace {
 
+using homeengine::cuda::cuda_check;
 using homeengine::cuda::GpuReadoutCandidate;
 using homeengine::cuda::GpuReadoutDType;
 using homeengine::cuda::GpuSampler;
@@ -57,22 +58,6 @@ std::int32_t reference_argmax(const std::vector<float>& values, int offset) {
     return best_index;
 }
 
-template <typename T>
-std::vector<T> to_device_type(const std::vector<float>& src);
-
-template <>
-std::vector<__nv_bfloat16> to_device_type<__nv_bfloat16>(const std::vector<float>& src) {
-    std::vector<__nv_bfloat16> out(src.size());
-    for (std::size_t i = 0; i < src.size(); ++i) out[i] = __float2bfloat16(src[i]);
-    return out;
-}
-
-template <>
-std::vector<float> to_device_type<float>(const std::vector<float>& src) {
-    return src;
-}
-
-// Rounded through BF16 first so the host vector is exactly what the device reads.
 std::vector<float> round_through_bf16(const std::vector<float>& src) {
     std::vector<float> out(src.size());
     for (std::size_t i = 0; i < src.size(); ++i) out[i] = __bfloat162float(__float2bfloat16(src[i]));
@@ -81,53 +66,64 @@ std::vector<float> round_through_bf16(const std::vector<float>& src) {
 
 struct DeviceRow {
     void* ptr = nullptr;
-    int vocab = 0;
 
     DeviceRow(const std::vector<float>& host, GpuReadoutDType dtype) {
-        vocab = static_cast<int>(host.size());
         if (dtype == GpuReadoutDType::Bf16) {
-            const auto typed = to_device_type<__nv_bfloat16>(host);
-            homeengine::cuda::cuda_check(
-                cudaMalloc(&ptr, typed.size() * sizeof(__nv_bfloat16)), "alloc bf16 row");
-            homeengine::cuda::cuda_check(
-                cudaMemcpy(ptr, typed.data(), typed.size() * sizeof(__nv_bfloat16),
-                           cudaMemcpyHostToDevice),
-                "upload bf16 row");
+            std::vector<__nv_bfloat16> typed(host.size());
+            for (std::size_t i = 0; i < host.size(); ++i) typed[i] = __float2bfloat16(host[i]);
+            cuda_check(cudaMalloc(&ptr, typed.size() * sizeof(__nv_bfloat16)), "alloc bf16 row");
+            cuda_check(cudaMemcpy(ptr, typed.data(), typed.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice),
+                       "upload bf16 row");
         } else {
-            homeengine::cuda::cuda_check(cudaMalloc(&ptr, host.size() * sizeof(float)), "alloc f32 row");
-            homeengine::cuda::cuda_check(
-                cudaMemcpy(ptr, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice),
-                "upload f32 row");
+            cuda_check(cudaMalloc(&ptr, host.size() * sizeof(float)), "alloc f32 row");
+            cuda_check(cudaMemcpy(ptr, host.data(), host.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice),
+                       "upload f32 row");
         }
     }
     ~DeviceRow() { if (ptr != nullptr) cudaFree(ptr); }
     DeviceRow(const DeviceRow&) = delete;
     DeviceRow& operator=(const DeviceRow&) = delete;
-};
 
-struct DeviceOut {
-    GpuReadoutCandidate* candidate = nullptr;
-    std::int32_t* token = nullptr;
-
-    DeviceOut() {
-        homeengine::cuda::cuda_check(cudaMalloc(&candidate, sizeof(GpuReadoutCandidate)), "alloc cand");
-        homeengine::cuda::cuda_check(cudaMalloc(&token, sizeof(std::int32_t)), "alloc token");
-    }
-    ~DeviceOut() {
-        if (candidate != nullptr) cudaFree(candidate);
-        if (token != nullptr) cudaFree(token);
-    }
-    DeviceOut(const DeviceOut&) = delete;
-    DeviceOut& operator=(const DeviceOut&) = delete;
-
-    GpuReadoutCandidate read(cudaStream_t stream) const {
-        GpuReadoutCandidate item{};
-        homeengine::cuda::cuda_check(
-            cudaMemcpyAsync(&item, candidate, sizeof(item), cudaMemcpyDeviceToHost, stream), "d2h cand");
-        homeengine::cuda::cuda_check(cudaStreamSynchronize(stream), "sync cand");
-        return item;
+    void rewrite(const std::vector<float>& host) const {
+        std::vector<__nv_bfloat16> typed(host.size());
+        for (std::size_t i = 0; i < host.size(); ++i) typed[i] = __float2bfloat16(host[i]);
+        cuda_check(cudaMemcpy(ptr, typed.data(), typed.size() * sizeof(__nv_bfloat16),
+                              cudaMemcpyHostToDevice),
+                   "rewrite bf16 row");
     }
 };
+
+// Device slot for the fully drawn token id.
+struct DeviceToken {
+    std::int32_t* ptr = nullptr;
+
+    DeviceToken() { cuda_check(cudaMalloc(&ptr, sizeof(std::int32_t)), "alloc token"); }
+    ~DeviceToken() { if (ptr != nullptr) cudaFree(ptr); }
+    DeviceToken(const DeviceToken&) = delete;
+    DeviceToken& operator=(const DeviceToken&) = delete;
+
+    std::int32_t read(cudaStream_t stream) const {
+        std::int32_t value = -1;
+        cuda_check(cudaMemcpyAsync(&value, ptr, sizeof(value), cudaMemcpyDeviceToHost, stream),
+                   "d2h token");
+        cuda_check(cudaStreamSynchronize(stream), "sync token");
+        return value;
+    }
+};
+
+// The launch already copies its result into pinned memory, so a stream sync suffices.
+GpuReadoutCandidate winner(const GpuSampler& sampler, cudaStream_t stream) {
+    cuda_check(cudaStreamSynchronize(stream), "sync result");
+    return sampler.host_result()[0];
+}
+
+std::vector<GpuReadoutCandidate> candidates(const GpuSampler& sampler, cudaStream_t stream) {
+    cuda_check(cudaStreamSynchronize(stream), "sync candidates");
+    return std::vector<GpuReadoutCandidate>(sampler.host_result(),
+                                            sampler.host_result() + sampler.max_top_k());
+}
 
 std::vector<float> make_logits(int vocab, std::uint32_t seed, float scale = 8.0f) {
     std::mt19937 rng(seed);
@@ -139,26 +135,28 @@ std::vector<float> make_logits(int vocab, std::uint32_t seed, float scale = 8.0f
 
 void test_argmax_shapes() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     for (int vocab : {1, 31, 1024, 248320}) {
         for (auto dtype : {GpuReadoutDType::Bf16, GpuReadoutDType::F32}) {
+            const char* name = dtype == GpuReadoutDType::Bf16 ? "bf16" : "f32";
             auto host = make_logits(vocab, 0x51u + static_cast<std::uint32_t>(vocab));
             if (dtype == GpuReadoutDType::Bf16) host = round_through_bf16(host);
             DeviceRow row(host, dtype);
-            DeviceOut out;
+            DeviceToken token;
             GpuSampler sampler(0, vocab, 0);
             sampler.staged_params().temperature = 0.0f;
             sampler.staged_params().mode = kGpuSamplerGreedy;
             sampler.upload_params(stream);
-            sampler.sample(row.ptr, dtype, out.candidate, nullptr, out.token, stream);
-            const auto got = out.read(stream);
+            sampler.sample(row.ptr, dtype, token.ptr, stream);
+            const auto got = winner(sampler, stream);
             const auto want = reference_argmax(host, 0);
-            check(got.token_id == want,
-                  "argmax vocab=" + std::to_string(vocab) + " dtype=" +
-                      (dtype == GpuReadoutDType::Bf16 ? "bf16" : "f32") + " id " +
-                      std::to_string(got.token_id) + " != " + std::to_string(want));
-            check(std::abs(got.value - host[static_cast<std::size_t>(want)]) == 0.0f,
-                  "argmax vocab=" + std::to_string(vocab) + " value mismatch");
+            check(got.token_id == want, "argmax vocab=" + std::to_string(vocab) + " dtype=" + name +
+                                            " id " + std::to_string(got.token_id) + " != " +
+                                            std::to_string(want));
+            check(token.read(stream) == want,
+                  "argmax vocab=" + std::to_string(vocab) + " dtype=" + name + " device token");
+            check(got.value == host[static_cast<std::size_t>(want)],
+                  "argmax vocab=" + std::to_string(vocab) + " dtype=" + name + " value");
         }
     }
     cudaStreamDestroy(stream);
@@ -168,7 +166,7 @@ void test_argmax_shapes() {
 // block count and lane layout.
 void test_argmax_ties() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     const int vocab = 4096;
 
     struct Case {
@@ -180,7 +178,7 @@ void test_argmax_ties() {
     {
         std::vector<float> v(vocab, -3.0f);
         v[0] = 7.0f;
-        v[vocab - 1] = 7.0f;      // tie spanning the whole row
+        v[vocab - 1] = 7.0f;  // tie spanning the whole row
         cases.push_back({"tie-first-last", v});
     }
     {
@@ -204,15 +202,15 @@ void test_argmax_ties() {
     for (const auto& item : cases) {
         auto host = round_through_bf16(item.values);
         DeviceRow row(host, GpuReadoutDType::Bf16);
-        DeviceOut out;
+        DeviceToken token;
         GpuSampler sampler(0, vocab, 0);
         sampler.staged_params().temperature = 0.0f;
         sampler.upload_params(stream);
-        sampler.sample(row.ptr, GpuReadoutDType::Bf16, out.candidate, nullptr, out.token, stream);
-        const auto got = out.read(stream);
-        check(got.token_id == reference_argmax(host, 0),
-              std::string("ties[") + item.name + "] id " + std::to_string(got.token_id) + " != " +
-                  std::to_string(reference_argmax(host, 0)));
+        sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+        const auto want = reference_argmax(host, 0);
+        const auto got = winner(sampler, stream);
+        check(got.token_id == want, std::string("ties[") + item.name + "] id " +
+                                        std::to_string(got.token_id) + " != " + std::to_string(want));
     }
     cudaStreamDestroy(stream);
 }
@@ -220,7 +218,7 @@ void test_argmax_ties() {
 // A vocabulary shard must report global ids and merge to the unsplit answer.
 void test_shard_merge() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     const int full = 248320;
     const int half = full / 2;
     std::mt19937 rng(0xF00Du);
@@ -246,12 +244,10 @@ void test_shard_merge() {
     }
     DeviceRow row0(first, GpuReadoutDType::Bf16);
     DeviceRow row1(second, GpuReadoutDType::Bf16);
-    DeviceOut out0;
-    DeviceOut out1;
-    sampler0.sample(row0.ptr, GpuReadoutDType::Bf16, out0.candidate, nullptr, out0.token, stream);
-    sampler1.sample(row1.ptr, GpuReadoutDType::Bf16, out1.candidate, nullptr, out1.token, stream);
-    const auto a = out0.read(stream);
-    const auto b = out1.read(stream);
+    sampler0.sample(row0.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    sampler1.sample(row1.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    const auto a = winner(sampler0, stream);
+    const auto b = winner(sampler1, stream);
 
     const auto pick = [](const GpuReadoutCandidate& x, const GpuReadoutCandidate& y) {
         if (x.value > y.value) return x;
@@ -267,36 +263,31 @@ void test_shard_merge() {
 // so a replay must pick up new data with no re-capture and no new host call.
 void test_graph_replay() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     const int vocab = 248320;
     auto host = round_through_bf16(make_logits(vocab, 0xBEEFu));
     DeviceRow row(host, GpuReadoutDType::Bf16);
-    DeviceOut out;
+    DeviceToken token;
     GpuSampler sampler(0, vocab, 0);
     sampler.staged_params().temperature = 0.0f;
     sampler.upload_params(stream);
 
     cudaGraph_t graph = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                                 "begin capture");
-    sampler.sample(row.ptr, GpuReadoutDType::Bf16, out.candidate, nullptr, out.token, stream);
-    homeengine::cuda::cuda_check(cudaStreamEndCapture(stream, &graph), "end capture");
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "end capture");
     cudaGraphExec_t exec = nullptr;
-    homeengine::cuda::cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+    cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
 
     for (int round = 0; round < 4; ++round) {
         // Rewrite the row in place: the captured pointers must still be honoured.
         auto updated = round_through_bf16(make_logits(vocab, 0x900u + static_cast<std::uint32_t>(round)));
-        homeengine::cuda::cuda_check(
-            cudaMemcpyAsync(row.ptr, to_device_type<__nv_bfloat16>(updated).data(),
-                            static_cast<std::size_t>(vocab) * sizeof(__nv_bfloat16),
-                            cudaMemcpyHostToDevice, stream),
-            "rewrite row");
-        homeengine::cuda::cuda_check(cudaGraphLaunch(exec, stream), "graph launch");
-        const auto got = out.read(stream);
-        check(got.token_id == reference_argmax(updated, 0),
-              "graph replay round " + std::to_string(round) + " id " + std::to_string(got.token_id) +
-                  " != " + std::to_string(reference_argmax(updated, 0)));
+        row.rewrite(updated);
+        cuda_check(cudaGraphLaunch(exec, stream), "graph launch");
+        const auto got = winner(sampler, stream);
+        const auto want = reference_argmax(updated, 0);
+        check(got.token_id == want, "graph replay round " + std::to_string(round) + " id " +
+                                        std::to_string(got.token_id) + " != " + std::to_string(want));
     }
     cudaGraphDestroy(graph);
     cudaGraphExecDestroy(exec);
@@ -307,13 +298,13 @@ void test_graph_replay() {
 // seed takes effect without a re-capture.
 void test_stochastic_gumbel() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     const int vocab = 248320;
     // A flat row: with N(0, 8) logits the softmax is so peaked that 32 draws cannot show
     // a spread, which would test nothing about the RNG.
     auto host = round_through_bf16(make_logits(vocab, 0xC0FFEEu, 0.5f));
     DeviceRow row(host, GpuReadoutDType::Bf16);
-    DeviceOut out;
+    DeviceToken token;
     GpuSampler sampler(0, vocab, 0);
     GpuSamplerParams& staged = sampler.staged_params();
     staged.temperature = 1.0f;
@@ -323,31 +314,32 @@ void test_stochastic_gumbel() {
     staged.rng_seed = 1234;
 
     cudaGraph_t graph = nullptr;
-    cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-    sampler.sample(row.ptr, GpuReadoutDType::Bf16, out.candidate, nullptr, out.token, stream);
-    homeengine::cuda::cuda_check(cudaStreamEndCapture(stream, &graph), "capture gumbel");
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture gumbel");
+    sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "end capture gumbel");
     cudaGraphExec_t exec = nullptr;
-    homeengine::cuda::cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+    cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate gumbel");
 
     sampler.reset_rng(stream);
     sampler.upload_params(stream);
-    cudaGraphLaunch(exec, stream);
-    const auto first = out.read(stream);
+    cuda_check(cudaGraphLaunch(exec, stream), "gumbel launch");
+    const auto first = winner(sampler, stream);
 
     // Replaying advances the draw counter, so consecutive tokens differ.
     std::set<std::int32_t> seen{first.token_id};
     for (int i = 0; i < 31; ++i) {
-        cudaGraphLaunch(exec, stream);
-        seen.insert(out.read(stream).token_id);
+        cuda_check(cudaGraphLaunch(exec, stream), "gumbel replay");
+        seen.insert(winner(sampler, stream).token_id);
     }
-    check(seen.size() > 20, "gumbel replay produces a spread of tokens, got " +
-                                std::to_string(seen.size()));
+    check(seen.size() > 20,
+          "gumbel replay spreads across the row, got " + std::to_string(seen.size()));
 
     // A fresh seed and counter must reproduce the first token exactly.
     sampler.reset_rng(stream);
     sampler.upload_params(stream);
-    cudaGraphLaunch(exec, stream);
-    check(out.read(stream).token_id == first.token_id, "gumbel is deterministic at a fixed seed");
+    cuda_check(cudaGraphLaunch(exec, stream), "gumbel relaunch");
+    check(winner(sampler, stream).token_id == first.token_id,
+          "gumbel is deterministic at a fixed seed");
 
     // Peak-heavy logits: nearly all of the mass sits on one token.
     std::vector<float> peak(static_cast<std::size_t>(vocab), -20.0f);
@@ -357,8 +349,8 @@ void test_stochastic_gumbel() {
     sampler.upload_params(stream);
     int hits = 0;
     for (int i = 0; i < 64; ++i) {
-        sampler.sample(peak_row.ptr, GpuReadoutDType::Bf16, out.candidate, nullptr, out.token, stream);
-        if (out.read(stream).token_id == 4242) ++hits;
+        sampler.sample(peak_row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+        if (winner(sampler, stream).token_id == 4242) ++hits;
     }
     check(hits >= 62, "gumbel concentrates on the dominant logit, hits " + std::to_string(hits) + "/64");
 
@@ -370,7 +362,7 @@ void test_stochastic_gumbel() {
 // top-k must cap the support exactly and top-p must truncate inside it.
 void test_topk_topp_support() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     const int vocab = 248320;
     const int max_top_k = 32;
     auto host = round_through_bf16(make_logits(vocab, 0xABCDu));
@@ -386,14 +378,8 @@ void test_topk_topp_support() {
     }
 
     DeviceRow row(host, GpuReadoutDType::Bf16);
+    DeviceToken token;
     GpuSampler sampler(0, vocab, 0, max_top_k);
-    GpuReadoutCandidate* candidates = nullptr;
-    homeengine::cuda::cuda_check(cudaMalloc(&candidates, sizeof(GpuReadoutCandidate) * max_top_k),
-                                 "alloc candidates");
-    std::int32_t* token = nullptr;
-    homeengine::cuda::cuda_check(cudaMalloc(&token, sizeof(std::int32_t)), "alloc token");
-
-    homeengine::cuda::cuda_check(cudaMemsetAsync(token, 0xFF, sizeof(std::int32_t), stream), "reset token");
     GpuSamplerParams& staged = sampler.staged_params();
     staged.temperature = 1.0f;
     staged.top_k = max_top_k;
@@ -402,13 +388,8 @@ void test_topk_topp_support() {
     staged.rng_seed = 7;
     sampler.reset_rng(stream);
     sampler.upload_params(stream);
-    sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, candidates, token, stream);
-    std::vector<GpuReadoutCandidate> got(static_cast<std::size_t>(max_top_k));
-    homeengine::cuda::cuda_check(
-        cudaMemcpyAsync(got.data(), candidates, sizeof(GpuReadoutCandidate) * max_top_k,
-                        cudaMemcpyDeviceToHost, stream),
-        "d2h candidates");
-    homeengine::cuda::cuda_check(cudaStreamSynchronize(stream), "sync candidates");
+    sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+    const auto got = candidates(sampler, stream);
 
     bool ordered = true;
     bool matches_planted = true;
@@ -424,17 +405,13 @@ void test_topk_topp_support() {
     check(ordered, "top-k candidates are emitted in descending order");
     check(matches_planted, "top-k membership equals the planted maxima");
 
-    // Support check: samples drawn with top_k must always be one of those candidates.
+    // Support check: a draw capped at top_k must always land inside those candidates.
     std::set<std::int32_t> support;
     for (const auto& item : got) support.insert(item.token_id);
     bool inside = true;
     for (int i = 0; i < 64; ++i) {
-        sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, candidates, token, stream);
-        std::int32_t sampled = -1;
-        homeengine::cuda::cuda_check(
-            cudaMemcpyAsync(&sampled, token, sizeof(sampled), cudaMemcpyDeviceToHost, stream), "d2h token");
-        homeengine::cuda::cuda_check(cudaStreamSynchronize(stream), "sync token");
-        if (support.find(sampled) == support.end()) inside = false;
+        sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+        if (support.find(token.read(stream)) == support.end()) inside = false;
     }
     check(inside, "top-k draw never leaves the top-k support");
 
@@ -443,34 +420,28 @@ void test_topk_topp_support() {
     sampler.upload_params(stream);
     bool collapsed = true;
     for (int i = 0; i < 32; ++i) {
-        sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, candidates, token, stream);
-        std::int32_t sampled = -1;
-        homeengine::cuda::cuda_check(
-            cudaMemcpyAsync(&sampled, token, sizeof(sampled), cudaMemcpyDeviceToHost, stream), "d2h token");
-        homeengine::cuda::cuda_check(cudaStreamSynchronize(stream), "sync token");
-        if (sampled != got[0].token_id) collapsed = false;
+        sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+        if (token.read(stream) != got[0].token_id) collapsed = false;
     }
     check(collapsed, "a near-zero top_p collapses the draw onto the leading candidate");
 
-    cudaFree(candidates);
-    cudaFree(token);
     cudaStreamDestroy(stream);
 }
 
 // Greedy must be insensitive to how the grid covers the row (tail lanes included).
 void test_vocab_tails() {
     cudaStream_t stream = nullptr;
-    homeengine::cuda::cuda_check(cudaStreamCreate(&stream), "create stream");
+    cuda_check(cudaStreamCreate(&stream), "create stream");
     for (int vocab : {2, 3, 5, 7, 255, 257, 4095, 4097, 65537}) {
         auto host = round_through_bf16(make_logits(vocab, 0x33u + static_cast<std::uint32_t>(vocab)));
         host[static_cast<std::size_t>(vocab - 1)] = 50.0f;  // winner in the scalar tail
         DeviceRow row(host, GpuReadoutDType::Bf16);
-        DeviceOut out;
+        DeviceToken token;
         GpuSampler sampler(0, vocab, 0);
         sampler.staged_params().temperature = 0.0f;
         sampler.upload_params(stream);
-        sampler.sample(row.ptr, GpuReadoutDType::Bf16, out.candidate, nullptr, out.token, stream);
-        check(out.read(stream).token_id == vocab - 1,
+        sampler.sample(row.ptr, GpuReadoutDType::Bf16, token.ptr, stream);
+        check(winner(sampler, stream).token_id == vocab - 1,
               "tail winner vocab=" + std::to_string(vocab));
     }
     cudaStreamDestroy(stream);
@@ -479,13 +450,13 @@ void test_vocab_tails() {
 }  // namespace
 
 int main() {
-    cudaStream_t stream = nullptr;
-    if (cudaStreamCreate(&stream) != cudaSuccess) {
+    cudaStream_t probe = nullptr;
+    if (cudaStreamCreate(&probe) != cudaSuccess) {
         std::printf("cannot create a CUDA stream\n");
         std::printf("GPU_READOUT_SAMPLER_TEST_STATUS: FAIL\n");
         return 1;
     }
-    cudaStreamDestroy(stream);
+    cudaStreamDestroy(probe);
 
     test_argmax_shapes();
     test_argmax_ties();

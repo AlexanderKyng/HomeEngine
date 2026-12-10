@@ -128,6 +128,13 @@ target_include_directories(qwen4_decode_check PRIVATE include)
 target_link_libraries(qwen4_decode_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_decode_check PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(qwen4_readout_ab
+    benchmarks/qwen4_readout_ab.cu
+)
+target_include_directories(qwen4_readout_ab PRIVATE include)
+target_link_libraries(qwen4_readout_ab PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_readout_ab PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(looped_qwen4_bench
     benchmarks/looped_qwen4_bench.cu
     src/looped_qwen4.cpp

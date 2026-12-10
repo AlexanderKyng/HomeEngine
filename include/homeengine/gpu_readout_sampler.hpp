@@ -63,15 +63,13 @@ public:
     // launch that replays the kernels below.
     void upload_params(cudaStream_t stream);
 
-    // Queue the reduction. Exactly one of `candidate` (max_top_k == 1) and
-    // `candidates` (max_top_k > 1, `max_top_k` entries) receives the result;
-    // `token_id`, when non-null, receives the fully drawn id and requires the
-    // sampler to own the whole vocabulary row.
-    void sample(const void* logits,
-                GpuReadoutDType dtype,
-                GpuReadoutCandidate* candidate,
-                GpuReadoutCandidate* candidates,
-                std::int32_t* token_id,
+    // Result of the last launch, already copied back to pinned host memory: one pair for
+    // max_top_k == 1, `max_top_k` descending candidates otherwise.
+    [[nodiscard]] const GpuReadoutCandidate* host_result() const noexcept { return host_result_; }
+
+    // Queue the reduction and the copy of its result. `token_id`, when non-null,
+    // receives the fully drawn id and requires the sampler to own the whole row.
+    void sample(const void* logits, GpuReadoutDType dtype, std::int32_t* token_id,
                 cudaStream_t stream);
 
     // Zero the per-launch draw counter. Replays of the captured graph advance it,
@@ -90,6 +88,8 @@ private:
     GpuSamplerParams* staged_ = nullptr;
     GpuSamplerParams* params_ = nullptr;
     GpuReadoutCandidate* partials_ = nullptr;
+    GpuReadoutCandidate* result_ = nullptr;
+    GpuReadoutCandidate* host_result_ = nullptr;
     std::uint64_t* rng_counter_ = nullptr;
 };
 
