@@ -1,6 +1,7 @@
 #include "homeengine/qwen4_looped_backend.hpp"
 
 #include "homeengine/chat_worker.hpp"
+#include "homeengine/gpu_readout_sampler.hpp"
 #include "homeengine/json.hpp"
 #include "homeengine/looped_qwen4.hpp"
 #include "homeengine/looped_qwen4_runtime.hpp"
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -52,6 +54,14 @@ void cuda_check(cudaError_t status, const char* op) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("qwen4_looped_backend CUDA error at ") + op + ": " +
                                  cudaGetErrorString(status));
+}
+
+// The decode graph can end on a device argmax instead of a full-vocabulary D2H.
+// HOMEENGINE_GPU_READOUT=0 restores the host readout for A/B work.
+bool gpu_readout_enabled() {
+    const char* raw = std::getenv("HOMEENGINE_GPU_READOUT");
+    if (raw == nullptr || *raw == '\0') return true;
+    return std::string_view(raw) != "0";
 }
 
 std::string b64_encode(std::string_view in) {
@@ -1193,6 +1203,7 @@ class Qwen4LoopedBackend : public IServingBackend {
 public:
     explicit Qwen4LoopedBackend(Qwen4LoopedBackendConfig cfg)
         : cfg_(std::move(cfg)),
+          gpu_readout_enabled_(gpu_readout_enabled()),
           worker_(std::filesystem::path(HOMEENGINE_SOURCE_DIR), cfg_.tokenizer_dir) {
         // ---- checkpoint validation ----
         auto probe = runtime::probe_qwen38_checkpoint(cfg_.checkpoint_dir);
@@ -1429,6 +1440,9 @@ public:
             hr.head_ws = cuda::DeviceTensor::allocate(hp, safetensors::DType::U8, {32ull * mib});
             hr.gemm = std::make_unique<cuda::CublasBf16Gemm>(hr.device, 32ull * mib);
             hr.head_gemm = std::make_unique<cuda::W8A8Gemm>(hr.head_ws.lease());
+            if (gpu_readout_enabled_) {
+                hr.sampler = std::make_unique<cuda::GpuSampler>(hr.device, hr.vocab_count, hr.vocab_offset);
+            }
         }
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
         head_logits_host_.reserve(static_cast<std::size_t>(vocab_) * sizeof(std::uint16_t));
@@ -1622,7 +1636,35 @@ public:
         executor_->destroy_state(qs.state);
     }
 
-    std::vector<float> forward_last_logits(Session& session, const std::vector<std::int32_t>& tokens) override {
+    std::vector<float> forward_last_logits(Session& session,
+                                           const std::vector<std::int32_t>& tokens) override {
+        return run_forward(session, tokens, false, nullptr);
+    }
+
+    bool forward_next_token(Session& session,
+                            const std::vector<std::int32_t>& tokens,
+                            std::int32_t& token_out) override {
+        if (!gpu_readout_enabled_) return false;
+        if (!decode_graph_applicable(tokens)) return false;
+        run_forward(session, tokens, true, &token_out);
+        return true;
+    }
+
+private:
+    // The M=1 replays are the only steps whose readout can stay on the device; the
+    // prefill path needs the full logits row on the host.
+    [[nodiscard]] bool decode_graph_applicable(const std::vector<std::int32_t>& tokens) const {
+        if (tokens.size() != 1 || nvlink_all_reduce_ == nullptr) return false;
+        const int hc_dim = loop_config_.hc_hidden();
+        return (hc_dim % 128) == 0 && hc_dim <= 32768;
+    }
+
+    // With `gpu_readout` the trailing argmax runs inside the capture and only a
+    // (value, id) pair is copied back per rank; the returned logits stay empty.
+    std::vector<float> run_forward(Session& session,
+                                   const std::vector<std::int32_t>& tokens,
+                                   bool gpu_readout,
+                                   std::int32_t* token_out) {
         auto& qs = static_cast<Qwen4Session&>(session);
         const int hidden = loop_config_.hidden_size;
         const int hc_dim = loop_config_.hc_hidden();
@@ -1633,7 +1675,7 @@ public:
         cudaStream_t stream1 = executor_->stream(1);
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice");
 
-        auto launch_final_all_ranks = [&](int token_index) {
+        auto launch_final_all_ranks = [&](int token_index, bool gpu_readout) {
             for (int rank = 0; rank < 2; ++rank) {
                 launch_final_hc_and_head(
                     rank,
@@ -1645,6 +1687,7 @@ public:
                     hidden,
                     head_logits_host_.as<std::uint16_t>() +
                         head_ranks_[static_cast<std::size_t>(rank)].vocab_offset,
+                    gpu_readout,
                     executor_->stream(rank));
             }
         };
@@ -1663,6 +1706,29 @@ public:
                 logits[i] = f;
             }
             return logits;
+        };
+
+        // Both ranks' argmax pairs are already in pinned host memory; the global winner
+        // is the larger value, with an exact tie going to the lower token id, which is
+        // what a single argmax over the concatenated shards returns.
+        auto decode_gpu_token = [&]() -> std::int32_t {
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice readout rank 1");
+            cuda_check(cudaStreamSynchronize(stream1), "sync readout rank 1");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice readout rank 0");
+            cuda_check(cudaStreamSynchronize(stream), "sync readout rank 0");
+            const auto& first = head_ranks_[0].sampler->host_result()[0];
+            const auto& second = head_ranks_[1].sampler->host_result()[0];
+            if (second.value > first.value) return second.token_id;
+            if (first.value > second.value) return first.token_id;
+            return std::min(first.token_id, second.token_id);
+        };
+
+        auto finish_readout = [&](bool gpu, std::int32_t* out_token) {
+            if (gpu) {
+                *out_token = decode_gpu_token();
+                return std::vector<float>{};
+            }
+            return decode_host_logits();
         };
 
         if (tokens.size() == 1 && nvlink_all_reduce_ != nullptr &&
@@ -1701,10 +1767,10 @@ public:
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice warmup repeat");
                 cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
                 executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
-                launch_final_all_ranks(0);
+                launch_final_all_ranks(0, gpu_readout);
                 qs.decode_warmup_done = true;
                 ++qs.sequence_len;
-                return decode_host_logits();
+                return finish_readout(gpu_readout, token_out);
             }
 
             if (qs.decode_graph_exec[0] == nullptr) {
@@ -1719,7 +1785,8 @@ public:
                     executor_->forward_rank(0, hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
                     launch_final_hc_and_head(
                         0, executor_->rank_output_bf16(0), 0, hc_dim, hc, hc_lowrank, hidden,
-                        head_logits_host_.as<std::uint16_t>() + head_ranks_[0].vocab_offset, stream);
+                        head_logits_host_.as<std::uint16_t>() + head_ranks_[0].vocab_offset,
+                        gpu_readout, stream);
                     cuda_check(cudaStreamEndCapture(stream, &g0), "end capture rank0");
 
                     cuda_check(cudaSetDevice(cfg_.devices[1]), "capture rank1 setDevice");
@@ -1729,7 +1796,8 @@ public:
                     executor_->forward_rank(1, nullptr, nullptr, 1, 1, qs.state);
                     launch_final_hc_and_head(
                         1, executor_->rank_output_bf16(1), 0, hc_dim, hc, hc_lowrank, hidden,
-                        head_logits_host_.as<std::uint16_t>() + head_ranks_[1].vocab_offset, stream1);
+                        head_logits_host_.as<std::uint16_t>() + head_ranks_[1].vocab_offset,
+                        gpu_readout, stream1);
                     cuda_check(cudaStreamEndCapture(stream1, &g1), "end capture rank1");
 
                     cuda_check(cudaSetDevice(cfg_.devices[0]), "instantiate rank0 setDevice");
@@ -1755,7 +1823,7 @@ public:
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");
                 cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "launch rank0 decode graph");
                 rank1_launcher_->wait();
-                auto logits = decode_host_logits();
+                auto logits = finish_readout(gpu_readout, token_out);
                 ++qs.sequence_len;
                 if (qs.sequence_len == 256 && runtime::qsa_kv_k8v8_enabled()) qs.destroy_graphs();
                 return logits;
@@ -1765,7 +1833,7 @@ public:
             cuda_check(cudaSetDevice(cfg_.devices[0]), "replay rank0 setDevice");
             cuda_check(cudaGraphLaunch(qs.decode_graph_exec[0], stream), "replay rank0 decode graph");
             rank1_launcher_->wait();
-            auto logits = decode_host_logits();
+            auto logits = finish_readout(gpu_readout, token_out);
             executor_->advance_replayed_state(qs.state, 1);
             ++qs.sequence_len;
             if (qs.sequence_len == 256 && runtime::qsa_kv_k8v8_enabled()) qs.destroy_graphs();
@@ -1806,7 +1874,7 @@ public:
             executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, m, qs.state);
 
             if (off + static_cast<std::size_t>(m) == tokens.size()) {
-                launch_final_all_ranks(m - 1);
+                launch_final_all_ranks(m - 1, false);
                 last_logits = decode_host_logits();
             }
             qs.sequence_len += m;
@@ -1824,6 +1892,9 @@ private:
         cuda::LoadedExl3Projection lm_head{};
         cuda::DeviceTensor final_normed, proj_in, down_out, down_act, up_out_f16, up_out, collapsed, logits,
             head_had, head_act_i8, head_scales, head_accum, head_ws;
+        // Device readout: the argmax runs on this rank's shard and only the
+        // (value, token id) pair leaves the GPU.
+        std::unique_ptr<cuda::GpuSampler> sampler;
         std::unique_ptr<cuda::CublasBf16Gemm> gemm;
         std::unique_ptr<cuda::W8A8Gemm> head_gemm;
     };
@@ -1898,6 +1969,8 @@ private:
         std::thread thread_;
     };
 
+    // `gpu_readout` swaps the 248,320-element logits D2H for an on-device argmax over
+    // this rank's vocabulary shard plus an 8-byte pair copy.
     void launch_final_hc_and_head(int rank,
                                   const void* coda_out_bf16,
                                   int token_row,
@@ -1906,6 +1979,7 @@ private:
                                   int hc_lowrank,
                                   int hidden,
                                   std::uint16_t* host_dst,
+                                  bool gpu_readout,
                                   cudaStream_t stream) {
         auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
         cuda_check(cudaSetDevice(hr.device), "final head setDevice");
@@ -1943,12 +2017,17 @@ private:
                 hr.logits.data(),
                 1, hr.vocab_count, stream);
         }
+        if (gpu_readout) {
+            hr.sampler->sample(hr.logits.data(), cuda::GpuReadoutDType::Bf16, nullptr, stream);
+            return;
+        }
         const std::size_t logits_bytes = static_cast<std::size_t>(hr.vocab_count) * sizeof(std::uint16_t);
         cuda_check(cudaMemcpyAsync(host_dst, hr.logits.data(), logits_bytes, cudaMemcpyDeviceToHost, stream),
                    "d2h sharded logits");
     }
 
     Qwen4LoopedBackendConfig cfg_;
+    bool gpu_readout_enabled_ = true;
     ChatWorker worker_;
     std::shared_ptr<LoopedQwen4Adapter> adapter_;
     LoopedQwen4LoopConfig loop_config_;

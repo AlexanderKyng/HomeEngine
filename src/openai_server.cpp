@@ -286,6 +286,13 @@ std::int32_t sample_token(const std::vector<float>& logits,
     return kept.back();
 }
 
+// The device readout only ever computes an argmax over the raw logits row. Anything
+// that rescales or rewrites logits before selection has to stay on the host sampler.
+bool device_readout_eligible(const SamplingParams& params) {
+    return params.temperature <= 0.0f && params.presence_penalty == 0.0f &&
+           params.frequency_penalty == 0.0f;
+}
+
 std::pair<std::string, std::string> split_reasoning(const std::string& raw) {
     // Generated text (the prompt already emitted the think-open tag): when a
     // think-close tag is present, everything before it is reasoning; otherwise the
@@ -561,6 +568,7 @@ struct OpenaiServer::Impl {
         } guard{cfg.backend.get(), std::move(session)};
 
         std::vector<float> logits;
+        std::int32_t pending_token = -1;  // >= 0 when the backend sampled this step on device
         {
             std::lock_guard<std::mutex> lock(backend_mu);
             const auto prefill_start = std::chrono::steady_clock::now();
@@ -636,7 +644,10 @@ struct OpenaiServer::Impl {
         };
 
         for (int step = 0; step < sp.max_tokens; ++step) {
-            const std::int32_t tok = sample_token(logits, sp, counts, rng_state);
+            // A device-readout step already produced this token; `logits` is empty then.
+            const std::int32_t tok = pending_token >= 0 ? pending_token
+                                                        : sample_token(logits, sp, counts, rng_state);
+            pending_token = -1;
             if (is_stop_id(tok)) { finish = "stop"; break; }
             gen_ids.push_back(tok);
             ++counts[static_cast<std::size_t>(tok)];
@@ -646,7 +657,14 @@ struct OpenaiServer::Impl {
             if (step + 1 >= sp.max_tokens) { finish = "length"; break; }
             {
                 std::lock_guard<std::mutex> lock(backend_mu);
-                logits = cfg.backend->forward_last_logits(*guard.s, {tok});
+                std::int32_t device_token = 0;
+                if (device_readout_eligible(sp) &&
+                    cfg.backend->forward_next_token(*guard.s, {tok}, device_token)) {
+                    pending_token = device_token;
+                    logits.clear();
+                } else {
+                    logits = cfg.backend->forward_last_logits(*guard.s, {tok});
+                }
             }
         }
         gm.completion_tokens = static_cast<int>(gen_ids.size());

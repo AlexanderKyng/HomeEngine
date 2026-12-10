@@ -63,6 +63,19 @@ public:
     // Runs the model on `tokens` appended to the session (prefill chunk or one
     // decode token) and returns the FP32 logits of the last position.
     virtual std::vector<float> forward_last_logits(Session& session, const std::vector<std::int32_t>& tokens) = 0;
+
+    // Greedy decode step that picks the next token on the device instead of handing
+    // the full logits row back. Returns false when this step cannot be served that way,
+    // in which case the caller must fall back to forward_last_logits plus a host draw
+    // and no session progress was made.
+    virtual bool forward_next_token(Session& session,
+                                    const std::vector<std::int32_t>& tokens,
+                                    std::int32_t& token_out) {
+        (void)session;
+        (void)tokens;
+        (void)token_out;
+        return false;
+    }
 };
 
 struct OpenaiServerConfig {
