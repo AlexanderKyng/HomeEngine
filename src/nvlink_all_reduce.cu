@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -52,6 +54,20 @@ __device__ __forceinline__ uint4 load_peer_u4(const uint4* address) {
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(address) : "memory");
     return v;
+}
+
+__device__ __forceinline__ void publish_release_u4(uint4* address, uint4 value) {
+    asm volatile("st.release.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(address), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint4 load_acquire_u4(const uint4* address) {
+    uint4 value;
+    asm volatile("ld.acquire.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+                 : "l"(address) : "memory");
+    return value;
 }
 
 __device__ __forceinline__ float warp_sum(float value) {
@@ -609,6 +625,124 @@ void nvlink_bcast_pull_kernel(__nv_bfloat16* __restrict__ dst,
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Two-rank one-shot collectives.
+//
+// Both kernels below are single launches that publish, wait and reduce in one
+// pass, so a collective costs one kernel instead of the three the bulk path
+// used to need. Rank order is preserved in every sum so the two replicas stay
+// bit-identical, and every sequence number is produced on the device, which
+// keeps the kernels valid under CUDA graph replay.
+// ---------------------------------------------------------------------------
+
+constexpr int kOneShotFlagSlots = 256;
+constexpr int kOneShotThreads = 256;
+
+// One-shot two-rank collective. Every CTA owns a contiguous slice, pushes
+// it, publishes one system-scope release flag for that slice, waits for the
+// peer's flag of the same slice and then reduces in place. No grid barrier and
+// no separate wait kernel, so any grid size is deadlock-free.
+__global__ __launch_bounds__(kOneShotThreads)
+void nvlink_oneshot_bulk_kernel(const __nv_bfloat16* __restrict__ input,
+                                __nv_bfloat16* __restrict__ output,
+                                const __nv_bfloat16* __restrict__ residual,
+                                const __nv_bfloat16* __restrict__ inject_w,
+                                uint4* __restrict__ peer_mailbox,
+                                const uint4* __restrict__ local_mailbox,
+                                uint4* __restrict__ peer_flags,
+                                const uint4* __restrict__ local_flags,
+                                std::uint32_t* __restrict__ seqs,
+                                std::size_t total_u4,
+                                std::size_t slot_stride_u4,
+                                std::size_t row_u4,
+                                int hc_count,
+                                int rank) {
+    const auto block = static_cast<std::size_t>(blockIdx.x);
+    const std::size_t blocks = static_cast<std::size_t>(gridDim.x);
+    __shared__ std::uint32_t shared_sequence;
+    if (threadIdx.x == 0) {
+        shared_sequence = seqs[block] + 1u;
+        seqs[block] = shared_sequence;
+    }
+    __syncthreads();
+    const std::uint32_t sequence = shared_sequence;
+
+    const std::size_t begin = total_u4 * block / blocks;
+    const std::size_t end = total_u4 * (block + 1u) / blocks;
+    uint4* peer = peer_mailbox + static_cast<std::size_t>(sequence & 1u) * slot_stride_u4;
+    const uint4* local = local_mailbox + static_cast<std::size_t>(sequence & 1u) * slot_stride_u4;
+    const auto* own = reinterpret_cast<const uint4*>(input);
+
+    for (std::size_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+        store_peer_u4(peer + i, own[i]);
+    }
+    // The CTA barrier orders every lane's stores before the single release that
+    // publishes the slice, so one system-scope fence per CTA covers the slice.
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        publish_release_u4(peer_flags + block, make_uint4(sequence, 1u, 0u, 0u));
+        uint4 flag;
+        do {
+            flag = load_acquire_u4(local_flags + block);
+        } while (flag.x != sequence);
+    }
+    __syncthreads();
+
+    auto* out = reinterpret_cast<uint4*>(output);
+    for (std::size_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+        const uint4 a = own[i];
+        const uint4 b = local[i];
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+        const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+        uint4 sums;
+        auto* s2 = reinterpret_cast<__nv_bfloat162*>(&sums);
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const float2 fa = __bfloat1622float2(a2[pair]);
+            const float2 fb = __bfloat1622float2(b2[pair]);
+            s2[pair] = (rank == 0) ? __floats2bfloat162_rn(fa.x + fb.x, fa.y + fb.y)
+                                   : __floats2bfloat162_rn(fb.x + fa.x, fb.y + fa.y);
+        }
+        if (inject_w == nullptr) {
+            out[i] = sums;
+            continue;
+        }
+        const std::size_t row = i / row_u4;
+        const std::size_t column = i - row * row_u4;
+        const std::size_t weights = row * static_cast<std::size_t>(hc_count);
+        const auto* s_b2 = reinterpret_cast<const __nv_bfloat162*>(&sums);
+        for (int stream = 0; stream < hc_count; ++stream) {
+            const float weight = __bfloat162float(inject_w[weights + static_cast<std::size_t>(stream)]);
+            const std::size_t target =
+                (weights + static_cast<std::size_t>(stream)) * row_u4 + column;
+            const uint4 h = reinterpret_cast<const uint4*>(residual)[target];
+            const auto* h_b2 = reinterpret_cast<const __nv_bfloat162*>(&h);
+            uint4 injected;
+            auto* i2 = reinterpret_cast<__nv_bfloat162*>(&injected);
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                const float2 fs = __bfloat1622float2(s_b2[pair]);
+                const __nv_bfloat162 scaled = __floats2bfloat162_rn(fs.x * weight, fs.y * weight);
+                const float2 fi = __bfloat1622float2(scaled);
+                const float2 fh = __bfloat1622float2(h_b2[pair]);
+                i2[pair] = __floats2bfloat162_rn(fh.x + fi.x, fh.y + fi.y);
+            }
+            reinterpret_cast<uint4*>(output)[target] = injected;
+        }
+    }
+}
+
+// Default is off until a measured end-to-end A/B justifies flipping it; setting
+// the variable to 1 opts in and 0 forces the historical path.
+bool custom_all_reduce_default() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HOMEENGINE_CUSTOM_ALLREDUCE");
+        return value != nullptr && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 void enable_peer_access(int device, int peer) {
     DeviceGuard guard(device);
     const cudaError_t status = cudaDeviceEnablePeerAccess(peer, 0);
@@ -635,6 +769,8 @@ struct NvlinkAllReduceBf16::Impl {
     std::array<BufferLease, 2> bcast_mailboxes;
     std::array<BufferLease, 2> bcast_seqs;
     std::array<BufferLease, 2> bcast_acks;
+    std::array<BufferLease, 2> oneshot_flags;
+    bool custom_all_reduce = false;
     std::size_t sequence_bytes = 0;
 
     ~Impl() {
@@ -674,6 +810,7 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
                "query SM count for AllReduce rank 0");
     cuda_check(cudaDeviceGetAttribute(&sm1, cudaDevAttrMultiProcessorCount, config_.devices[1]),
                "query SM count for AllReduce rank 1");
+    impl_->custom_all_reduce = custom_all_reduce_default();
     impl_->max_concurrent_blocks = std::max(1, std::min({sm0, sm1, 64}));
     impl_->sm_count = std::max(1, std::min(sm0, sm1));
 
@@ -694,12 +831,13 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
         2ull * static_cast<std::size_t>(std::max(1, impl_->ll_slot_u4)) * sizeof(uint4);
     constexpr std::size_t kLlSeqBytes = static_cast<std::size_t>(kLlMaxBlocks) * sizeof(std::uint32_t);
     constexpr std::size_t kBcastMailboxBytes = 2ull * static_cast<std::size_t>(kLlMaxU2) * sizeof(uint4);
+    constexpr std::size_t kOneShotFlagBytes = static_cast<std::size_t>(kOneShotFlagSlots) * sizeof(uint4);
     for (int rank = 0; rank < 2; ++rank) {
         impl_->pools[static_cast<std::size_t>(rank)] = std::make_unique<DeviceBufferPool>(
             config_.devices[static_cast<std::size_t>(rank)],
             std::vector<std::size_t>{mailbox_bytes, impl_->sequence_bytes, kBulkCtrlBytes,
                                      ll_mailbox_bytes, kLlSeqBytes, kBcastMailboxBytes,
-                                     kLlSeqBytes, kLlSeqBytes});
+                                     kLlSeqBytes, kLlSeqBytes, kOneShotFlagBytes});
         impl_->mailboxes[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(mailbox_bytes);
         impl_->sequences[static_cast<std::size_t>(rank)] =
@@ -716,6 +854,8 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(kLlSeqBytes);
         impl_->bcast_acks[static_cast<std::size_t>(rank)] =
             impl_->pools[static_cast<std::size_t>(rank)]->acquire(kLlSeqBytes);
+        impl_->oneshot_flags[static_cast<std::size_t>(rank)] =
+            impl_->pools[static_cast<std::size_t>(rank)]->acquire(kOneShotFlagBytes);
         DeviceGuard guard(config_.devices[static_cast<std::size_t>(rank)]);
         cuda_check(cudaMemset(impl_->sequences[static_cast<std::size_t>(rank)].data(), 0, impl_->sequence_bytes),
                    "initialize AllReduce graph sequence counters");
@@ -731,6 +871,9 @@ NvlinkAllReduceBf16::NvlinkAllReduceBf16(NvlinkAllReduceConfig config)
                    "initialize NVLink broadcast sequence counters");
         cuda_check(cudaMemset(impl_->bcast_acks[static_cast<std::size_t>(rank)].data(), 0, kLlSeqBytes),
                    "initialize NVLink broadcast ack counters");
+        cuda_check(cudaMemset(impl_->oneshot_flags[static_cast<std::size_t>(rank)].data(), 0,
+                              kOneShotFlagBytes),
+                   "initialize one-shot collective flags");
     }
 }
 
@@ -771,6 +914,7 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
     auto* peer_mailbox = static_cast<uint4*>(impl_->mailboxes[static_cast<std::size_t>(peer_rank)].data());
     const int row_u2 = config_.hidden_size >> 2;
     const int total_u2 = tokens * row_u2;
+    const bool fused_epilogue = (!residual || hc_inject != nullptr);
     if (tokens <= 4 && !norm_weight && !pre_norm_output &&
         (!residual || hc_inject != nullptr) &&
         total_u2 <= impl_->ll_slot_u4 && total_u2 <= kLlMaxU2) {
@@ -785,6 +929,27 @@ void NvlinkAllReduceBf16::all_reduce_rank(int rank,
             static_cast<std::uint32_t*>(impl_->ll_seqs[static_cast<std::size_t>(rank)].data()),
             total_u2, row_u2, impl_->ll_slot_u4, hc_count, rank);
         cuda_check(cudaGetLastError(), "nvlink_ll_allreduce_kernel");
+        return;
+    }
+    if (impl_->custom_all_reduce && !norm_weight && !pre_norm_output && fused_epilogue) {
+        const std::size_t row_u4 = static_cast<std::size_t>(config_.hidden_size >> 3);
+        const std::size_t total_u4 = static_cast<std::size_t>(tokens) * row_u4;
+        const std::size_t buf_stride_u4 =
+            static_cast<std::size_t>(config_.max_tokens) * static_cast<std::size_t>(slot_stride_u4);
+        const int max_grid = std::min(impl_->sm_count * 3, kOneShotFlagSlots);
+        const int grid = static_cast<int>(
+            std::min<std::size_t>(static_cast<std::size_t>(max_grid), (total_u4 + 255) / 256));
+        nvlink_oneshot_bulk_kernel<<<grid, kOneShotThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(input),
+            static_cast<__nv_bfloat16*>(output),
+            static_cast<const __nv_bfloat16*>(residual),
+            static_cast<const __nv_bfloat16*>(hc_inject),
+            peer_mailbox, local_mailbox,
+            static_cast<uint4*>(impl_->oneshot_flags[static_cast<std::size_t>(peer_rank)].data()),
+            static_cast<const uint4*>(impl_->oneshot_flags[static_cast<std::size_t>(rank)].data()),
+            static_cast<std::uint32_t*>(impl_->ll_seqs[static_cast<std::size_t>(rank)].data()),
+            total_u4, buf_stride_u4, row_u4, hc_count, rank);
+        cuda_check(cudaGetLastError(), "nvlink_oneshot_bulk_kernel");
         return;
     }
     if ((tokens > 16 || hc_inject != nullptr) && !norm_weight && !pre_norm_output &&

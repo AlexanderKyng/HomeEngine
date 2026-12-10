@@ -135,6 +135,13 @@ target_include_directories(qwen4_readout_ab PRIVATE include)
 target_link_libraries(qwen4_readout_ab PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_readout_ab PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(nvlink_allreduce_bench
+    benchmarks/nvlink_allreduce_bench.cu
+)
+target_include_directories(nvlink_allreduce_bench PRIVATE include)
+target_link_libraries(nvlink_allreduce_bench PRIVATE homeengine_runtime CUDA::cudart)
+set_target_properties(nvlink_allreduce_bench PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(looped_qwen4_bench
     benchmarks/looped_qwen4_bench.cu
     src/looped_qwen4.cpp
@@ -671,6 +678,26 @@ if(BUILD_TESTING)
     set_tests_properties(nvlink_all_reduce PROPERTIES
         PASS_REGULAR_EXPRESSION "NVLINK_ALL_REDUCE_TEST_STATUS: PASS"
         TIMEOUT 120
+    )
+
+    # The one-shot collectives are exercised on both dispatch arms: the historical
+    # implementation and the custom one-shot kernels.
+    add_executable(nvlink_oneshot_all_reduce_test
+        tests/nvlink_oneshot_all_reduce_test.cu
+    )
+    target_include_directories(nvlink_oneshot_all_reduce_test PRIVATE include)
+    target_link_libraries(nvlink_oneshot_all_reduce_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME nvlink_oneshot_all_reduce_legacy COMMAND nvlink_oneshot_all_reduce_test)
+    set_tests_properties(nvlink_oneshot_all_reduce_legacy PROPERTIES
+        ENVIRONMENT "HOMEENGINE_CUSTOM_ALLREDUCE=0"
+        PASS_REGULAR_EXPRESSION "NVLINK_ONESHOT_ALL_REDUCE_TEST_STATUS: PASS"
+        TIMEOUT 600
+    )
+    add_test(NAME nvlink_oneshot_all_reduce_custom COMMAND nvlink_oneshot_all_reduce_test)
+    set_tests_properties(nvlink_oneshot_all_reduce_custom PROPERTIES
+        ENVIRONMENT "HOMEENGINE_CUSTOM_ALLREDUCE=1"
+        PASS_REGULAR_EXPRESSION "NVLINK_ONESHOT_ALL_REDUCE_TEST_STATUS: PASS"
+        TIMEOUT 600
     )
 
     add_executable(exl3_tp_shard_test
