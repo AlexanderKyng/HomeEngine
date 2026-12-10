@@ -191,6 +191,7 @@ add_library(homeengine_runtime STATIC
     src/qsa_k8v8.cu
     src/qsa_block_union.cu
     src/qsa_k8v8_attention.cu
+    src/qsa_k8v8_transposed.cu
     src/sage_attention_sm86.cu
     src/paged_kv_cache.cu
     src/kvarn_kv_cache.cu
@@ -219,6 +220,9 @@ add_library(homeengine_runtime STATIC
     src/mock_backend.cpp
     src/chat_worker.cpp
     src/qwen4_looped_backend.cu
+)
+set_source_files_properties(src/qsa_k8v8_transposed.cu PROPERTIES
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=96>"
 )
 target_include_directories(homeengine_runtime PUBLIC include)
 target_compile_definitions(homeengine_runtime PUBLIC

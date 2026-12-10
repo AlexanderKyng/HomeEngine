@@ -3,6 +3,7 @@
 #include "homeengine/qsa_attention.hpp"
 #include "homeengine/qsa_k8v8.hpp"
 #include "homeengine/tensor.hpp"
+#include "qsa_k8v8_transposed.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -548,9 +549,7 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
                                std::uint8_t* debug_weights, int debug_tiles, std::int32_t* debug_qk_i32,
                                std::int32_t* debug_pv_i32, float* decode_partials_f32,
                                bool force_decode_split) {
-    const bool decode_dispatch = seq_len == 1 && decode_partials_f32 &&
-                                 !debug_logits && !debug_probabilities && !debug_weights &&
-                                 !debug_qk_i32 && !debug_pv_i32;
+    const bool decode_dispatch = seq_len == 1 && decode_partials_f32;
     if (!q8 || !q_scales || !gate_f32 || !k8 || !k_scales || !v8 || !v_scales || !selected_indices ||
         !selected_counts || (!decode_dispatch &&
                              (!union_blocks || !union_masks || !union_counts)) || !output_bf16 ||
@@ -565,6 +564,21 @@ void launch_qsa_k8v8_attention(const std::int8_t* q8, const void* q_scales, cons
     const int groups = (seq_len + 3) / 4;
     const bool pv_u16 = qsa_k8v8_pv_u16_enabled();
     const std::size_t dynamic_shared_bytes = pv_u16 ? 32 * 32 * sizeof(std::uint8_t) : 0;
+    (void)groups;
+    (void)dynamic_shared_bytes;
+    (void)union_blocks;
+    (void)union_masks;
+    (void)union_counts;
+    (void)force_decode_split;
+    launch_qsa_k8v8_transposed_attention(
+        q8, q_scales, gate_f32, k8, k_scales, v8, v_scales,
+        selected_indices, selected_counts, output_bf16, batch_size, seq_len,
+        past_len, cache_capacity, max_selected, stream, d_past_len,
+        decode_dispatch ? decode_partials_f32 : nullptr, pv_u16,
+        debug_logits, debug_probabilities, debug_weights, debug_tiles,
+        debug_qk_i32, debug_pv_i32);
+    return;
+
     if (decode_dispatch) {
         const dim3 split_grid(kQsaK8V8DecodeSplitCount, static_cast<unsigned int>(batch_size));
         qsa_k8v8_attention_kernel<<<split_grid, 128, dynamic_shared_bytes, stream>>>(
