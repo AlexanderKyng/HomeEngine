@@ -2053,7 +2053,7 @@ std::size_t qsa_sparse_gqa_tc_workspace_bytes(int max_rows,
 bool qsa_kv_k8v8_enabled() noexcept {
     static const bool enabled = [] {
         const char* value = std::getenv("HOMEENGINE_QSA_KV_K8V8");
-        return value && value[0] == '1' && value[1] == '\0';
+        return !(value && value[0] == '0' && value[1] == '\0');
     }();
     return enabled;
 }

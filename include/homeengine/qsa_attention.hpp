@@ -116,7 +116,8 @@ struct QsaLayerState {
     void reset(cudaStream_t stream = nullptr);
 };
 
-// Selects the experimental INT8-only QSA cache and attention path at startup.
+// Selects the INT8-only QSA cache and attention path at startup (default on;
+// HOMEENGINE_QSA_KV_K8V8=0 forces the BF16 cache fallback).
 bool qsa_kv_k8v8_enabled() noexcept;
 
 // Precomputes interleaved M-RoPE cos/sin into state.pos_cos / state.pos_sin at positions [past_len .. past_len + seq_len - 1].
