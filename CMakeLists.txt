@@ -219,6 +219,7 @@ add_library(homeengine_runtime STATIC
     src/openai_server.cpp
     src/mock_backend.cpp
     src/chat_worker.cpp
+    src/gpu_readout_sampler.cu
     src/qwen4_looped_backend.cu
 )
 set_source_files_properties(src/qsa_k8v8_transposed.cu PROPERTIES
@@ -854,6 +855,17 @@ if(BUILD_TESTING)
     add_test(NAME looped_qwen4_tp2 COMMAND looped_qwen4_tp2_test)
     set_tests_properties(looped_qwen4_tp2 PROPERTIES
         PASS_REGULAR_EXPRESSION "LOOPED_QWEN4_TP2_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(gpu_readout_sampler_test
+        tests/gpu_readout_sampler_test.cu
+    )
+    target_include_directories(gpu_readout_sampler_test PRIVATE include)
+    target_link_libraries(gpu_readout_sampler_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME gpu_readout_sampler COMMAND gpu_readout_sampler_test)
+    set_tests_properties(gpu_readout_sampler PROPERTIES
+        PASS_REGULAR_EXPRESSION "GPU_READOUT_SAMPLER_TEST_STATUS: PASS"
         TIMEOUT 300
     )
 
