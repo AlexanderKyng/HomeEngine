@@ -13,7 +13,7 @@ struct QsaK8V8PrefixBuffers {
     const void* v_bf16 = nullptr;
 };
 
-inline constexpr int kQsaK8V8DecodeKeysPerSplit = 32;
+inline constexpr int kQsaK8V8DecodeKeysPerSplit = 64;
 inline constexpr int kQsaK8V8DecodeSplitCount = 32;
 inline constexpr std::size_t kQsaK8V8DecodePartialFloats =
     static_cast<std::size_t>(kQsaK8V8DecodeSplitCount) * 8 * 258;

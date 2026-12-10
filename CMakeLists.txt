@@ -222,7 +222,7 @@ add_library(homeengine_runtime STATIC
     src/qwen4_looped_backend.cu
 )
 set_source_files_properties(src/qsa_k8v8_transposed.cu PROPERTIES
-    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=96>"
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=80>"
 )
 target_include_directories(homeengine_runtime PUBLIC include)
 target_compile_definitions(homeengine_runtime PUBLIC

@@ -20,8 +20,8 @@ constexpr int kHeads = 8;
 constexpr int kHeadDim = 256;
 constexpr int kTileKeys = 32;
 constexpr int kThreads = 128;
-constexpr int kDecodeSplits = 32;
-constexpr int kDecodeKeysPerSplit = 64;
+constexpr int kDecodeSplits = kQsaK8V8DecodeSplitCount;
+constexpr int kDecodeKeysPerSplit = kQsaK8V8DecodeKeysPerSplit;
 
 struct TileStages {
     alignas(16) std::int8_t key[2][kTileKeys][kHeadDim];
