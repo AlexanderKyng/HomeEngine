@@ -26,6 +26,10 @@ constexpr int kTopkThreads = 256;
 constexpr int kTopkPerThread = 16;
 constexpr int kTopkMaxCapacity = 64;
 constexpr int kTopkPartials = kTopkBlocks * kTopkMaxCapacity;
+// The combined profile (candidates + log-sum-exp + whole-row draw) reuses the top-k
+// grid shape, so its staging budget is the same 16 values per thread.
+constexpr int kCombinedBlocks = kTopkBlocks;
+constexpr int kCombinedThreads = kTopkThreads;
 constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 
 // Wide enough to cover vocab_size <= kTopkBlocks * kTopkThreads * kTopkPerThread.
@@ -75,9 +79,12 @@ struct RowScore {
     std::uint64_t seed;
     std::uint64_t counter;
 
-    __device__ __forceinline__ float operator()(float logit, int index) const {
+    // `global_index` keys the noise, never the in-shard index: two ranks must give the
+    // same token the same perturbation, otherwise the merged draw is no longer an
+    // argmax over one perturbed row.
+    __device__ __forceinline__ float operator()(float logit, int global_index) const {
         if (!perturb) return logit;
-        return logit * inv_temperature + gumbel_noise(seed, counter, index);
+        return logit * inv_temperature + gumbel_noise(seed, counter, global_index);
     }
 };
 
@@ -125,11 +132,11 @@ __global__ void readout_argmax_stage1(const T* __restrict__ logits,
         for (int i = tid; i < pairs; i += stride) {
             const __nv_bfloat162 raw = src[i];
             const int base = i << 1;
-            take_best(score(__bfloat162float(raw.x), base), base, best, best_index);
-            take_best(score(__bfloat162float(raw.y), base + 1), base + 1, best, best_index);
+            take_best(score(__bfloat162float(raw.x), base + vocab_offset), base, best, best_index);
+            take_best(score(__bfloat162float(raw.y), base + 1 + vocab_offset), base + 1, best, best_index);
         }
         for (int i = (pairs << 1) + tid; i < vocab_size; i += stride) {
-            take_best(score(__bfloat162float(logits[i]), i), i, best, best_index);
+            take_best(score(__bfloat162float(logits[i]), i + vocab_offset), i, best, best_index);
         }
     } else {
         const int quads = vocab_size >> 2;
@@ -137,13 +144,13 @@ __global__ void readout_argmax_stage1(const T* __restrict__ logits,
         for (int i = tid; i < quads; i += stride) {
             const float4 raw = src[i];
             const int base = i << 2;
-            take_best(score(raw.x, base), base, best, best_index);
-            take_best(score(raw.y, base + 1), base + 1, best, best_index);
-            take_best(score(raw.z, base + 2), base + 2, best, best_index);
-            take_best(score(raw.w, base + 3), base + 3, best, best_index);
+            take_best(score(raw.x, base + vocab_offset), base, best, best_index);
+            take_best(score(raw.y, base + 1 + vocab_offset), base + 1, best, best_index);
+            take_best(score(raw.z, base + 2 + vocab_offset), base + 2, best, best_index);
+            take_best(score(raw.w, base + 3 + vocab_offset), base + 3, best, best_index);
         }
         for (int i = (quads << 2) + tid; i < vocab_size; i += stride) {
-            take_best(score(logits[i], i), i, best, best_index);
+            take_best(score(logits[i], i + vocab_offset), i, best, best_index);
         }
     }
 
@@ -379,32 +386,321 @@ __global__ void readout_topk_stage2(const GpuReadoutCandidate* __restrict__ part
     if (threadIdx.x == 0 && rng_counter != nullptr) rng_counter[0] += 1;
 }
 
+// Per-block winner of the whole-row draw. `raw` is the unperturbed logit at `index`,
+// carried through the merge so a drawn token can be scored without touching the row
+// again.
+struct BlockDrawBest {
+    float value;
+    float raw;
+    std::int32_t index;
+};
+
+// Rescale-and-add for two (max, sum) pairs, with an empty side (max == -inf) skipped so
+// the -inf - -inf subtraction never produces a NaN.
+__device__ __forceinline__ GpuReadoutRowStats combine_stats(float first_max, float first_sum,
+                                                       float second_max, float second_sum) {
+    if (first_max == kNegInf) return GpuReadoutRowStats{second_max, second_sum};
+    if (second_max == kNegInf) return GpuReadoutRowStats{first_max, first_sum};
+    const float peak = fmaxf(first_max, second_max);
+    return GpuReadoutRowStats{peak, first_sum * __expf(first_max - peak) +
+                                   second_sum * __expf(second_max - peak)};
+}
+
+// One pass that emits everything a capture request needs: the top-k raw logits, the
+// row log-sum-exp terms, and the whole-row draw. Nothing here truncates -- top-k and
+// top-p are applied by the host, which is the only place both vocabulary shards meet.
+template <typename T>
+__global__ void readout_combined_stage1(const T* __restrict__ logits,
+                                        int vocab_size,
+                                        int vocab_offset,
+                                        const GpuSamplerParams* __restrict__ params,
+                                        const std::uint64_t* __restrict__ rng_counter,
+                                        GpuReadoutCandidate* __restrict__ block_topk,
+                                        GpuReadoutRowStats* __restrict__ block_stats,
+                                        BlockDrawBest* __restrict__ block_best,
+                                        int max_top_k) {
+    const RowScore score = make_row_score(params, rng_counter);
+    const float inv_temperature =
+        params->temperature > 0.0f ? 1.0f / params->temperature : 1.0f;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+
+    float local_value[kTopkPerThread];
+    std::int32_t local_index[kTopkPerThread];
+    int staged = 0;
+
+    GpuReadoutRowStats thread_stats{kNegInf, 0.0f};
+    float best = kNegInf;
+    float best_raw = kNegInf;
+    int best_index = INT_MAX;
+
+    for (int i = tid; i < vocab_size; i += stride) {
+        const float value = static_cast<float>(logits[i]);
+        if (staged < kTopkPerThread) {
+            local_value[staged] = value;
+            local_index[staged] = i;
+            ++staged;
+        }
+        thread_stats = combine_stats(thread_stats.max_score, thread_stats.sum_exp,
+                                     value * inv_temperature, 1.0f);
+        if (score.perturb) {
+            const float perturbed = score(value, i + vocab_offset);
+            if (perturbed > best || (perturbed == best && i < best_index)) {
+                best = perturbed;
+                best_index = i;
+                best_raw = value;
+            }
+        }
+    }
+    for (int slot = staged; slot < kTopkPerThread; ++slot) {
+        local_value[slot] = kNegInf;
+        local_index[slot] = INT_MAX;
+    }
+
+    __shared__ float warp_value[32];
+    __shared__ int warp_index[32];
+    __shared__ float warp_max[32];
+    __shared__ float warp_sum[32];
+    __shared__ float draw_value[32];
+    __shared__ int draw_index[32];
+    __shared__ float draw_raw[32];
+    __shared__ int round_winner;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    constexpr int kWarps = kCombinedThreads / 32;
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other_max = __shfl_down_sync(0xFFFFFFFFu, thread_stats.max_score, offset);
+        const float other_sum = __shfl_down_sync(0xFFFFFFFFu, thread_stats.sum_exp, offset);
+        thread_stats = combine_stats(thread_stats.max_score, thread_stats.sum_exp, other_max,
+                                     other_sum);
+    }
+    if (lane == 0) {
+        warp_max[warp] = thread_stats.max_score;
+        warp_sum[warp] = thread_stats.sum_exp;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        GpuReadoutRowStats merged{lane < kWarps ? warp_max[lane] : kNegInf,
+                             lane < kWarps ? warp_sum[lane] : 0.0f};
+        for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+            const float other_max = __shfl_down_sync(0xFFFFFFFFu, merged.max_score, offset);
+            const float other_sum = __shfl_down_sync(0xFFFFFFFFu, merged.sum_exp, offset);
+            merged = combine_stats(merged.max_score, merged.sum_exp, other_max, other_sum);
+        }
+        if (lane == 0) block_stats[blockIdx.x] = merged;
+    }
+
+    // Same two-level merge for the draw, carrying the winner's raw logit along so the
+    // host never has to gather it back out of the row.
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other_value = __shfl_down_sync(0xFFFFFFFFu, best, offset);
+        const int other_index = __shfl_down_sync(0xFFFFFFFFu, best_index, offset);
+        const float other_raw = __shfl_down_sync(0xFFFFFFFFu, best_raw, offset);
+        if (other_value > best || (other_value == best && other_index < best_index)) {
+            best = other_value;
+            best_index = other_index;
+            best_raw = other_raw;
+        }
+    }
+    if (lane == 0) {
+        draw_value[warp] = best;
+        draw_index[warp] = best_index;
+        draw_raw[warp] = best_raw;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best = lane < kWarps ? draw_value[lane] : kNegInf;
+        best_index = lane < kWarps ? draw_index[lane] : INT_MAX;
+        best_raw = lane < kWarps ? draw_raw[lane] : kNegInf;
+        for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+            const float other_value = __shfl_down_sync(0xFFFFFFFFu, best, offset);
+            const int other_index = __shfl_down_sync(0xFFFFFFFFu, best_index, offset);
+            const float other_raw = __shfl_down_sync(0xFFFFFFFFu, best_raw, offset);
+            if (other_value > best || (other_value == best && other_index < best_index)) {
+                best = other_value;
+                best_index = other_index;
+                best_raw = other_raw;
+            }
+        }
+        if (lane == 0) {
+            block_best[blockIdx.x] = BlockDrawBest{
+                best, best_raw, best_index == INT_MAX ? -1 : best_index + vocab_offset};
+        }
+    }
+
+    // Rounds pull one winner at a time out of the staged registers, so the block top-k
+    // never materialises a sorted copy of its slice.
+    for (int round = 0; round < max_top_k; ++round) {
+        float round_best = kNegInf;
+        int round_best_index = INT_MAX;
+        for (int slot = 0; slot < kTopkPerThread; ++slot) {
+            take_best(local_value[slot], local_index[slot], round_best, round_best_index);
+        }
+        warp_reduce_best(round_best, round_best_index);
+        if (lane == 0) {
+            warp_value[warp] = round_best;
+            warp_index[warp] = round_best_index;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            round_best = lane < kWarps ? warp_value[lane] : kNegInf;
+            round_best_index = lane < kWarps ? warp_index[lane] : INT_MAX;
+            warp_reduce_best(round_best, round_best_index);
+            if (lane == 0) {
+                const bool valid = round_best_index != INT_MAX;
+                block_topk[blockIdx.x * max_top_k + round] = GpuReadoutCandidate{
+                    round_best, valid ? round_best_index + vocab_offset : -1};
+                round_winner = round_best_index;
+            }
+        }
+        __syncthreads();
+        const int winner = round_winner;
+        if (winner != INT_MAX) {
+            for (int slot = 0; slot < kTopkPerThread; ++slot) {
+                if (local_index[slot] == winner) {
+                    local_value[slot] = kNegInf;
+                    local_index[slot] = INT_MAX;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void readout_combined_stage2(const GpuReadoutCandidate* __restrict__ block_topk,
+                                        const GpuReadoutRowStats* __restrict__ block_stats,
+                                        const BlockDrawBest* __restrict__ block_best,
+                                        int block_count,
+                                        const GpuSamplerParams* __restrict__ params,
+                                        GpuReadoutCandidate* __restrict__ out_candidates,
+                                        GpuReadoutSampleInfo* __restrict__ info,
+                                        std::int32_t* __restrict__ token_id,
+                                        std::uint64_t* __restrict__ rng_counter,
+                                        int max_top_k) {
+    __shared__ GpuReadoutCandidate tile[kTopkPartials];
+    __shared__ float sorted_value[kTopkMaxCapacity];
+    __shared__ int sorted_id[kTopkMaxCapacity];
+    __shared__ float warp_value[32];
+    __shared__ int warp_index[32];
+    __shared__ GpuReadoutRowStats row;
+    __shared__ BlockDrawBest drawn;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    constexpr int kWarps = kCombinedThreads / 32;
+    const int partial_count = block_count * max_top_k;
+
+    for (int i = threadIdx.x; i < partial_count; i += blockDim.x) tile[i] = block_topk[i];
+    __syncthreads();
+
+    // 64 terms: a serial merge by one thread is shorter than a second reduction tree and
+    // leaves no tie-breaking rule to get wrong.
+    if (threadIdx.x == 0) {
+        GpuReadoutRowStats merged{kNegInf, 0.0f};
+        for (int i = 0; i < block_count; ++i) {
+            merged = combine_stats(merged.max_score, merged.sum_exp, block_stats[i].max_score,
+                                   block_stats[i].sum_exp);
+        }
+        row = merged;
+        BlockDrawBest top{kNegInf, kNegInf, -1};
+        for (int i = 0; i < block_count; ++i) {
+            const BlockDrawBest& item = block_best[i];
+            if (item.value > top.value ||
+                (item.value == top.value && item.index >= 0 && item.index < top.index)) {
+                top = item;
+            }
+        }
+        drawn = top;
+    }
+    __syncthreads();
+
+    for (int round = 0; round < max_top_k; ++round) {
+        float best = kNegInf;
+        int best_index = INT_MAX;
+        for (int i = threadIdx.x; i < partial_count; i += blockDim.x) {
+            take_best(tile[i].value, tile[i].token_id, best, best_index);
+        }
+        warp_reduce_best(best, best_index);
+        if (lane == 0) {
+            warp_value[warp] = best;
+            warp_index[warp] = best_index;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            best = lane < kWarps ? warp_value[lane] : kNegInf;
+            best_index = lane < kWarps ? warp_index[lane] : INT_MAX;
+            warp_reduce_best(best, best_index);
+            if (lane == 0) {
+                sorted_value[round] = best;
+                sorted_id[round] = best_index == INT_MAX ? -1 : best_index;
+            }
+        }
+        __syncthreads();
+        const int winner = sorted_id[round];
+        for (int i = threadIdx.x; i < partial_count; i += blockDim.x) {
+            if (tile[i].token_id == winner && tile[i].value == sorted_value[round]) {
+                tile[i].value = kNegInf;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x < max_top_k) {
+        const int round = threadIdx.x;
+        out_candidates[round] = GpuReadoutCandidate{sorted_value[round], sorted_id[round]};
+    }
+    if (threadIdx.x == 0) {
+        // Greedy and unperturbed draws are the leading candidate; a perturbed draw is the
+        // block-bests merge, which spans the whole row rather than the kept support.
+        const bool perturbed = params->mode == kGpuSamplerStochastic && params->temperature > 0.0f &&
+                               params->top_k <= 0 && params->top_p >= 1.0f;
+        const std::int32_t leader = max_top_k > 0 ? sorted_id[0] : 0;
+        const float leader_value = max_top_k > 0 ? sorted_value[0] : kNegInf;
+        GpuReadoutSampleInfo result{};
+        result.drawn_score = perturbed ? drawn.value : leader_value;
+        result.drawn_logit = perturbed ? drawn.raw : leader_value;
+        result.drawn_id = perturbed ? drawn.index : leader;
+        result.stats = row;
+        info[0] = result;
+        if (token_id != nullptr) token_id[0] = result.drawn_id;
+        if (rng_counter != nullptr) rng_counter[0] += 1;
+    }
+}
+
 }  // namespace
 
-GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, int max_top_k) {
+GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, int max_top_k)
+    : GpuSampler(device, vocab_size, vocab_offset, GpuSamplerConfig{max_top_k, false}) {}
+
+GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, GpuSamplerConfig config) {
+    const int max_top_k = config.max_top_k;
     if (vocab_size <= 0) throw std::invalid_argument("GpuSampler: vocab_size must be positive");
     if (vocab_offset < 0) throw std::invalid_argument("GpuSampler: vocab_offset must be non-negative");
     if (max_top_k < 1 || max_top_k > kTopkMaxCapacity) {
         throw std::invalid_argument("GpuSampler: max_top_k must be in [1, " +
                                     std::to_string(kTopkMaxCapacity) + "]");
     }
-    if (max_top_k > 1 && vocab_size > kTopkMaxVocab) {
-        throw std::invalid_argument("GpuSampler: top-k profile supports vocab_size <= " +
+    if ((max_top_k > 1 || config.row_stats) && vocab_size > kTopkMaxVocab) {
+        throw std::invalid_argument("GpuSampler: candidate profile supports vocab_size <= " +
                                     std::to_string(kTopkMaxVocab));
     }
     device_ = device;
     vocab_size_ = vocab_size;
     vocab_offset_ = vocab_offset;
     max_top_k_ = max_top_k;
+    row_stats_ = config.row_stats;
 
     DeviceGuard guard(device_);
     cuda_check(cudaMalloc(reinterpret_cast<void**>(&params_), sizeof(GpuSamplerParams)),
                "GpuSampler: allocate params");
-    // The argmax profile only ever produces one pair per block; the top-k profile needs
-    // max_top_k per block. Sizing to the profile keeps the greedy path at 2 KiB.
-    const std::size_t partial_count = max_top_k_ == 1
-                                          ? static_cast<std::size_t>(kArgmaxBlocks)
-                                          : static_cast<std::size_t>(kTopkBlocks * max_top_k_);
+    // The argmax profile only ever produces one pair per block; the candidate profiles
+    // need max_top_k per block. Sizing to the profile keeps the greedy path at 2 KiB.
+    const std::size_t partial_count =
+        row_stats_ ? static_cast<std::size_t>(kCombinedBlocks * max_top_k_)
+                   : (max_top_k_ == 1 ? static_cast<std::size_t>(kArgmaxBlocks)
+                                      : static_cast<std::size_t>(kTopkBlocks * max_top_k_));
     cuda_check(cudaMalloc(reinterpret_cast<void**>(&partials_),
                           partial_count * sizeof(GpuReadoutCandidate)),
                "GpuSampler: allocate partials");
@@ -413,6 +709,20 @@ GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, int max_top
     cuda_check(cudaMalloc(reinterpret_cast<void**>(&result_),
                           static_cast<std::size_t>(max_top_k_) * sizeof(GpuReadoutCandidate)),
                "GpuSampler: allocate result");
+    if (row_stats_) {
+        cuda_check(cudaMalloc(reinterpret_cast<void**>(&info_), sizeof(GpuReadoutSampleInfo)),
+                   "GpuSampler: allocate sample info");
+        cuda_check(cudaMallocHost(reinterpret_cast<void**>(&host_info_),
+                                  sizeof(GpuReadoutSampleInfo)),
+                   "GpuSampler: allocate pinned sample info");
+        std::memset(host_info_, 0, sizeof(GpuReadoutSampleInfo));
+        cuda_check(cudaMalloc(&block_stats_,
+                              static_cast<std::size_t>(kCombinedBlocks) * sizeof(GpuReadoutRowStats)),
+                   "GpuSampler: allocate block stats");
+        cuda_check(cudaMalloc(&block_best_,
+                              static_cast<std::size_t>(kCombinedBlocks) * sizeof(BlockDrawBest)),
+                   "GpuSampler: allocate block draw bests");
+    }
     cuda_check(cudaMallocHost(reinterpret_cast<void**>(&staged_), sizeof(GpuSamplerParams)),
                "GpuSampler: allocate pinned params");
     cuda_check(cudaMallocHost(reinterpret_cast<void**>(&host_result_),
@@ -433,9 +743,13 @@ GpuSampler::~GpuSampler() {
     if (params_ != nullptr) cudaFree(params_);
     if (partials_ != nullptr) cudaFree(partials_);
     if (result_ != nullptr) cudaFree(result_);
+    if (info_ != nullptr) cudaFree(info_);
+    if (block_stats_ != nullptr) cudaFree(block_stats_);
+    if (block_best_ != nullptr) cudaFree(block_best_);
     if (rng_counter_ != nullptr) cudaFree(rng_counter_);
     if (staged_ != nullptr) cudaFreeHost(staged_);
     if (host_result_ != nullptr) cudaFreeHost(host_result_);
+    if (host_info_ != nullptr) cudaFreeHost(host_info_);
 }
 
 void GpuSampler::upload_params(cudaStream_t stream) {
@@ -460,6 +774,35 @@ void GpuSampler::sample(const void* logits,
         throw std::invalid_argument("GpuSampler::sample: logits must be 16-byte aligned");
     }
     DeviceGuard guard(device_);
+
+    if (row_stats_) {
+        // Combined profile: candidates + row log-sum-exp + whole-row draw, one pass.
+        auto* block_stats = reinterpret_cast<GpuReadoutRowStats*>(block_stats_);
+        auto* block_best = reinterpret_cast<BlockDrawBest*>(block_best_);
+        if (dtype == GpuReadoutDType::Bf16) {
+            readout_combined_stage1<__nv_bfloat16><<<kCombinedBlocks, kCombinedThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(logits), vocab_size_, vocab_offset_, params_,
+                rng_counter_, partials_, block_stats, block_best, max_top_k_);
+        } else {
+            readout_combined_stage1<float><<<kCombinedBlocks, kCombinedThreads, 0, stream>>>(
+                static_cast<const float*>(logits), vocab_size_, vocab_offset_, params_,
+                rng_counter_, partials_, block_stats, block_best, max_top_k_);
+        }
+        cuda_check(cudaGetLastError(), "GpuSampler: combined stage 1");
+        readout_combined_stage2<<<1, kCombinedThreads, 0, stream>>>(
+            partials_, block_stats, block_best, kCombinedBlocks, params_, result_, info_, token_id,
+            rng_counter_, max_top_k_);
+        cuda_check(cudaGetLastError(), "GpuSampler: combined stage 2");
+        cuda_check(cudaMemcpyAsync(host_result_, result_,
+                                   static_cast<std::size_t>(max_top_k_) *
+                                       sizeof(GpuReadoutCandidate),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "GpuSampler: copy result");
+        cuda_check(cudaMemcpyAsync(host_info_, info_, sizeof(GpuReadoutSampleInfo),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "GpuSampler: copy sample info");
+        return;
+    }
 
     if (max_top_k_ == 1) {
         if (dtype == GpuReadoutDType::Bf16) {
@@ -561,6 +904,23 @@ std::int32_t sample_from_candidates(const GpuReadoutCandidate* first,
         if (u < cumulative) return merged[i].token_id;
     }
     return merged[keep - 1].token_id;
+}
+
+GpuReadoutRowStats merge_row_stats(const GpuReadoutRowStats* first,
+                                   const GpuReadoutRowStats* second) {
+    if (first == nullptr && second == nullptr) {
+        return GpuReadoutRowStats{-std::numeric_limits<float>::infinity(), 0.0f};
+    }
+    if (first == nullptr) return *second;
+    if (second == nullptr) return *first;
+    if (first->max_score == -std::numeric_limits<float>::infinity()) return *second;
+    if (second->max_score == -std::numeric_limits<float>::infinity()) return *first;
+    const float peak = std::max(first->max_score, second->max_score);
+    const double sum = static_cast<double>(first->sum_exp) *
+                           std::exp(static_cast<double>(first->max_score - peak)) +
+                       static_cast<double>(second->sum_exp) *
+                           std::exp(static_cast<double>(second->max_score - peak));
+    return GpuReadoutRowStats{peak, static_cast<float>(sum)};
 }
 
 }  // namespace homeengine::cuda

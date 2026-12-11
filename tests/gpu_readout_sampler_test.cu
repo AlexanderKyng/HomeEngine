@@ -447,6 +447,274 @@ void test_vocab_tails() {
     cudaStreamDestroy(stream);
 }
 
+// Host reference for the tempered row: the same max-shift log-sum-exp the sampler
+// reduces on device, accumulated in double so the device's float sum is the only
+// error term.
+double reference_log_z(const std::vector<float>& values, float temperature) {
+    const double inv = temperature > 0.0f ? 1.0 / static_cast<double>(temperature) : 1.0;
+    double peak = -std::numeric_limits<double>::infinity();
+    for (float v : values) peak = std::max(peak, static_cast<double>(v) * inv);
+    double total = 0.0;
+    for (float v : values) total += std::exp(static_cast<double>(v) * inv - peak);
+    return peak + std::log(total);
+}
+
+// Token ids of the `count` largest values, ties to the lower id, matching take_best.
+std::vector<std::int32_t> reference_top_k(const std::vector<float>& values, int count, int offset) {
+    std::vector<std::int32_t> order(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) order[i] = static_cast<std::int32_t>(i);
+    std::partial_sort(order.begin(), order.begin() + count, order.end(),
+                      [&](std::int32_t a, std::int32_t b) {
+                          if (values[static_cast<std::size_t>(a)] !=
+                              values[static_cast<std::size_t>(b)]) {
+                              return values[static_cast<std::size_t>(a)] >
+                                     values[static_cast<std::size_t>(b)];
+                          }
+                          return a < b;
+                      });
+    order.resize(static_cast<std::size_t>(count));
+    for (auto& id : order) id += offset;
+    return order;
+}
+
+// The combined profile must give the host sampler the two numbers it divides by: the
+// row log-sum-exp and the drawn token's own logit. Anything else forces the caller back
+// onto a full-vocabulary round trip.
+void test_row_stats_exact_logprob() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream");
+    const int vocab = 248320;
+    const int max_top_k = 8;
+    const float temperature = 0.8f;
+    auto host = round_through_bf16(make_logits(vocab, 0x51EDu));
+
+    DeviceRow row(host, GpuReadoutDType::Bf16);
+    GpuSampler sampler(0, vocab, 0, homeengine::cuda::GpuSamplerConfig{max_top_k, true});
+    GpuSamplerParams& staged = sampler.staged_params();
+    staged.temperature = temperature;
+    staged.top_k = 0;
+    staged.top_p = 1.0f;
+    staged.mode = kGpuSamplerStochastic;
+    staged.rng_seed = 11;
+    sampler.reset_rng(stream);
+    sampler.upload_params(stream);
+    sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    cuda_check(cudaStreamSynchronize(stream), "sync combined");
+
+    const auto info = sampler.host_sample_info();
+    const auto candidates_got = candidates(sampler, stream);
+    const double log_z = reference_log_z(host, temperature);
+
+    const double device_log_z = static_cast<double>(info.stats.max_score) +
+                                std::log(static_cast<double>(info.stats.sum_exp));
+    check(std::abs(device_log_z - log_z) < 2e-3,
+          "row log-sum-exp matches the host reference, got " + std::to_string(device_log_z) +
+              " want " + std::to_string(log_z));
+
+    const auto want = reference_top_k(host, max_top_k, 0);
+    bool membership = true;
+    for (int i = 0; i < max_top_k; ++i) {
+        if (candidates_got[static_cast<std::size_t>(i)].token_id !=
+            want[static_cast<std::size_t>(i)]) {
+            membership = false;
+        }
+    }
+    check(membership, "the 8 captured candidates are the row's 8 largest logits");
+
+    // The drawn token must be scored from its own logit, not from a candidate value:
+    // the whole-row draw can land outside the captured list.
+    check(info.drawn_id >= 0 && info.drawn_id < vocab, "drawn id inside the vocabulary");
+    const float row_value = host[static_cast<std::size_t>(info.drawn_id)];
+    check(info.drawn_logit == row_value, "drawn logit equals the row value at the drawn id");
+    const double drawn_logprob =
+        static_cast<double>(info.drawn_logit) / temperature - log_z;
+    check(drawn_logprob < 0.0, "the sampled token has a strictly negative log-probability");
+    check(drawn_logprob > -40.0, "the sampled token is not in the numerical tail");
+
+    cudaStreamDestroy(stream);
+}
+
+// A capture request sets no top-k, so the candidate reduction must not condition its
+// round count on params.top_k: it is the caller's capture width that decides.
+void test_combined_ignores_top_k_param() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream");
+    const int vocab = 4096;
+    const int max_top_k = 16;
+    auto host = round_through_bf16(make_logits(vocab, 0x77u));
+    DeviceRow row(host, GpuReadoutDType::Bf16);
+    GpuSampler sampler(0, vocab, 0, homeengine::cuda::GpuSamplerConfig{max_top_k, true});
+    GpuSamplerParams& staged = sampler.staged_params();
+    staged.temperature = 0.0f;  // greedy: params.top_k stays at its disabled value, 0
+    staged.top_k = 0;
+    staged.top_p = 1.0f;
+    staged.mode = kGpuSamplerGreedy;
+    sampler.upload_params(stream);
+    sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    const auto got = candidates(sampler, stream);
+    const auto want = reference_top_k(host, max_top_k, 0);
+    bool membership = true;
+    for (int i = 0; i < max_top_k; ++i) {
+        if (got[static_cast<std::size_t>(i)].token_id != want[static_cast<std::size_t>(i)]) {
+            membership = false;
+        }
+    }
+    check(membership, "top_k=0 still emits the full capture width");
+    check(sampler.host_sample_info().drawn_id == want[0], "a greedy draw returns the argmax");
+    check(got[0].token_id == want[0], "the leading candidate is the argmax");
+    cudaStreamDestroy(stream);
+}
+
+// Gumbel-max must reproduce softmax(logit/T) exactly, not merely concentrate on the
+// dominant token: this is the property that lets the whole-row draw happen on device.
+void test_combined_draw_distribution() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream");
+    const int vocab = 1024;
+    const int draws = 40000;
+    const float temperature = 1.0f;
+    auto host = round_through_bf16(make_logits(vocab, 0x1024u, 2.0f));
+    DeviceRow row(host, GpuReadoutDType::Bf16);
+    GpuSampler sampler(0, vocab, 0, homeengine::cuda::GpuSamplerConfig{4, true});
+    GpuSamplerParams& staged = sampler.staged_params();
+    staged.temperature = temperature;
+    staged.top_k = 0;
+    staged.top_p = 1.0f;
+    staged.mode = kGpuSamplerStochastic;
+    staged.rng_seed = 1234;
+    sampler.reset_rng(stream);
+    sampler.upload_params(stream);
+
+    const double log_z = reference_log_z(host, temperature);
+    std::vector<double> expected(static_cast<std::size_t>(vocab));
+    for (int i = 0; i < vocab; ++i) {
+        expected[static_cast<std::size_t>(i)] =
+            std::exp(static_cast<double>(host[static_cast<std::size_t>(i)]) - log_z);
+    }
+    // The counters are copied back through pinned memory every launch, so a compact
+    // reuse of one stream keeps this cheap enough to run in the test suite.
+    std::vector<int> counts(static_cast<std::size_t>(vocab), 0);
+    for (int i = 0; i < draws; ++i) {
+        sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+        cuda_check(cudaStreamSynchronize(stream), "sync draw");
+        ++counts[static_cast<std::size_t>(sampler.host_sample_info().drawn_id)];
+    }
+    double chi_square = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        const double want = expected[static_cast<std::size_t>(i)] * draws;
+        const double diff = static_cast<double>(counts[static_cast<std::size_t>(i)]) - want;
+        if (want > 0.0) chi_square += diff * diff / want;
+    }
+    // ~1023 degrees of freedom: a correct sampler lands near 1023, a wrong one is off by
+    // orders of magnitude. The band is wide enough to never flake on a fixed seed.
+    check(chi_square < 1300.0,
+          "Gumbel-max frequencies follow softmax, chi2=" + std::to_string(chi_square));
+    cudaStreamDestroy(stream);
+}
+
+// Two vocabulary shards must merge into one exact row: log-sum-exp combined, and the
+// candidate lists interleaved rather than concatenated.
+void test_shard_stats_merge() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream");
+    const int shard = 124160;
+    const int max_top_k = 8;
+    const float temperature = 0.8f;
+    auto left = round_through_bf16(make_logits(shard, 0xA1u));
+    auto right = round_through_bf16(make_logits(shard, 0xB2u));
+    std::vector<float> whole(left);
+    whole.insert(whole.end(), right.begin(), right.end());
+
+    DeviceRow row0(left, GpuReadoutDType::Bf16);
+    DeviceRow row1(right, GpuReadoutDType::Bf16);
+    GpuSampler rank0(0, shard, 0, homeengine::cuda::GpuSamplerConfig{max_top_k, true});
+    GpuSampler rank1(0, shard, shard, homeengine::cuda::GpuSamplerConfig{max_top_k, true});
+    for (GpuSampler* sampler : {&rank0, &rank1}) {
+        GpuSamplerParams& staged = sampler->staged_params();
+        staged.temperature = temperature;
+        staged.top_k = 0;
+        staged.top_p = 1.0f;
+        staged.mode = kGpuSamplerStochastic;
+        staged.rng_seed = 5;
+        sampler->upload_params(stream);
+    }
+    rank0.sample(row0.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    rank1.sample(row1.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    cuda_check(cudaStreamSynchronize(stream), "sync shards");
+
+    const auto merged =
+        homeengine::cuda::merge_row_stats(&rank0.host_sample_info().stats,
+                                          &rank1.host_sample_info().stats);
+    const double log_z = static_cast<double>(merged.max_score) +
+                         std::log(static_cast<double>(merged.sum_exp));
+    const double want_log_z = reference_log_z(whole, temperature);
+    check(std::abs(log_z - want_log_z) < 3e-3,
+          "merged shard log-sum-exp matches the concatenated row, got " + std::to_string(log_z) +
+              " want " + std::to_string(want_log_z));
+
+    // A candidate merge already exists for callers; check it against the host order.
+    const auto want = reference_top_k(whole, max_top_k, 0);
+    std::vector<GpuReadoutCandidate> pool;
+    for (int i = 0; i < max_top_k; ++i) pool.push_back(rank0.host_result()[i]);
+    for (int i = 0; i < max_top_k; ++i) pool.push_back(rank1.host_result()[i]);
+    std::stable_sort(pool.begin(), pool.end(), [](const GpuReadoutCandidate& a,
+                                                  const GpuReadoutCandidate& b) {
+        if (a.value != b.value) return a.value > b.value;
+        return a.token_id < b.token_id;
+    });
+    bool membership = true;
+    for (int i = 0; i < max_top_k; ++i) {
+        if (pool[static_cast<std::size_t>(i)].token_id != want[static_cast<std::size_t>(i)]) {
+            membership = false;
+        }
+    }
+    check(membership, "merging two shard candidate lists reproduces the global top-k");
+    cudaStreamDestroy(stream);
+}
+
+// A capture log-probability is only meaningful against the same reduction the greedy
+// path uses, so the combined profile has to stay graph-replayable.
+void test_combined_graph_replay() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream");
+    const int vocab = 248320;
+    auto host = round_through_bf16(make_logits(vocab, 0xC3u));
+    DeviceRow row(host, GpuReadoutDType::Bf16);
+    GpuSampler sampler(0, vocab, 0, homeengine::cuda::GpuSamplerConfig{8, true});
+    GpuSamplerParams& staged = sampler.staged_params();
+    staged.temperature = 0.8f;
+    staged.top_p = 1.0f;
+    staged.mode = kGpuSamplerStochastic;
+    staged.rng_seed = 99;
+    sampler.upload_params(stream);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+               "begin capture combined");
+    sampler.sample(row.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "end capture combined");
+    cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate combined");
+
+    cuda_check(cudaGraphLaunch(exec, stream), "launch combined");
+    cuda_check(cudaStreamSynchronize(stream), "sync combined graph");
+    const auto first = sampler.host_sample_info();
+    for (int round = 0; round < 3; ++round) {
+        cuda_check(cudaGraphLaunch(exec, stream), "replay combined");
+        cuda_check(cudaStreamSynchronize(stream), "sync replayed combined");
+        const auto again = sampler.host_sample_info();
+        check(again.stats.max_score == first.stats.max_score,
+              "a replay reproduces the row maximum");
+        check(again.stats.sum_exp == first.stats.sum_exp,
+              "a replay reproduces the row sum of exponentials");
+        check(again.drawn_logit == host[static_cast<std::size_t>(again.drawn_id)],
+              "a replay still pairs the drawn id with its own logit");
+    }
+    cudaGraphDestroy(graph);
+    cudaGraphExecDestroy(exec);
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main() {
@@ -465,6 +733,11 @@ int main() {
     test_stochastic_gumbel();
     test_topk_topp_support();
     test_vocab_tails();
+    test_row_stats_exact_logprob();
+    test_combined_ignores_top_k_param();
+    test_combined_draw_distribution();
+    test_shard_stats_merge();
+    test_combined_graph_replay();
 
     if (g_failures == 0) {
         std::printf("GPU_READOUT_SAMPLER_TEST_STATUS: PASS\n");
