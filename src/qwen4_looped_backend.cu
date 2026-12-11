@@ -64,6 +64,142 @@ bool gpu_readout_enabled() {
     return std::string_view(raw) != "0";
 }
 
+// Ceiling on the candidate width the device sampler reserves; it matches the widest
+// capture a request may ask for.
+constexpr int kMaxCapturedCandidates = 64;
+
+// Turns both ranks' sampler output into one token and the log-probability the actor
+// contract asks for. `log_z` is the normaliser of the *retained* support, which is the
+// whole row when no top-k is requested and the kept candidates otherwise -- exactly the
+// set the host sampler renormalises over.
+struct ResolvedSample {
+    std::int32_t token_id = -1;
+    double log_z = 0.0;
+    int kept = 0;
+    cuda::GpuReadoutCandidate candidates[2 * kMaxCapturedCandidates];
+};
+
+bool resolve_sample(const cuda::GpuSampler& rank0,
+                    const cuda::GpuSampler& rank1,
+                    const IServingBackend::NextTokenRequest& req,
+                    std::uint64_t draw_nonce,
+                    IServingBackend::NextTokenResult& out) {
+    const int width = rank0.max_top_k();
+    if (rank1.max_top_k() != width) return false;
+    const auto& info0 = rank0.host_sample_info();
+    const auto& info1 = rank1.host_sample_info();
+    const auto stats = cuda::merge_row_stats(&info0.stats, &info1.stats);
+    if (!(stats.sum_exp > 0.0f)) return false;
+    const double row_log_z =
+        static_cast<double>(stats.max_score) + std::log(static_cast<double>(stats.sum_exp));
+
+    ResolvedSample resolved;
+    for (int rank = 0; rank < 2; ++rank) {
+        const cuda::GpuSampler& sampler = rank == 0 ? rank0 : rank1;
+        for (int i = 0; i < width; ++i) {
+            const auto& item = sampler.host_result()[i];
+            if (item.token_id < 0) continue;
+            resolved.candidates[resolved.kept++] = item;
+        }
+    }
+    std::stable_sort(resolved.candidates, resolved.candidates + resolved.kept,
+                     [](const cuda::GpuReadoutCandidate& a, const cuda::GpuReadoutCandidate& b) {
+                         if (a.value != b.value) return a.value > b.value;
+                         return a.token_id < b.token_id;
+                     });
+
+    // Greedy is a point mass: the merged whole-row draw is the argmax, and neither the
+    // support nor the normaliser changes that.
+    const bool greedy = req.temperature <= 0.0f;
+    if (greedy) {
+        std::int32_t token = resolved.kept > 0 ? resolved.candidates[0].token_id : -1;
+        if (info0.drawn_score > info1.drawn_score) token = info0.drawn_id;
+        else if (info1.drawn_score > info0.drawn_score) token = info1.drawn_id;
+        else token = std::min(info0.drawn_id, info1.drawn_id);
+        if (token < 0) return false;
+        out.token_id = token;
+        out.processed_logprob = 0.0f;
+        out.top.clear();
+        if (req.capture_top_k > 0) out.top.push_back({token, 0.0f});
+        return true;
+    }
+
+    const int keep = req.top_k > 0 ? std::min(req.top_k, resolved.kept) : resolved.kept;
+    if (keep <= 0) return false;
+    // Truncated support logs a normaliser over the kept candidates; an untruncated one
+    // uses the whole-row reduction the device already produced.
+    double log_z = row_log_z;
+    if (req.top_k > 0) {
+        const double peak = static_cast<double>(resolved.candidates[0].value) /
+                            static_cast<double>(req.temperature);
+        double sum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            sum += std::exp(static_cast<double>(resolved.candidates[i].value) /
+                                static_cast<double>(req.temperature) -
+                            peak);
+        }
+        log_z = peak + std::log(sum);
+    }
+    resolved.log_z = log_z;
+
+    std::int32_t token = -1;
+    if (req.top_k > 0) {
+        // The retained support is the top-k, so the draw has to walk that set rather
+        // than the whole row.
+        cuda::GpuSamplerParams params{};
+        params.temperature = req.temperature;
+        params.top_k = req.top_k;
+        params.top_p = 1.0f;
+        params.mode = cuda::kGpuSamplerStochastic;
+        std::uint64_t rng = draw_nonce | 1u;
+        token = cuda::sample_from_candidates(resolved.candidates, resolved.kept, nullptr, 0, params,
+                                             rng);
+    } else {
+        // Full support: the device draw over the perturbed row already is a categorical
+        // sample of softmax(logits / T), so both ranks merge with one comparison.
+        if (info0.drawn_score > info1.drawn_score) token = info0.drawn_id;
+        else if (info1.drawn_score > info0.drawn_score) token = info1.drawn_id;
+        else token = std::min(info0.drawn_id, info1.drawn_id);
+    }
+    if (token < 0) return false;
+
+    out.token_id = token;
+    out.top.clear();
+    const float inv_temperature = 1.0f / req.temperature;
+    if (req.capture_top_k > 0) {
+        const int count = std::min(req.capture_top_k, resolved.kept);
+        out.top.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            out.top.push_back({resolved.candidates[i].token_id,
+                               static_cast<float>(
+                                   static_cast<double>(resolved.candidates[i].value) * inv_temperature -
+                                   log_z)});
+        }
+    }
+    if (req.capture_logprob) {
+        // The drawn token sits outside the candidate list whenever the whole row is in
+        // the support, and its own logit travelled back with the draw.
+        double logit = 0.0;
+        bool found = false;
+        if (req.top_k <= 0) {
+            logit = static_cast<double>(token == info0.drawn_id ? info0.drawn_logit
+                                                                : info1.drawn_logit);
+            found = true;
+        } else {
+            for (int i = 0; i < resolved.kept; ++i) {
+                if (resolved.candidates[i].token_id == token) {
+                    logit = static_cast<double>(resolved.candidates[i].value);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return false;
+        out.processed_logprob = static_cast<float>(logit * inv_temperature - log_z);
+    }
+    return true;
+}
+
 std::string b64_encode(std::string_view in) {
     static const char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -1441,7 +1577,13 @@ public:
             hr.gemm = std::make_unique<cuda::CublasBf16Gemm>(hr.device, 32ull * mib);
             hr.head_gemm = std::make_unique<cuda::W8A8Gemm>(hr.head_ws.lease());
             if (gpu_readout_enabled_) {
-                hr.sampler = std::make_unique<cuda::GpuSampler>(hr.device, hr.vocab_count, hr.vocab_offset);
+                // The candidate width is fixed at construction because the launch shapes
+                // are baked into the decode graph; a wider capture request falls back to
+                // the host sampler instead of being silently truncated.
+                hr.sampler = std::make_unique<cuda::GpuSampler>(
+                    hr.device, hr.vocab_count, hr.vocab_offset,
+                    cuda::GpuSamplerConfig{
+                        std::clamp(cfg_.capture_top_k, 1, kMaxCapturedCandidates), true});
             }
         }
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
@@ -1623,6 +1765,9 @@ public:
         bool decode_warmup_done = false;
         int max_seen_m = 1;
         int sequence_len = 0;
+        // A seeded request rewinds the device draw counter once, at its first device step,
+        // so a replay sequence stays reproducible from the same seed.
+        bool seed_pending = true;
     };
 
     [[nodiscard]] std::unique_ptr<Session> create_session() override {
@@ -1650,7 +1795,32 @@ public:
         return true;
     }
 
+    bool forward_next_token_ex(Session& session,
+                               const std::vector<std::int32_t>& tokens,
+                               const NextTokenRequest& request,
+                               NextTokenResult& result) override {
+        if (!gpu_readout_enabled_) return false;
+        if (!decode_graph_applicable(tokens)) return false;
+        if (!device_sampling_applicable(request)) return false;
+        run_forward(session, tokens, true, nullptr, &request, &result);
+        return true;
+    }
+
 private:
+    // The device draw covers the whole row, which is the untruncated support. A top-k
+    // inside the reserved candidate width is also exact, because the retained set is
+    // reproducible from the merged candidates. Nucleus truncation, penalties and a raw
+    // pre-transform log-probability all need the row itself, so they stay on the host
+    // sampler rather than being approximated here.
+    [[nodiscard]] bool device_sampling_applicable(const NextTokenRequest& request) const {
+        if (!(request.top_p >= 1.0f)) return false;
+        if (request.top_k < 0) return false;
+        const int width = head_ranks_[0].sampler ? head_ranks_[0].sampler->max_top_k() : 0;
+        if (request.top_k > width) return false;
+        if (request.capture_top_k > width) return false;
+        if (request.capture_logprob && request.temperature <= 0.0f) return false;
+        return true;
+    }
     // The M=1 replays are the only steps whose readout can stay on the device; the
     // prefill path needs the full logits row on the host.
     [[nodiscard]] bool decode_graph_applicable(const std::vector<std::int32_t>& tokens) const {
@@ -1659,12 +1829,16 @@ private:
         return (hc_dim % 128) == 0 && hc_dim <= 32768;
     }
 
-    // With `gpu_readout` the trailing argmax runs inside the capture and only a
-    // (value, id) pair is copied back per rank; the returned logits stay empty.
+    // With `gpu_readout` the trailing readout runs inside the capture and only a fixed
+    // record leaves the device per rank; the returned logits stay empty. When a sampler
+    // request is supplied the record is resolved here into the token and its exact
+    // log-probability, so the vocabulary row never reaches the host.
     std::vector<float> run_forward(Session& session,
                                    const std::vector<std::int32_t>& tokens,
                                    bool gpu_readout,
-                                   std::int32_t* token_out) {
+                                   std::int32_t* token_out,
+                                   const NextTokenRequest* sampler_request = nullptr,
+                                   NextTokenResult* sampler_result = nullptr) {
         auto& qs = static_cast<Qwen4Session&>(session);
         const int hidden = loop_config_.hidden_size;
         const int hc_dim = loop_config_.hc_hidden();
@@ -1708,9 +1882,8 @@ private:
             return logits;
         };
 
-        // Both ranks' argmax pairs are already in pinned host memory; the global winner
-        // is the larger value, with an exact tie going to the lower token id, which is
-        // what a single argmax over the concatenated shards returns.
+        // Both ranks' sampler records are already in pinned host memory; the merge is the
+        // one-comparison rule that reproduces a single argmax over the concatenated row.
         auto decode_gpu_token = [&]() -> std::int32_t {
             cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice readout rank 1");
             cuda_check(cudaStreamSynchronize(stream1), "sync readout rank 1");
@@ -1723,9 +1896,53 @@ private:
             return std::min(first.token_id, second.token_id);
         };
 
+        // Publish this step's sampling knobs on both ranks. The copy is ordered before the
+        // graph launch and stays outside the capture, which is what lets a replayed graph
+        // pick up new parameters without being re-captured.
+        auto upload_sampler_params = [&](const NextTokenRequest& request, Qwen4Session& target) {
+            auto& staged = head_ranks_[0].sampler->staged_params();
+            staged.temperature = request.temperature;
+            staged.top_k = request.top_k;
+            staged.top_p = request.top_p;
+            staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
+                                                     : cuda::kGpuSamplerGreedy;
+            staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
+            head_ranks_[1].sampler->staged_params() = staged;
+            const bool reseed = request.seed >= 0 && target.seed_pending;
+            for (int rank = 0; rank < 2; ++rank) {
+                auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+                sampler.upload_params(rank == 0 ? stream : stream1);
+                if (reseed) sampler.reset_rng(rank == 0 ? stream : stream1);
+            }
+            if (reseed) target.seed_pending = false;
+        };
+
         auto finish_readout = [&](bool gpu, std::int32_t* out_token) {
+            std::int32_t scratch_token = -1;
+            std::int32_t* target = out_token != nullptr ? out_token : &scratch_token;
             if (gpu) {
-                *out_token = decode_gpu_token();
+                if (sampler_request != nullptr && sampler_result != nullptr) {
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice sample rank 1");
+                    cuda_check(cudaStreamSynchronize(stream1), "sync sample rank 1");
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice sample rank 0");
+                    cuda_check(cudaStreamSynchronize(stream), "sync sample rank 0");
+                    // The step counter keeps the host draw from replaying one uniform value
+                    // for a truncated support across a whole request.
+                    const std::uint64_t nonce =
+                        static_cast<std::uint64_t>(sampler_request->seed >= 0
+                                                       ? sampler_request->seed
+                                                       : 0) *
+                            0x9E3779B97F4A7C15ull +
+                        static_cast<std::uint64_t>(qs.sequence_len) * 0xD1B54A32D192ED03ull;
+                    if (!resolve_sample(*head_ranks_[0].sampler, *head_ranks_[1].sampler,
+                                        *sampler_request, nonce, *sampler_result)) {
+                        throw std::runtime_error(
+                            "qwen4_looped_backend: device sampler produced no usable draw");
+                    }
+                    *target = sampler_result->token_id;
+                    return std::vector<float>{};
+                }
+                *target = decode_gpu_token();
                 return std::vector<float>{};
             }
             return decode_host_logits();
@@ -1761,6 +1978,7 @@ private:
                     nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m_tok, s);
                 }
             };
+            if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
             if (!qs.decode_warmup_done) {
                 launch_sharded_embed_rank(0, 1, stream);
                 launch_sharded_embed_rank(1, 1, stream1);

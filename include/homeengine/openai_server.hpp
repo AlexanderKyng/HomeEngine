@@ -47,6 +47,29 @@ public:
         virtual ~Session() = default;
     };
 
+    // What a decode step must produce besides the token itself. A backend that can draw
+    // and score on the device fills the whole thing without the logits row reaching the
+    // host; a backend that cannot leaves forward_next_token_ex() returning false and the
+    // caller runs its own sampler on the row.
+    struct NextTokenRequest {
+        float temperature = 0.0f;  // <= 0 draws the argmax
+        int top_k = 0;             // 0 disables truncation
+        float top_p = 1.0f;        // < 1 keeps the request on the host sampler
+        std::int64_t seed = -1;    // < 0 leaves the device draw stream running
+        int capture_top_k = 0;     // 0 disables the candidate list
+        bool capture_logprob = false;
+    };
+
+    struct NextTokenResult {
+        std::int32_t token_id = -1;
+        // log p of `token_id` under the final sampling distribution, renormalised over
+        // the retained support. A point mass (greedy) yields 0.
+        float processed_logprob = 0.0f;
+        // Descending processed probability, truncated to `capture_top_k` and *not*
+        // renormalised among themselves.
+        std::vector<training::SampledCandidate> top;
+    };
+
     virtual ~IServingBackend() = default;
 
     [[nodiscard]] virtual std::string model_id() const = 0;
@@ -80,6 +103,21 @@ public:
         (void)session;
         (void)tokens;
         (void)token_out;
+        return false;
+    }
+
+    // One decode step served entirely on the device under an explicit sampling request.
+    // On success the session has advanced and `result` holds the token and its exact
+    // log-probability; on failure nothing has advanced and the caller must use the host
+    // path. Eligibility is decided before the forward, so a partial step is impossible.
+    virtual bool forward_next_token_ex(Session& session,
+                                       const std::vector<std::int32_t>& tokens,
+                                       const NextTokenRequest& request,
+                                       NextTokenResult& result) {
+        (void)session;
+        (void)tokens;
+        (void)request;
+        (void)result;
         return false;
     }
 };

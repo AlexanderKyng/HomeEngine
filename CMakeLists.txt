@@ -135,6 +135,13 @@ target_include_directories(qwen4_readout_ab PRIVATE include)
 target_link_libraries(qwen4_readout_ab PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_readout_ab PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(qwen4_sampler_ab
+    benchmarks/qwen4_sampler_ab.cu
+)
+target_include_directories(qwen4_sampler_ab PRIVATE include)
+target_link_libraries(qwen4_sampler_ab PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_sampler_ab PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(nvlink_allreduce_bench
     benchmarks/nvlink_allreduce_bench.cu
 )

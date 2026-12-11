@@ -1627,6 +1627,9 @@ int run_serve(int argc, char** argv) {
         q4.adapter_path = adapter;
         q4.adapter_json = adapter_json;
         q4.tokenizer_dir = tokenizer;
+        // The device sampler reserves this many candidates per decode step; a request
+        // asking for more falls back to the host sampler.
+        q4.capture_top_k = std::max(1, cfg.capture_top_logprobs);
         q4.model_id = model_id.empty()
             ? (adapter.empty() ? "Qwen4-35B-A3B" : "Qwen4-35B-A3B-looped")
             : model_id;

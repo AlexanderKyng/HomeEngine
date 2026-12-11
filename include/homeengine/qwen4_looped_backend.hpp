@@ -41,6 +41,10 @@ struct Qwen4LoopedBackendConfig {
     int max_sessions = 1;                  // concurrent sessions; per-layer state pools are sized
                                            // (max_passes+1) * max_sessions — raise together with
                                            // lowering max_context if more concurrency is needed
+    // Candidate width the device sampler reserves per decode step. A request asking for
+    // more captured candidates than this falls back to the host sampler rather than
+    // silently truncating its logprob list.
+    int capture_top_k = 8;
 };
 
 [[nodiscard]] std::unique_ptr<IServingBackend> create_qwen4_looped_backend(Qwen4LoopedBackendConfig config);

@@ -346,12 +346,14 @@ std::int32_t sample_token_captured(const std::vector<float>& logits,
     return sample_impl(logits, params, token_counts, rng_state, &capture);
 }
 
-// The device readout only ever computes an argmax over the raw logits row. Anything
-// that rescales or rewrites logits before selection has to stay on the host sampler.
-// A captured log-probability needs that row too, so capture forces the host path.
+// The device readout can serve any request whose retained support is reproducible from a
+// per-shard reduction: penalties rewrite the row before selection, a raw log-probability
+// needs an untempered normaliser, and nucleus truncation needs the whole row ordered.
+// Everything else -- temperature, top-k inside the reserved width, captured log-probs --
+// is decided on the device, and the backend refuses the rest per step.
 bool device_readout_eligible(const SamplingParams& params) {
-    return params.temperature <= 0.0f && params.presence_penalty == 0.0f &&
-           params.frequency_penalty == 0.0f && !params.logprobs;
+    return params.presence_penalty == 0.0f && params.frequency_penalty == 0.0f &&
+           !params.raw_logprobs;
 }
 
 std::pair<std::string, std::string> split_reasoning(const std::string& raw) {
@@ -654,6 +656,7 @@ struct OpenaiServer::Impl {
 
         std::vector<float> logits;
         std::int32_t pending_token = -1;  // >= 0 when the backend sampled this step on device
+        training::TokenCapture pending_capture;  // the capture that came back with it
         {
             std::lock_guard<std::mutex> lock(backend_mu);
             const auto prefill_start = std::chrono::steady_clock::now();
@@ -739,6 +742,8 @@ struct OpenaiServer::Impl {
             std::int32_t tok = -1;
             if (pending_token >= 0) {
                 tok = pending_token;
+                captured = std::move(pending_capture);
+                pending_capture = training::TokenCapture{};
             } else if (sp.logprobs) {
                 tok = sample_token_captured(logits, sp, counts, rng_state, captured);
             } else {
@@ -762,10 +767,26 @@ struct OpenaiServer::Impl {
             if (step + 1 >= sp.max_tokens) { finish = "length"; break; }
             {
                 std::lock_guard<std::mutex> lock(backend_mu);
-                std::int32_t device_token = 0;
+                // The next token is drawn on the device whenever the request's support is
+                // reproducible from a per-shard reduction, which also brings its log-prob
+                // and candidate list back without the vocabulary row.
+                IServingBackend::NextTokenRequest next{};
+                next.temperature = sp.temperature;
+                next.top_k = sp.top_k;
+                next.top_p = sp.top_p;
+                next.seed = sp.seed;
+                next.capture_top_k = sp.logprobs ? sp.top_logprobs : 0;
+                next.capture_logprob = sp.logprobs;
+                IServingBackend::NextTokenResult sampled;
                 if (device_readout_eligible(sp) &&
-                    cfg.backend->forward_next_token(*guard.s, {tok}, device_token)) {
-                    pending_token = device_token;
+                    cfg.backend->forward_next_token_ex(*guard.s, {tok}, next, sampled)) {
+                    pending_token = sampled.token_id;
+                    pending_capture = training::TokenCapture{};
+                    if (sp.logprobs) {
+                        pending_capture.token_id = sampled.token_id;
+                        pending_capture.processed_logprob = sampled.processed_logprob;
+                        pending_capture.top = std::move(sampled.top);
+                    }
                     logits.clear();
                 } else {
                     logits = cfg.backend->forward_last_logits(*guard.s, {tok});
