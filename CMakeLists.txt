@@ -231,6 +231,7 @@ add_library(homeengine_runtime STATIC
     src/looped_qwen4_runtime.cu
     src/json.cpp
     src/openai_server.cpp
+    src/training_actor.cpp
     src/mock_backend.cpp
     src/chat_worker.cpp
     src/gpu_readout_sampler.cu
@@ -907,6 +908,7 @@ if(BUILD_TESTING)
         tests/openai_server_test.cpp
         src/json.cpp
         src/openai_server.cpp
+        src/training_actor.cpp
         src/mock_backend.cpp
         src/chat_worker.cpp
     )

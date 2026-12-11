@@ -5,6 +5,7 @@
 #include "homeengine/mock_backend.hpp"
 #include "homeengine/openai_server.hpp"
 #include "homeengine/qwen4_looped_backend.hpp"
+#include "homeengine/training_actor.hpp"
 
 #include <cuda_runtime.h>
 
@@ -74,7 +75,13 @@ void print_usage(std::ostream& out) {
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
         << "      --default-max-tokens N (max_tokens when the request omits it; default 512)\n"
         << "      --max-sessions N       concurrent sessions; sizes per-layer state pools (default 1)\n"
-        << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n";
+        << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n"
+        << "      --training-actor      Opt-in post-training actor mode: request-level\n"
+        << "                            logprob/top-k capture, plus prompt and generated\n"
+        << "                            token IDs in the chat response. Also enabled by\n"
+        << "                            HOMEENGINE_TRAINING_ACTOR=1.\n"
+        << "      --capture-top-logprobs N  Captured candidates when a logprobs request\n"
+        << "                            omits top_logprobs (default 8, max 64)\n";
 }
 
 void print_generate_usage(std::ostream& out) {
@@ -1561,6 +1568,10 @@ int run_serve(int argc, char** argv) {
     int workers = 8;
     bool no_thinking = false;
     std::string reasoning_effort;
+    // Post-training actor mode is opt-in and off by default, so `serve` keeps its
+    // current behaviour, request shapes and response bodies unless it is asked for.
+    bool training_actor = homeengine::training::capture_enabled_by_env();
+    int capture_top_logprobs = 8;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&]() -> std::string {
@@ -1577,6 +1588,9 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--max-sessions") q4.max_sessions = parse_int(next(), "--max-sessions");
         else if (arg == "--no-thinking") no_thinking = true;
         else if (arg == "--reasoning-effort") reasoning_effort = next();
+        else if (arg == "--training-actor") training_actor = true;
+        else if (arg == "--no-training-actor") training_actor = false;
+        else if (arg == "--capture-top-logprobs") capture_top_logprobs = parse_int(next(), "--capture-top-logprobs");
         else if (arg == "--checkpoint") checkpoint = next();
         else if (arg == "--adapter") adapter = next();
         else if (arg == "--adapter-json") adapter_json = next();
@@ -1594,6 +1608,11 @@ int run_serve(int argc, char** argv) {
     cfg.worker_threads = workers;
     cfg.enable_thinking_default = !no_thinking;
     cfg.reasoning_effort_default = reasoning_effort;
+    cfg.training_actor = training_actor;
+    if (capture_top_logprobs < 0 || capture_top_logprobs > homeengine::training::CaptureOptions::kMaxTopLogprobs)
+        throw std::invalid_argument("--capture-top-logprobs must be within 0.." +
+                                    std::to_string(homeengine::training::CaptureOptions::kMaxTopLogprobs));
+    cfg.capture_top_logprobs = capture_top_logprobs;
 
     if (backend == "mock") {
         mock.model_id = model_id.empty() ? "homeengine-mock" : model_id;
@@ -1636,6 +1655,9 @@ int run_serve(int argc, char** argv) {
               << " listening on 0.0.0.0:" << port
               << " (OpenAI-compatible: GET /v1/models, GET /healthz, POST /v1/chat/completions)"
               << std::endl;
+    if (training_actor)
+        std::cout << "homeengine serve: training-actor mode enabled (logprobs capture, top_logprobs="
+                  << capture_top_logprobs << ")" << std::endl;
     // block until SIGINT/SIGTERM
     sigset_t set;
     sigemptyset(&set);

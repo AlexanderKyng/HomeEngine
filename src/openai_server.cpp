@@ -226,12 +226,23 @@ std::uint32_t rng_next(std::uint32_t& s) {
     return s;
 }
 
-}  // namespace
+// log(sum(exp(v))) over a full row, used only for the diagnostic raw value.
+float logsumexp_row(const std::vector<float>& v) {
+    float max_v = -std::numeric_limits<float>::infinity();
+    for (float f : v) max_v = std::max(max_v, f);
+    if (!std::isfinite(max_v)) return -std::numeric_limits<float>::infinity();
+    double sum = 0.0;
+    for (float f : v) sum += std::exp(static_cast<double>(f - max_v));
+    return max_v + static_cast<float>(std::log(sum));
+}
 
-std::int32_t sample_token(const std::vector<float>& logits,
-                          const SamplingParams& params,
-                          const std::vector<int>& token_counts,
-                          std::uint32_t& rng_state) {
+// Shared body of the host sampler. `capture` is null on the fast path, so
+// standard serving executes the same instructions it always did.
+std::int32_t sample_impl(const std::vector<float>& logits,
+                         const SamplingParams& params,
+                         const std::vector<int>& token_counts,
+                         std::uint32_t& rng_state,
+                         training::TokenCapture* capture) {
     std::vector<float> x(logits);
     const std::size_t vocab = x.size();
     const bool counts_ok = token_counts.size() == vocab;
@@ -241,12 +252,32 @@ std::int32_t sample_token(const std::vector<float>& logits,
             if (c > 0) x[i] -= params.presence_penalty + params.frequency_penalty * static_cast<float>(c);
         }
     }
+    const bool want_capture = capture != nullptr && params.logprobs;
+    const float raw_lse =
+        want_capture && params.raw_logprobs ? logsumexp_row(logits)
+                                           : -std::numeric_limits<float>::infinity();
+    auto finish = [&](std::int32_t tok, float processed) {
+        if (!want_capture) return tok;
+        capture->token_id = tok;
+        capture->top.clear();
+        // A greedy draw is a point mass: the support is the single argmax, so
+        // claiming a wider top-k would invent probability that does not exist.
+        capture->processed_logprob = processed;
+        if (params.raw_logprobs) {
+            capture->raw_logprob = logits[static_cast<std::size_t>(tok)] - raw_lse;
+            capture->raw_valid = true;
+        }
+        return tok;
+    };
+
     if (params.temperature <= 0.0f) {
         std::int32_t best = 0;
         float best_v = x[0];
         for (std::size_t i = 1; i < vocab; ++i)
             if (x[i] > best_v) { best_v = x[i]; best = static_cast<std::int32_t>(i); }
-        return best;
+        const std::int32_t tok = finish(best, 0.0f);
+        if (want_capture && params.top_logprobs > 0) capture->top.push_back({best, 0.0f});
+        return tok;
     }
     std::vector<std::int32_t> idx(vocab);
     for (std::size_t i = 0; i < vocab; ++i) idx[i] = static_cast<std::int32_t>(i);
@@ -279,18 +310,48 @@ std::int32_t sample_token(const std::vector<float>& logits,
     }
     const double r = static_cast<double>(rng_next(rng_state)) / 4294967296.0;
     double acc = 0.0;
+    std::size_t drawn = kept.size() - 1;
     for (std::size_t j = 0; j < kept.size(); ++j) {
         acc += kept_probs[j] / kept_sum;
-        if (r < acc) return kept[j];
+        if (r < acc) { drawn = j; break; }
     }
-    return kept.back();
+    if (want_capture) {
+        // Renormalised over the retained support, which is what the draw used.
+        const float log_kept_sum = static_cast<float>(std::log(kept_sum));
+        finish(kept[drawn], static_cast<float>(std::log(kept_probs[drawn])) - log_kept_sum);
+        const std::size_t n = std::min<std::size_t>(
+            static_cast<std::size_t>(params.top_logprobs), kept.size());
+        for (std::size_t j = 0; j < n; ++j)
+            capture->top.push_back(
+                {kept[j], static_cast<float>(std::log(kept_probs[j])) - log_kept_sum});
+        return kept[drawn];
+    }
+    return kept[drawn];
+}
+
+}  // namespace
+
+std::int32_t sample_token(const std::vector<float>& logits,
+                          const SamplingParams& params,
+                          const std::vector<int>& token_counts,
+                          std::uint32_t& rng_state) {
+    return sample_impl(logits, params, token_counts, rng_state, nullptr);
+}
+
+std::int32_t sample_token_captured(const std::vector<float>& logits,
+                                   const SamplingParams& params,
+                                   const std::vector<int>& token_counts,
+                                   std::uint32_t& rng_state,
+                                   training::TokenCapture& capture) {
+    return sample_impl(logits, params, token_counts, rng_state, &capture);
 }
 
 // The device readout only ever computes an argmax over the raw logits row. Anything
 // that rescales or rewrites logits before selection has to stay on the host sampler.
+// A captured log-probability needs that row too, so capture forces the host path.
 bool device_readout_eligible(const SamplingParams& params) {
     return params.temperature <= 0.0f && params.presence_penalty == 0.0f &&
-           params.frequency_penalty == 0.0f;
+           params.frequency_penalty == 0.0f && !params.logprobs;
 }
 
 std::pair<std::string, std::string> split_reasoning(const std::string& raw) {
@@ -470,13 +531,30 @@ struct OpenaiServer::Impl {
     }
 
     HttpResponse route(const HttpRequest& req) {
-        if (req.method == "GET" && req.path == "/healthz") {
+        if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
             HttpResponse r;
             r.body = json::Value::object({
                 {"status", json::Value::string("ok")},
                 {"model", json::Value::string(cfg.backend->model_id())},
                 {"backend", json::Value::string(cfg.backend->backend_name())},
                 {"active_requests", json::Value::integer(active_requests.load())},
+            }).dump();
+            return r;
+        }
+        if (req.method == "GET" && req.path == "/server_info") {
+            // The capture pipeline reads `logprobs_mode` to decide whether the
+            // engine reports sampled-token probabilities before or after the
+            // sampler transforms; this engine only ever reports the processed
+            // distribution, so the answer does not depend on the request.
+            HttpResponse r;
+            r.body = json::Value::object({
+                {"model", json::Value::string(cfg.backend->model_id())},
+                {"backend", json::Value::string(cfg.backend->backend_name())},
+                {"logprobs_mode", json::Value::string("processed_logprobs")},
+                {"max_model_len", json::Value::integer(cfg.backend->context_window())},
+                {"training_actor", json::Value::boolean(cfg.training_actor)},
+                {"capture_top_logprobs", json::Value::integer(cfg.capture_top_logprobs)},
+                {"return_token_ids", json::Value::boolean(cfg.training_actor)},
             }).dump();
             return r;
         }
@@ -489,6 +567,7 @@ struct OpenaiServer::Impl {
                     {"object", json::Value::string("model")},
                     {"created", json::Value::integer(0)},
                     {"owned_by", json::Value::string("homeengine")},
+                    {"max_model_len", json::Value::integer(cfg.backend->context_window())},
                 })})},
             }).dump();
             return r;
@@ -532,6 +611,12 @@ struct OpenaiServer::Impl {
                     if (s.is_string()) sp.stop_strings.push_back(s.as_string());
         }
         sp.stop_token_ids = cfg.backend->eos_token_ids();
+
+        const training::CaptureOptions capture =
+            training::parse_capture_request(request, cfg.training_actor, cfg.capture_top_logprobs);
+        sp.logprobs = capture.logprobs;
+        sp.top_logprobs = capture.top_logprobs;
+        sp.raw_logprobs = capture.raw;
 
         bool thinking = request.get_bool("enable_thinking", cfg.enable_thinking_default);
         std::string reasoning_effort = cfg.reasoning_effort_default;
@@ -583,6 +668,10 @@ struct OpenaiServer::Impl {
         if (rng_state == 0) rng_state = 0x9e3779b9u;
         std::vector<int> counts(static_cast<std::size_t>(cfg.backend->vocab_size()), 0);
         std::vector<std::int32_t> gen_ids;
+        // One record per generated token, bounded by max_tokens and released with
+        // the request. Standard mode never allocates it.
+        std::vector<training::TokenCapture> captures;
+        if (sp.logprobs) captures.reserve(static_cast<std::size_t>(sp.max_tokens));
         std::string finish = "stop";
         const auto is_stop_id = [&](std::int32_t t) {
             for (auto e : sp.stop_token_ids) if (e == t) return true;
@@ -595,7 +684,8 @@ struct OpenaiServer::Impl {
             return false;
         };
 
-        auto chunk = [&](const json::Value& delta, const std::string& finish_reason) {
+        auto chunk = [&](const json::Value& delta, const std::string& finish_reason,
+                         json::Value logprobs = json::Value()) {
             json::Value c = json::Value::object({
                 {"id", json::Value::string(id)},
                 {"object", json::Value::string("chat.completion.chunk")},
@@ -605,7 +695,7 @@ struct OpenaiServer::Impl {
                     {"index", json::Value::integer(0)},
                     {"delta", delta},
                     {"finish_reason", finish_reason.empty() ? json::Value() : json::Value::string(finish_reason)},
-                    {"logprobs", json::Value()},
+                    {"logprobs", std::move(logprobs)},
                 })})},
             });
             return "data: " + c.dump() + "\n\n";
@@ -645,15 +735,30 @@ struct OpenaiServer::Impl {
 
         for (int step = 0; step < sp.max_tokens; ++step) {
             // A device-readout step already produced this token; `logits` is empty then.
-            const std::int32_t tok = pending_token >= 0 ? pending_token
-                                                        : sample_token(logits, sp, counts, rng_state);
+            training::TokenCapture captured;
+            std::int32_t tok = -1;
+            if (pending_token >= 0) {
+                tok = pending_token;
+            } else if (sp.logprobs) {
+                tok = sample_token_captured(logits, sp, counts, rng_state, captured);
+            } else {
+                tok = sample_token(logits, sp, counts, rng_state);
+            }
             pending_token = -1;
             if (is_stop_id(tok)) { finish = "stop"; break; }
             gen_ids.push_back(tok);
+            if (sp.logprobs) captures.push_back(std::move(captured));
             ++counts[static_cast<std::size_t>(tok)];
             const std::string raw = cfg.backend->decode(gen_ids, false);
             if (stop_string_hit(raw)) { finish = "stop"; break; }
             emit_text(raw);
+            // One event per token keeps the logprob stream in exact token order.
+            // The payload carries no content, so a client that only concatenates
+            // `delta.content` is unaffected.
+            if (sp.logprobs && stream) {
+                sse_write(chunk(json::Value::object({}), "",
+                                training::build_logprobs({captures.back()}, capture, nullptr)));
+            }
             if (step + 1 >= sp.max_tokens) { finish = "length"; break; }
             {
                 std::lock_guard<std::mutex> lock(backend_mu);
@@ -732,24 +837,49 @@ struct OpenaiServer::Impl {
         if (!reasoning.empty()) message.as_object()["reasoning_content"] = json::Value::string(reasoning);
         if (has_tools) message.as_object()["tool_calls"] = tool_calls;
 
-        HttpResponse r;
-        r.body = json::Value::object({
+        // Per-token text is only needed when the client did not ask for token ids;
+        // the capture pipeline asks for them, so it pays no decode work here.
+        std::vector<std::string> token_texts;
+        if (sp.logprobs && !capture.token_id_form) {
+            token_texts.reserve(gen_ids.size());
+            for (std::int32_t t : gen_ids) token_texts.push_back(cfg.backend->decode({t}, false));
+        }
+
+        std::map<std::string, json::Value> choice{
+            {"index", json::Value::integer(0)},
+            {"message", message},
+            {"finish_reason", json::Value::string(finish)},
+            {"logprobs", json::Value()},
+        };
+        std::map<std::string, json::Value> body{
             {"id", json::Value::string(id)},
             {"object", json::Value::string("chat.completion")},
             {"created", json::Value::integer(created)},
             {"model", json::Value::string(model)},
-            {"choices", json::Value::array({json::Value::object({
-                {"index", json::Value::integer(0)},
-                {"message", message},
-                {"finish_reason", json::Value::string(finish)},
-                {"logprobs", json::Value()},
-            })})},
             {"usage", json::Value::object({
                 {"prompt_tokens", json::Value::integer(gm.prompt_tokens)},
                 {"completion_tokens", json::Value::integer(gm.completion_tokens)},
                 {"total_tokens", json::Value::integer(gm.prompt_tokens + gm.completion_tokens)},
             })},
-        }).dump();
+        };
+        if (sp.logprobs) {
+            choice["logprobs"] = training::build_logprobs(
+                captures, capture, capture.token_id_form ? nullptr : &token_texts);
+            // The engine's own tokenization, so a capture client never has to
+            // re-render the conversation.
+            std::vector<json::Value> prompt_out;
+            prompt_out.reserve(prompt_ids.size());
+            for (std::int32_t t : prompt_ids) prompt_out.push_back(json::Value::integer(t));
+            std::vector<json::Value> gen_out;
+            gen_out.reserve(gen_ids.size());
+            for (std::int32_t t : gen_ids) gen_out.push_back(json::Value::integer(t));
+            body["prompt_token_ids"] = json::Value::array(std::move(prompt_out));
+            choice["token_ids"] = json::Value::array(std::move(gen_out));
+        }
+        body["choices"] = json::Value::array({json::Value::object(std::move(choice))});
+
+        HttpResponse r;
+        r.body = json::Value::object(std::move(body)).dump();
         log_metrics(id, false, gm);
         return r;
     }

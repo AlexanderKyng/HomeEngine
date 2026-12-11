@@ -14,6 +14,7 @@
 // OpenAI tool_calls, think-tag reasoning_content extraction, and JSONL metrics.
 
 #include "homeengine/json.hpp"
+#include "homeengine/training_actor.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -32,6 +33,11 @@ struct SamplingParams {
     std::int64_t seed = -1;  // < 0 -> random device
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    // Training-actor capture. All three default to the pre-capture behaviour:
+    // the sampler then runs its original code path and fills no record.
+    bool logprobs = false;
+    int top_logprobs = 0;
+    bool raw_logprobs = false;
 };
 
 // Backend interface implemented by the model (looped Qwen4 TP2 backend, mock, ...).
@@ -88,6 +94,14 @@ struct OpenaiServerConfig {
     std::string reasoning_effort_default;  // empty -> template default
     int default_max_tokens = 512;  // used when the request omits max_tokens/max_completion_tokens
     std::string extra_model_description;
+    // Opt-in post-training actor mode. When false the server behaves exactly as
+    // before: the capture fields of a request are ignored and every response
+    // carries `"logprobs": null`.
+    bool training_actor = false;
+    // Captured candidate count when a request asks for logprobs without naming
+    // `top_logprobs`. The Harness capture pipeline needs 8; a larger value is
+    // clamped per request to training::CaptureOptions::kMaxTopLogprobs.
+    int capture_top_logprobs = 8;
 };
 
 class OpenaiServer {
@@ -112,6 +126,16 @@ private:
                                         const SamplingParams& params,
                                         const std::vector<int>& token_counts,
                                         std::uint32_t& rng_state);
+
+// Same draw, additionally recording the sampled token's processed log-probability
+// and its `params.top_logprobs` highest-probability candidates. The returned token
+// is identical to what sample_token() would return for the same rng_state; the
+// capture only observes the distribution the draw already built.
+[[nodiscard]] std::int32_t sample_token_captured(const std::vector<float>& logits,
+                                                 const SamplingParams& params,
+                                                 const std::vector<int>& token_counts,
+                                                 std::uint32_t& rng_state,
+                                                 training::TokenCapture& capture);
 
 // Parses Qwen4 XML <tool_call> blocks from raw assistant text.
 // Returns tool_calls JSON array value; strips the blocks from `raw` (in/out).
