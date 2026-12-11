@@ -103,6 +103,36 @@ void MultiLayerLoopRange::forward(int state_id,
     }
 }
 
+void MultiLayerLoopRange::copy_row(int dst_state, int dst_row, int src_state, int src_row,
+                                   cudaStream_t stream) {
+    if (src_state < 0 || src_state >= static_cast<int>(states_.size()) || !states_[src_state] ||
+        dst_state < 0 || dst_state >= static_cast<int>(states_.size()) || !states_[dst_state]) {
+        throw std::runtime_error("looped_qwen4: invalid state id");
+    }
+    const auto& src = *states_[static_cast<std::size_t>(src_state)];
+    auto& dst = *states_[static_cast<std::size_t>(dst_state)];
+    const std::size_t n = std::min(src.per_layer.size(), dst.per_layer.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        auto& src_stack = *src.per_layer[i];
+        auto& dst_stack = *dst.per_layer[i];
+        const std::size_t layers = std::min(src_stack.layers.size(), dst_stack.layers.size());
+        for (std::size_t l = 0; l < layers; ++l) {
+            runtime::copy_layer_state_row(dst_stack.layers[l], dst_row, src_stack.layers[l],
+                                          src_row, stream);
+        }
+    }
+}
+
+void MultiLayerLoopRange::reset_row(int state_id, int row, cudaStream_t stream) {
+    if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id]) {
+        throw std::runtime_error("looped_qwen4: invalid state id");
+    }
+    auto& state = *states_[static_cast<std::size_t>(state_id)];
+    for (auto& stack : state.per_layer) {
+        for (auto& entry : stack->layers) runtime::reset_layer_state_row(entry, row, stream);
+    }
+}
+
 void MultiLayerLoopRange::advance_replayed_state(int state_id, int delta) {
     if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id]) {
         return;

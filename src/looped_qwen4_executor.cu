@@ -251,4 +251,37 @@ void LoopedQwen4Executor::advance_replayed_state(LoopedSequenceState& state, int
     }
 }
 
+void LoopedQwen4Executor::copy_row(LoopedSequenceState& dst, int dst_row,
+                                  const LoopedSequenceState& src, int src_row,
+                                  cudaStream_t stream) {
+    if (src.prelude_state >= 0 && dst.prelude_state >= 0) {
+        prelude_->copy_row(dst.prelude_state, dst_row, src.prelude_state, src_row, stream);
+    }
+    if (src.coda_state >= 0 && dst.coda_state >= 0) {
+        coda_->copy_row(dst.coda_state, dst_row, src.coda_state, src_row, stream);
+    }
+    const std::size_t passes = std::min(dst.pass_core_states.size(), src.pass_core_states.size());
+    for (std::size_t p = 0; p < passes; ++p) {
+        const std::size_t segments =
+            std::min(dst.pass_core_states[p].size(), src.pass_core_states[p].size());
+        for (std::size_t s = 0; s < segments; ++s) {
+            const int dst_id = dst.pass_core_states[p][s];
+            const int src_id = src.pass_core_states[p][s];
+            if (dst_id < 0 || src_id < 0) continue;
+            core_segments_[s]->copy_row(dst_id, dst_row, src_id, src_row, stream);
+        }
+    }
+}
+
+void LoopedQwen4Executor::reset_row(LoopedSequenceState& state, int row, cudaStream_t stream) {
+    if (state.prelude_state >= 0) prelude_->reset_row(state.prelude_state, row, stream);
+    if (state.coda_state >= 0) coda_->reset_row(state.coda_state, row, stream);
+    for (auto& per_pass : state.pass_core_states) {
+        for (std::size_t s = 0; s < per_pass.size(); ++s) {
+            if (per_pass[s] < 0) continue;
+            core_segments_[s]->reset_row(per_pass[s], row, stream);
+        }
+    }
+}
+
 }  // namespace homeengine::looped

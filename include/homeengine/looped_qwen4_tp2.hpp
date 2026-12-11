@@ -88,6 +88,9 @@ public:
                       int seq_len,
                       State& state);
     void advance_replayed_state(State& state, int delta = 1);
+    // Moves/clears one batch row's persistent state on both ranks.
+    void copy_row(State& dst, int dst_row, const State& src, int src_row);
+    void reset_row(State& state, int row);
 
     [[nodiscard]] cudaStream_t stream(int rank) const noexcept;
     [[nodiscard]] const void* rank_output_bf16(int rank) const noexcept;

@@ -5160,6 +5160,103 @@ void LayerStateEntry::reset(cudaStream_t stream) {
     }
 }
 
+namespace {
+
+// One contiguous row of a [batch, ...] persistent tensor.
+void copy_tensor_row(void* dst, const void* src, std::size_t row_bytes, int dst_row, int src_row,
+                     cudaStream_t stream, const char* what) {
+    if (row_bytes == 0) return;
+    cuda::cuda_check(
+        cudaMemcpyAsync(static_cast<char*>(dst) + static_cast<std::size_t>(dst_row) * row_bytes,
+                        static_cast<const char*>(src) + static_cast<std::size_t>(src_row) * row_bytes,
+                        row_bytes, cudaMemcpyDeviceToDevice, stream),
+        what);
+}
+
+void zero_tensor_row(void* dst, std::size_t row_bytes, int row, cudaStream_t stream, const char* what) {
+    if (row_bytes == 0) return;
+    cuda::cuda_check(
+        cudaMemsetAsync(static_cast<char*>(dst) + static_cast<std::size_t>(row) * row_bytes, 0,
+                        row_bytes, stream),
+        what);
+}
+
+[[nodiscard]] std::size_t row_bytes_of(const cuda::DeviceTensor& t) {
+    const auto& shape = t.shape();
+    if (!t || shape.empty() || shape[0] <= 0) return 0;
+    return t.byte_size() / static_cast<std::size_t>(shape[0]);
+}
+
+}  // namespace
+
+void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
+                          const LayerStateEntry& src, int src_row, cudaStream_t stream) {
+    if (dst.kind != src.kind) {
+        throw std::invalid_argument("copy_layer_state_row: layer kinds differ");
+    }
+    if (dst.kind == LayerKind::Gdn) {
+        auto& d = dst.gdn;
+        const auto& s = src.gdn;
+        copy_tensor_row(d.conv_state.data(), s.conv_state.data(), row_bytes_of(s.conv_state),
+                        dst_row, src_row, stream, "copy gdn conv state row");
+        copy_tensor_row(d.recurrent_state.data(), s.recurrent_state.data(),
+                        row_bytes_of(s.recurrent_state), dst_row, src_row, stream,
+                        "copy gdn recurrent state row");
+        d.has_previous_state = s.has_previous_state;
+        return;
+    }
+    auto& d = dst.qsa;
+    const auto& s = src.qsa;
+    if (d.batch_size != s.batch_size) {
+        throw std::invalid_argument("copy_layer_state_row: batch sizes differ");
+    }
+    if (!d.row_seq_len.empty() && !s.row_seq_len.empty()) {
+        d.row_seq_len[static_cast<std::size_t>(dst_row)] =
+            s.row_seq_len[static_cast<std::size_t>(src_row)];
+        d.current_seq_len = *std::max_element(d.row_seq_len.begin(), d.row_seq_len.end());
+    }
+    const cuda::DeviceTensor* sources[] = {&s.k_cache,       &s.v_cache,      &s.k8_cache,
+                                           &s.k8_scales,     &s.v8_cache,     &s.v8_scales,
+                                           &s.k_bf16_prefix, &s.v_bf16_prefix, &s.indexer_k_cache,
+                                           &s.block_keys,    &s.pos_cos,      &s.pos_sin,
+                                           &s.valid_mask,    &s.d_past_len};
+    cuda::DeviceTensor* targets[] = {&d.k_cache,       &d.v_cache,      &d.k8_cache,
+                                     &d.k8_scales,     &d.v8_cache,     &d.v8_scales,
+                                     &d.k_bf16_prefix, &d.v_bf16_prefix, &d.indexer_k_cache,
+                                     &d.block_keys,    &d.pos_cos,      &d.pos_sin,
+                                     &d.valid_mask,    &d.d_past_len};
+    for (std::size_t i = 0; i < std::size(sources); ++i) {
+        if (!*sources[i] || !*targets[i]) continue;
+        copy_tensor_row(targets[i]->data(), sources[i]->data(), row_bytes_of(*sources[i]), dst_row,
+                        src_row, stream, "copy qsa state row");
+    }
+}
+
+void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream) {
+    if (state.kind == LayerKind::Gdn) {
+        auto& g = state.gdn;
+        zero_tensor_row(g.conv_state.data(), row_bytes_of(g.conv_state), row, stream,
+                        "reset gdn conv state row");
+        zero_tensor_row(g.recurrent_state.data(), row_bytes_of(g.recurrent_state), row, stream,
+                        "reset gdn recurrent state row");
+        return;
+    }
+    auto& q = state.qsa;
+    if (!q.row_seq_len.empty()) {
+        q.row_seq_len[static_cast<std::size_t>(row)] = 0;
+        q.current_seq_len = *std::max_element(q.row_seq_len.begin(), q.row_seq_len.end());
+    }
+    cuda::DeviceTensor* targets[] = {&q.k_cache,       &q.v_cache,      &q.k8_cache,
+                                     &q.k8_scales,     &q.v8_cache,     &q.v8_scales,
+                                     &q.k_bf16_prefix, &q.v_bf16_prefix, &q.indexer_k_cache,
+                                     &q.block_keys,    &q.pos_cos,      &q.pos_sin,
+                                     &q.valid_mask,    &q.d_past_len};
+    for (auto* target : targets) {
+        if (!*target) continue;
+        zero_tensor_row(target->data(), row_bytes_of(*target), row, stream, "reset qsa state row");
+    }
+}
+
 void MultiLayerState::reset(cudaStream_t stream) {
     for (auto& entry : layers) {
         entry.reset(stream);

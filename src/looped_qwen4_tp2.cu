@@ -612,6 +612,28 @@ void LoopedQwen4Tp2Executor::advance_replayed_state(State& state, int delta) {
     impl_->exec[1]->advance_replayed_state(state.rank[1], delta);
 }
 
+void LoopedQwen4Tp2Executor::copy_row(State& dst, int dst_row, const State& src, int src_row) {
+    Impl& impl = *impl_;
+    for (int rank = 0; rank < 2; ++rank) {
+        cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]);
+        cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
+        impl.exec[rank]->copy_row(dst.rank[rank], dst_row, src.rank[rank], src_row, s);
+        cuda_check(cudaStreamSynchronize(s), "copy_row drain");
+    }
+    cudaSetDevice(impl.devices[0]);
+}
+
+void LoopedQwen4Tp2Executor::reset_row(State& state, int row) {
+    Impl& impl = *impl_;
+    for (int rank = 0; rank < 2; ++rank) {
+        cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]);
+        cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
+        impl.exec[rank]->reset_row(state.rank[rank], row, s);
+        cuda_check(cudaStreamSynchronize(s), "reset_row drain");
+    }
+    cudaSetDevice(impl.devices[0]);
+}
+
 cudaStream_t LoopedQwen4Tp2Executor::stream(int rank) const noexcept {
     return impl_->streams[static_cast<std::size_t>(rank)];
 }

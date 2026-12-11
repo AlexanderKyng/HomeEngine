@@ -37,6 +37,11 @@ public:
                          int seq_len,
                          cudaStream_t stream) = 0;
     virtual void advance_replayed_state(int /*state_id*/, int /*delta*/) {}
+    // Moves one sequence's persistent state between batch rows. Used to place a
+    // prefilled sequence into a batch slot and to compact slots when one retires.
+    virtual void copy_row(int /*dst_state*/, int /*dst_row*/, int /*src_state*/, int /*src_row*/,
+                          cudaStream_t /*stream*/) {}
+    virtual void reset_row(int /*state_id*/, int /*row*/, cudaStream_t /*stream*/) {}
 };
 
 struct LoopedQwen4ExecutorConfig {
@@ -88,6 +93,11 @@ public:
                  LoopedSequenceState& state,
                  cudaStream_t stream);
     void advance_replayed_state(LoopedSequenceState& state, int delta = 1);
+    // Row-level move/reset across the prelude, every core pass and the coda, so a whole
+    // sequence can be placed into or cleared out of a batch slot.
+    void copy_row(LoopedSequenceState& dst, int dst_row, const LoopedSequenceState& src,
+                  int src_row, cudaStream_t stream);
+    void reset_row(LoopedSequenceState& state, int row, cudaStream_t stream);
 
     // HUAM registry of per-pass state ownership for all live sequences.
     [[nodiscard]] const LoopedPassStateRegistry& registry() const noexcept { return *registry_; }
