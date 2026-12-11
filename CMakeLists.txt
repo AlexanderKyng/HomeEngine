@@ -232,6 +232,8 @@ add_library(homeengine_runtime STATIC
     src/json.cpp
     src/openai_server.cpp
     src/training_actor.cpp
+    src/lora_adapter.cpp
+    src/lora_apply.cu
     src/mock_backend.cpp
     src/chat_worker.cpp
     src/gpu_readout_sampler.cu
@@ -901,6 +903,25 @@ if(BUILD_TESTING)
     add_test(NAME gpu_readout_sampler COMMAND gpu_readout_sampler_test)
     set_tests_properties(gpu_readout_sampler PROPERTIES
         PASS_REGULAR_EXPRESSION "GPU_READOUT_SAMPLER_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
+    add_executable(lora_test
+        tests/lora_test.cu
+        src/lora_adapter.cpp
+        src/lora_apply.cu
+        src/ops.cu
+        src/tensor.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+        src/safetensors.cpp
+        src/json.cpp
+    )
+    target_include_directories(lora_test PRIVATE include)
+    target_link_libraries(lora_test PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    add_test(NAME lora_adapter_and_apply COMMAND lora_test)
+    set_tests_properties(lora_adapter_and_apply PROPERTIES
+        PASS_REGULAR_EXPRESSION "LORA_TEST_STATUS: PASS"
         TIMEOUT 300
     )
 
