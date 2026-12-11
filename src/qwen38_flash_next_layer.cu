@@ -4046,7 +4046,7 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
         caps.push_back(pos_bytes);
         caps.push_back(pos_bytes);
         caps.push_back(mask_bytes);
-        caps.push_back(sizeof(std::int32_t));
+        caps.push_back(B * sizeof(std::int32_t));  // per-row cursor, one int per batch row
         if (k8v8) {
             caps.push_back(kv_i8_bytes);
             caps.push_back(kv_i8_bytes);
@@ -4731,6 +4731,14 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     if (native_k8v8 && (valid_mask_u8 != nullptr || !state.all_valid_history)) {
         throw std::invalid_argument("native QSA K8V8 does not support padded sequences");
     }
+    // Multi-sequence batches keep every row's KV contiguous from slot 0 of its own cache
+    // row, so rows differ in length but none has a hole. That is what the per-row cursor
+    // addresses; a hole would still need the masked path.
+    const bool per_row = state.multi_sequence();
+    if (per_row && (valid_mask_u8 != nullptr || position_ids_3bt != nullptr || !state.all_valid_history)) {
+        throw std::invalid_argument(
+            "multi-sequence QSA requires contiguous per-row caches and no step mask");
+    }
     if (state.current_seq_len + seq_len > state.max_seq_len) {
         throw std::out_of_range("forward: sequence length exceeds QsaLayerState::max_seq_len");
     }
@@ -4757,7 +4765,10 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     const bool use_d_past_decode =
         (batch_size == 1 && seq_len == 1 && state.all_valid_history && state.block_keys &&
          valid_mask_u8 == nullptr && position_ids_3bt == nullptr && state.d_past_len);
-    const int* d_past_ptr = use_d_past_decode ? state.d_past_len.data_as<int>() : nullptr;
+    // The per-row cursor is authoritative in a multi-sequence batch, for prefill chunks as
+    // well as decode steps, so the uniform host past_len never reaches a kernel there.
+    const int* d_past_ptr = per_row ? state.d_past_len.data_as<int>()
+                                    : (use_d_past_decode ? state.d_past_len.data_as<int>() : nullptr);
     if (use_d_past_decode && !state.d_past_len_synced) {
         launch_qsa_set_past_len(state.d_past_len.data_as<int>(), past_len, stream);
         state.d_past_len_synced = true;
@@ -4839,7 +4850,9 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     const std::int32_t* vis_prefix_ptr = unpadded_fast_path ? nullptr : qs.vis_prefix.data_as<std::int32_t>();
     const std::int32_t* total_vis_ptr = unpadded_fast_path ? nullptr : qs.total_vis.data_as<std::int32_t>();
     void* block_keys_ptr = state.block_keys ? state.block_keys.data() : qs.block_keys.data();
-    if (use_d_past_decode) {
+    if (use_d_past_decode || per_row) {
+        // Incremental pooling straight off the cursor: one row pools whatever its own
+        // cursor completed this step, which serves both the M=1 decode and a ragged batch.
         launch_qsa_pool_block_m1(
             state.indexer_k_cache.data(),
             impl_->idx_k_norm_w.data(),
@@ -4853,7 +4866,9 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             config_.attn.rotary_dim(),
             config_.attn.indexer_block_size,
             config_.rms_norm_eps,
-            stream);
+            stream,
+            batch_size,
+            seq_len);
     } else {
         const int start_block = unpadded_fast_path ? state.pooled_blocks_count : 0;
         launch_qsa_pool_blocks(
@@ -4875,7 +4890,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             stream,
             start_block);
     }
-    if (unpadded_fast_path) {
+    if (unpadded_fast_path && !per_row) {
         state.pooled_blocks_count = total_kv_len / config_.attn.indexer_block_size;
     }
 
@@ -5028,12 +5043,21 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         }
     }
 
-    state.current_seq_len = total_kv_len;
-    if (use_d_past_decode) {
-        launch_qsa_advance_past_len(state.d_past_len.data_as<int>(), 1, stream);
-    } else if (state.d_past_len) {
-        launch_qsa_set_past_len(state.d_past_len.data_as<int>(), total_kv_len, stream);
+    if (per_row) {
+        // Every row in a step carries seq_len new tokens, so the rows advance together
+        // even though they started at different lengths.
+        launch_qsa_advance_past_len(state.d_past_len.data_as<int>(), seq_len, stream, batch_size);
+        for (int row = 0; row < batch_size; ++row) state.row_seq_len[static_cast<std::size_t>(row)] += seq_len;
+        state.current_seq_len = *std::max_element(state.row_seq_len.begin(), state.row_seq_len.end());
         state.d_past_len_synced = true;
+    } else {
+        state.current_seq_len = total_kv_len;
+        if (use_d_past_decode) {
+            launch_qsa_advance_past_len(state.d_past_len.data_as<int>(), 1, stream);
+        } else if (state.d_past_len) {
+            launch_qsa_set_past_len(state.d_past_len.data_as<int>(), total_kv_len, stream);
+            state.d_past_len_synced = true;
+        }
     }
 
     // 6. Output projection & Attn Hyper-Connection residual injection.
@@ -5432,8 +5456,13 @@ void Qwen38FlashNextMultiLayer::advance_replayed_qsa_state(MultiLayerState& stat
         const auto& slot = impl_->layers[static_cast<std::size_t>(i)];
         if (slot.kind == LayerKind::FullAttention) {
             auto& qsa = state.layers[static_cast<std::size_t>(i)].qsa;
-            qsa.current_seq_len += delta;
-            qsa.pooled_blocks_count = qsa.current_seq_len / config_.attn.indexer_block_size;
+            if (qsa.multi_sequence()) {
+                for (auto& len : qsa.row_seq_len) len += delta;
+                qsa.current_seq_len = *std::max_element(qsa.row_seq_len.begin(), qsa.row_seq_len.end());
+            } else {
+                qsa.current_seq_len += delta;
+                qsa.pooled_blocks_count = qsa.current_seq_len / config_.attn.indexer_block_size;
+            }
         }
     }
 }

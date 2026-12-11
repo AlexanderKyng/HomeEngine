@@ -73,7 +73,7 @@ __global__ void qsa_k8v8_prepare_kernel(
     const int row = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     const int batch = row / seq_len;
-    const int pos = (d_past_len ? *d_past_len : past_len) + row % seq_len;
+    const int pos = (d_past_len ? d_past_len[batch] : past_len) + row % seq_len;
     const bool is_q = head < q_heads;
     const int kv_head = head - q_heads;
     const std::size_t projection = is_q
@@ -276,7 +276,7 @@ void qsa_k8v8_quant_cache_kernel(const __nv_bfloat16* __restrict__ k_cache,
     const int tid = static_cast<int>(threadIdx.x);
     const int b = row / seq_len;
     const int t = row % seq_len;
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
     const int cache_pos = eff_past + t;
 
     const std::size_t vec_base =

@@ -2,9 +2,15 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace homeengine::runtime {
+
+// Decode-split partials of one batch row. A caller that launches this kernel once per
+// row must advance decode_partials by this stride per row, otherwise every row would
+// write the same slots.
+[[nodiscard]] std::size_t qsa_k8v8_decode_partials_row_stride() noexcept;
 
 void launch_qsa_k8v8_transposed_attention(
     const std::int8_t* q8,

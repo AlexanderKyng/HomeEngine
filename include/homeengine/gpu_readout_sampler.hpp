@@ -2,6 +2,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace homeengine::cuda {
@@ -65,6 +66,9 @@ struct GpuReadoutSampleInfo {
 struct GpuSamplerConfig {
     int max_top_k = 1;
     bool row_stats = false;
+    // Number of independent logits rows the sampler must serve per launch. Rows are
+    // launched separately, so row 0 of a `max_rows == 1` sampler is today's behaviour.
+    int max_rows = 1;
 };
 
 // Multi-block argmax / top-k over a single row of vocabulary logits, plus the
@@ -96,6 +100,9 @@ public:
 
     // Pinned staging copy written by the host before upload().
     GpuSamplerParams& staged_params() noexcept { return *staged_; }
+    // Per-row staging for a multi-row sampler; `staged_params()` stays row 0.
+    GpuSamplerParams& staged_params(int row) noexcept { return staged_[row]; }
+    [[nodiscard]] int max_rows() const noexcept { return max_rows_; }
 
     // Async H2D of the staged params on `stream`; must be ordered before the graph
     // launch that replays the kernels below.
@@ -104,15 +111,28 @@ public:
     // Result of the last launch, already copied back to pinned host memory: one pair for
     // max_top_k == 1, `max_top_k` descending candidates otherwise.
     [[nodiscard]] const GpuReadoutCandidate* host_result() const noexcept { return host_result_; }
+    [[nodiscard]] const GpuReadoutCandidate* host_result(int row) const noexcept {
+        return host_result_ + static_cast<std::size_t>(row) * static_cast<std::size_t>(max_top_k_);
+    }
 
     // Draw and log-sum-exp terms of the last launch. Only filled when the sampler was
     // built with `config.row_stats`.
     [[nodiscard]] const GpuReadoutSampleInfo& host_sample_info() const noexcept { return *host_info_; }
+    [[nodiscard]] const GpuReadoutSampleInfo& host_sample_info(int row) const noexcept {
+        return host_info_[row];
+    }
 
     // Queue the reduction and the copy of its result. `token_id`, when non-null,
     // receives the fully drawn id and requires the sampler to own the whole row.
     void sample(const void* logits, GpuReadoutDType dtype, std::int32_t* token_id,
                 cudaStream_t stream);
+
+    // Multi-row draw. `logits` is a dense [rows, vocab_size] buffer whose row stride is
+    // `row_stride_bytes`; `token_ids`, when non-null, receives one drawn id per row.
+    // Each row keeps its own params, candidate list, draw counter and result, so rows
+    // never see each other's distribution or random stream.
+    void sample_rows(const void* logits, int rows, std::size_t row_stride_bytes,
+                     GpuReadoutDType dtype, std::int32_t* token_ids, cudaStream_t stream);
 
     // Zero the per-launch draw counter. Replays of the captured graph advance it,
     // so a seeded run is reproducible only from the same launch count.
@@ -129,6 +149,9 @@ private:
     int vocab_offset_ = 0;
     int max_top_k_ = 1;
     bool row_stats_ = false;
+    int max_rows_ = 1;
+    // Candidates one row's stage-1 launch writes; the per-row stride of `partials_`.
+    std::size_t partials_row_stride_ = 0;
     GpuSamplerParams* staged_ = nullptr;
     GpuSamplerParams* params_ = nullptr;
     GpuReadoutCandidate* partials_ = nullptr;

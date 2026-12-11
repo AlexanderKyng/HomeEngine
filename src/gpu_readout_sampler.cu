@@ -686,14 +686,19 @@ GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, GpuSamplerC
         throw std::invalid_argument("GpuSampler: candidate profile supports vocab_size <= " +
                                     std::to_string(kTopkMaxVocab));
     }
+    if (config.max_rows < 1) {
+        throw std::invalid_argument("GpuSampler: max_rows must be at least 1");
+    }
     device_ = device;
     vocab_size_ = vocab_size;
     vocab_offset_ = vocab_offset;
     max_top_k_ = max_top_k;
     row_stats_ = config.row_stats;
+    max_rows_ = config.max_rows;
+    const std::size_t rows = static_cast<std::size_t>(max_rows_);
 
     DeviceGuard guard(device_);
-    cuda_check(cudaMalloc(reinterpret_cast<void**>(&params_), sizeof(GpuSamplerParams)),
+    cuda_check(cudaMalloc(reinterpret_cast<void**>(&params_), rows * sizeof(GpuSamplerParams)),
                "GpuSampler: allocate params");
     // The argmax profile only ever produces one pair per block; the candidate profiles
     // need max_top_k per block. Sizing to the profile keeps the greedy path at 2 KiB.
@@ -701,21 +706,22 @@ GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, GpuSamplerC
         row_stats_ ? static_cast<std::size_t>(kCombinedBlocks * max_top_k_)
                    : (max_top_k_ == 1 ? static_cast<std::size_t>(kArgmaxBlocks)
                                       : static_cast<std::size_t>(kTopkBlocks * max_top_k_));
+    partials_row_stride_ = partial_count;
     cuda_check(cudaMalloc(reinterpret_cast<void**>(&partials_),
-                          partial_count * sizeof(GpuReadoutCandidate)),
+                          rows * partial_count * sizeof(GpuReadoutCandidate)),
                "GpuSampler: allocate partials");
-    cuda_check(cudaMalloc(reinterpret_cast<void**>(&rng_counter_), sizeof(std::uint64_t)),
+    cuda_check(cudaMalloc(reinterpret_cast<void**>(&rng_counter_), rows * sizeof(std::uint64_t)),
                "GpuSampler: allocate rng counter");
     cuda_check(cudaMalloc(reinterpret_cast<void**>(&result_),
-                          static_cast<std::size_t>(max_top_k_) * sizeof(GpuReadoutCandidate)),
+                          rows * static_cast<std::size_t>(max_top_k_) * sizeof(GpuReadoutCandidate)),
                "GpuSampler: allocate result");
     if (row_stats_) {
-        cuda_check(cudaMalloc(reinterpret_cast<void**>(&info_), sizeof(GpuReadoutSampleInfo)),
+        cuda_check(cudaMalloc(reinterpret_cast<void**>(&info_), rows * sizeof(GpuReadoutSampleInfo)),
                    "GpuSampler: allocate sample info");
         cuda_check(cudaMallocHost(reinterpret_cast<void**>(&host_info_),
-                                  sizeof(GpuReadoutSampleInfo)),
+                                  rows * sizeof(GpuReadoutSampleInfo)),
                    "GpuSampler: allocate pinned sample info");
-        std::memset(host_info_, 0, sizeof(GpuReadoutSampleInfo));
+        std::memset(host_info_, 0, rows * sizeof(GpuReadoutSampleInfo));
         cuda_check(cudaMalloc(&block_stats_,
                               static_cast<std::size_t>(kCombinedBlocks) * sizeof(GpuReadoutRowStats)),
                    "GpuSampler: allocate block stats");
@@ -723,18 +729,23 @@ GpuSampler::GpuSampler(int device, int vocab_size, int vocab_offset, GpuSamplerC
                               static_cast<std::size_t>(kCombinedBlocks) * sizeof(BlockDrawBest)),
                    "GpuSampler: allocate block draw bests");
     }
-    cuda_check(cudaMallocHost(reinterpret_cast<void**>(&staged_), sizeof(GpuSamplerParams)),
+    cuda_check(cudaMallocHost(reinterpret_cast<void**>(&staged_), rows * sizeof(GpuSamplerParams)),
                "GpuSampler: allocate pinned params");
     cuda_check(cudaMallocHost(reinterpret_cast<void**>(&host_result_),
-                              static_cast<std::size_t>(max_top_k_) * sizeof(GpuReadoutCandidate)),
+                              rows * static_cast<std::size_t>(max_top_k_) *
+                                  sizeof(GpuReadoutCandidate)),
                "GpuSampler: allocate pinned result");
-    std::memset(staged_, 0, sizeof(GpuSamplerParams));
-    staged_->temperature = 0.0f;
-    staged_->top_p = 1.0f;
-    staged_->mode = kGpuSamplerGreedy;
-    cuda_check(cudaMemcpy(params_, staged_, sizeof(GpuSamplerParams), cudaMemcpyHostToDevice),
+    std::memset(staged_, 0, rows * sizeof(GpuSamplerParams));
+    for (std::size_t row = 0; row < rows; ++row) {
+        staged_[row].temperature = 0.0f;
+        staged_[row].top_p = 1.0f;
+        staged_[row].mode = kGpuSamplerGreedy;
+    }
+    cuda_check(cudaMemcpy(params_, staged_, rows * sizeof(GpuSamplerParams),
+                          cudaMemcpyHostToDevice),
                "GpuSampler: publish params");
-    cuda_check(cudaMemset(rng_counter_, 0, sizeof(std::uint64_t)), "GpuSampler: clear rng counter");
+    cuda_check(cudaMemset(rng_counter_, 0, rows * sizeof(std::uint64_t)),
+               "GpuSampler: clear rng counter");
 }
 
 GpuSampler::~GpuSampler() {
@@ -754,14 +765,16 @@ GpuSampler::~GpuSampler() {
 
 void GpuSampler::upload_params(cudaStream_t stream) {
     DeviceGuard guard(device_);
-    cuda_check(cudaMemcpyAsync(params_, staged_, sizeof(GpuSamplerParams),
+    cuda_check(cudaMemcpyAsync(params_, staged_,
+                               static_cast<std::size_t>(max_rows_) * sizeof(GpuSamplerParams),
                                cudaMemcpyHostToDevice, stream),
                "GpuSampler: upload params");
 }
 
 void GpuSampler::reset_rng(cudaStream_t stream) {
     DeviceGuard guard(device_);
-    cuda_check(cudaMemsetAsync(rng_counter_, 0, sizeof(std::uint64_t), stream),
+    cuda_check(cudaMemsetAsync(rng_counter_, 0,
+                               static_cast<std::size_t>(max_rows_) * sizeof(std::uint64_t), stream),
                "GpuSampler: reset rng counter");
 }
 
@@ -769,77 +782,107 @@ void GpuSampler::sample(const void* logits,
                         GpuReadoutDType dtype,
                         std::int32_t* token_id,
                         cudaStream_t stream) {
+    sample_rows(logits, 1, 0, dtype, token_id, stream);
+}
+
+void GpuSampler::sample_rows(const void* logits,
+                             int rows,
+                             std::size_t row_stride_bytes,
+                             GpuReadoutDType dtype,
+                             std::int32_t* token_ids,
+                             cudaStream_t stream) {
     if (logits == nullptr) throw std::invalid_argument("GpuSampler::sample: logits is null");
-    if ((reinterpret_cast<std::uintptr_t>(logits) & 15u) != 0) {
-        throw std::invalid_argument("GpuSampler::sample: logits must be 16-byte aligned");
+    if (rows <= 0 || rows > max_rows_) {
+        throw std::invalid_argument("GpuSampler::sample_rows: rows out of range");
+    }
+    if (rows > 1 && row_stride_bytes == 0) {
+        throw std::invalid_argument("GpuSampler::sample_rows: row stride is required");
+    }
+    for (int row = 0; row < rows; ++row) {
+        const auto* row_logits = static_cast<const char*>(logits) +
+                                 static_cast<std::size_t>(row) * row_stride_bytes;
+        if ((reinterpret_cast<std::uintptr_t>(row_logits) & 15u) != 0) {
+            throw std::invalid_argument("GpuSampler::sample: logits must be 16-byte aligned");
+        }
     }
     DeviceGuard guard(device_);
 
-    if (row_stats_) {
-        // Combined profile: candidates + row log-sum-exp + whole-row draw, one pass.
-        auto* block_stats = reinterpret_cast<GpuReadoutRowStats*>(block_stats_);
-        auto* block_best = reinterpret_cast<BlockDrawBest*>(block_best_);
-        if (dtype == GpuReadoutDType::Bf16) {
-            readout_combined_stage1<__nv_bfloat16><<<kCombinedBlocks, kCombinedThreads, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(logits), vocab_size_, vocab_offset_, params_,
-                rng_counter_, partials_, block_stats, block_best, max_top_k_);
-        } else {
-            readout_combined_stage1<float><<<kCombinedBlocks, kCombinedThreads, 0, stream>>>(
-                static_cast<const float*>(logits), vocab_size_, vocab_offset_, params_,
-                rng_counter_, partials_, block_stats, block_best, max_top_k_);
+    const std::size_t result_stride = static_cast<std::size_t>(max_top_k_);
+    for (int row = 0; row < rows; ++row) {
+        // Each row gets its own params block, draw counter, candidate scratch and result,
+        // so the draws are independent even though the launches share a stream.
+        const auto* row_logits = static_cast<const char*>(logits) +
+                                 static_cast<std::size_t>(row) * row_stride_bytes;
+        auto* row_params = params_ + row;
+        auto* row_rng = rng_counter_ + row;
+        auto* row_partials = partials_ + static_cast<std::size_t>(row) * partials_row_stride_;
+        auto* row_result = result_ + static_cast<std::size_t>(row) * result_stride;
+        auto* row_info = row_stats_ ? info_ + row : nullptr;
+        auto* row_token = token_ids == nullptr ? nullptr : token_ids + row;
+
+        if (row_stats_) {
+            // Combined profile: candidates + row log-sum-exp + whole-row draw, one pass.
+            auto* block_stats = reinterpret_cast<GpuReadoutRowStats*>(block_stats_);
+            auto* block_best = reinterpret_cast<BlockDrawBest*>(block_best_);
+            if (dtype == GpuReadoutDType::Bf16) {
+                readout_combined_stage1<__nv_bfloat16><<<kCombinedBlocks, kCombinedThreads, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(row_logits), vocab_size_, vocab_offset_,
+                    row_params, row_rng, row_partials, block_stats, block_best, max_top_k_);
+            } else {
+                readout_combined_stage1<float><<<kCombinedBlocks, kCombinedThreads, 0, stream>>>(
+                    reinterpret_cast<const float*>(row_logits), vocab_size_, vocab_offset_,
+                    row_params, row_rng, row_partials, block_stats, block_best, max_top_k_);
+            }
+            cuda_check(cudaGetLastError(), "GpuSampler: combined stage 1");
+            readout_combined_stage2<<<1, kCombinedThreads, 0, stream>>>(
+                row_partials, block_stats, block_best, kCombinedBlocks, row_params, row_result,
+                row_info, row_token, row_rng, max_top_k_);
+            cuda_check(cudaGetLastError(), "GpuSampler: combined stage 2");
+            continue;
         }
-        cuda_check(cudaGetLastError(), "GpuSampler: combined stage 1");
-        readout_combined_stage2<<<1, kCombinedThreads, 0, stream>>>(
-            partials_, block_stats, block_best, kCombinedBlocks, params_, result_, info_, token_id,
-            rng_counter_, max_top_k_);
-        cuda_check(cudaGetLastError(), "GpuSampler: combined stage 2");
-        cuda_check(cudaMemcpyAsync(host_result_, result_,
-                                   static_cast<std::size_t>(max_top_k_) *
-                                       sizeof(GpuReadoutCandidate),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "GpuSampler: copy result");
-        cuda_check(cudaMemcpyAsync(host_info_, info_, sizeof(GpuReadoutSampleInfo),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "GpuSampler: copy sample info");
-        return;
+
+        if (max_top_k_ == 1) {
+            if (dtype == GpuReadoutDType::Bf16) {
+                readout_argmax_stage1<__nv_bfloat16><<<kArgmaxBlocks, kArgmaxThreads, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(row_logits), vocab_size_, vocab_offset_,
+                    row_params, row_rng, row_partials);
+            } else {
+                readout_argmax_stage1<float><<<kArgmaxBlocks, kArgmaxThreads, 0, stream>>>(
+                    reinterpret_cast<const float*>(row_logits), vocab_size_, vocab_offset_,
+                    row_params, row_rng, row_partials);
+            }
+            cuda_check(cudaGetLastError(), "GpuSampler: argmax stage 1");
+            readout_argmax_stage2<<<1, kArgmaxThreads, 0, stream>>>(
+                row_partials, kArgmaxBlocks, row_result, row_token, row_rng);
+            cuda_check(cudaGetLastError(), "GpuSampler: argmax stage 2");
+        } else {
+            if (dtype == GpuReadoutDType::Bf16) {
+                readout_topk_stage1<__nv_bfloat16><<<kTopkBlocks, kTopkThreads, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(row_logits), vocab_size_, vocab_offset_,
+                    row_params, row_partials, max_top_k_);
+            } else {
+                readout_topk_stage1<float><<<kTopkBlocks, kTopkThreads, 0, stream>>>(
+                    reinterpret_cast<const float*>(row_logits), vocab_size_, vocab_offset_,
+                    row_params, row_partials, max_top_k_);
+            }
+            cuda_check(cudaGetLastError(), "GpuSampler: top-k stage 1");
+            readout_topk_stage2<<<1, kTopkThreads, 0, stream>>>(
+                row_partials, kTopkBlocks * max_top_k_, row_params, row_result, row_token,
+                row_rng, max_top_k_);
+            cuda_check(cudaGetLastError(), "GpuSampler: top-k stage 2");
+        }
     }
 
-    if (max_top_k_ == 1) {
-        if (dtype == GpuReadoutDType::Bf16) {
-            readout_argmax_stage1<__nv_bfloat16><<<kArgmaxBlocks, kArgmaxThreads, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(logits), vocab_size_, vocab_offset_, params_,
-                rng_counter_, partials_);
-        } else {
-            readout_argmax_stage1<float><<<kArgmaxBlocks, kArgmaxThreads, 0, stream>>>(
-                static_cast<const float*>(logits), vocab_size_, vocab_offset_, params_,
-                rng_counter_, partials_);
-        }
-        cuda_check(cudaGetLastError(), "GpuSampler: argmax stage 1");
-        readout_argmax_stage2<<<1, kArgmaxThreads, 0, stream>>>(
-            partials_, kArgmaxBlocks, result_, token_id, rng_counter_);
-        cuda_check(cudaGetLastError(), "GpuSampler: argmax stage 2");
-    } else {
-
-        if (dtype == GpuReadoutDType::Bf16) {
-            readout_topk_stage1<__nv_bfloat16><<<kTopkBlocks, kTopkThreads, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(logits), vocab_size_, vocab_offset_, params_,
-                partials_, max_top_k_);
-        } else {
-            readout_topk_stage1<float><<<kTopkBlocks, kTopkThreads, 0, stream>>>(
-                static_cast<const float*>(logits), vocab_size_, vocab_offset_, params_,
-                partials_, max_top_k_);
-        }
-        cuda_check(cudaGetLastError(), "GpuSampler: top-k stage 1");
-        readout_topk_stage2<<<1, kTopkThreads, 0, stream>>>(
-            partials_, kTopkBlocks * max_top_k_, params_, result_, token_id, rng_counter_,
-            max_top_k_);
-        cuda_check(cudaGetLastError(), "GpuSampler: top-k stage 2");
-    }
-
+    const std::size_t rows_sz = static_cast<std::size_t>(rows);
     cuda_check(cudaMemcpyAsync(host_result_, result_,
-                               static_cast<std::size_t>(max_top_k_) * sizeof(GpuReadoutCandidate),
+                               rows_sz * result_stride * sizeof(GpuReadoutCandidate),
                                cudaMemcpyDeviceToHost, stream),
                "GpuSampler: copy result");
+    if (row_stats_) {
+        cuda_check(cudaMemcpyAsync(host_info_, info_, rows_sz * sizeof(GpuReadoutSampleInfo),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "GpuSampler: copy sample info");
+    }
 }
 
 std::int32_t sample_from_candidates(const GpuReadoutCandidate* first,
