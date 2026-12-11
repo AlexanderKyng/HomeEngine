@@ -1762,6 +1762,10 @@ public:
         }
         LoopedQwen4Tp2Executor::State state;
         cudaGraphExec_t decode_graph_exec[2] = {nullptr, nullptr};
+        // A graph bakes its readout in: one is captured with the device sampler, the other
+        // with the full-row copy. Replaying the wrong one silently reads a stale buffer.
+        bool decode_graph_device_readout = false;
+        bool decode_graph_has_readout = false;
         bool decode_warmup_done = false;
         int max_seen_m = 1;
         int sequence_len = 0;
@@ -1818,7 +1822,8 @@ private:
         const int width = head_ranks_[0].sampler ? head_ranks_[0].sampler->max_top_k() : 0;
         if (request.top_k > width) return false;
         if (request.capture_top_k > width) return false;
-        if (request.capture_logprob && request.temperature <= 0.0f) return false;
+        // A greedy capture is a point mass, which resolve_sample reports without needing
+        // anything else from the row -- exactly as the host sampler does.
         return true;
     }
     // The M=1 replays are the only steps whose readout can stay on the device; the
@@ -1978,6 +1983,14 @@ private:
                     nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m_tok, s);
                 }
             };
+            // A request keeps one readout mode for its whole lifetime, but a session is
+            // cheap to reuse across modes; drop the graph rather than replay the wrong one.
+            if (qs.decode_graph_has_readout &&
+                qs.decode_graph_device_readout != gpu_readout) {
+                qs.destroy_graphs();
+                qs.decode_graph_has_readout = false;
+                qs.decode_warmup_done = false;
+            }
             if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
             if (!qs.decode_warmup_done) {
                 launch_sharded_embed_rank(0, 1, stream);
@@ -2036,6 +2049,8 @@ private:
                     qs.destroy_graphs();
                     throw;
                 }
+                qs.decode_graph_device_readout = gpu_readout;
+                qs.decode_graph_has_readout = true;
                 // Note: capture already advanced host QSA current_seq_len by +1 for this step.
                 rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");

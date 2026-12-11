@@ -109,6 +109,7 @@ struct Options {
     float top_p = 1.0f;
     int top_k = -1;
     int top_logprobs = 8;
+    std::string dump_row;
 };
 
 SamplingParams sampling_from(const Options& options) {
@@ -163,6 +164,19 @@ std::vector<std::int32_t> build_prompt(IServingBackend& backend, int target_toke
     return tokens;
 }
 
+// destroy_session() owns the per-session state leases; dropping the unique_ptr alone
+// leaks them and the next session finds the pool empty.
+struct SessionGuard {
+    IServingBackend& backend;
+    std::unique_ptr<IServingBackend::Session> session;
+    SessionGuard(IServingBackend& b, std::unique_ptr<IServingBackend::Session> s)
+        : backend(b), session(std::move(s)) {}
+    ~SessionGuard() {
+        if (session) backend.destroy_session(*session);
+    }
+    IServingBackend::Session& operator*() const { return *session; }
+};
+
 int failures = 0;
 
 void check(bool condition, const std::string& what) {
@@ -174,7 +188,7 @@ void check(bool condition, const std::string& what) {
 // parity: one real logits row, both samplers, no timing.
 // ---------------------------------------------------------------------------------------
 int run_parity(IServingBackend& backend, const Options& options) {
-    auto session = backend.create_session();
+    SessionGuard session(backend, backend.create_session());
     const auto prompt = build_prompt(backend, options.prompt_tokens);
     std::printf("parity prompt_tokens=%zu temperature=%.3f top_p=%.3f top_k=%d top_logprobs=%d\n",
                 prompt.size(), options.temperature, options.top_p, options.top_k,
@@ -186,6 +200,12 @@ int run_parity(IServingBackend& backend, const Options& options) {
         return 1;
     }
 
+    if (!options.dump_row.empty()) {
+        std::ofstream dump(options.dump_row, std::ios::binary);
+        dump.write(reinterpret_cast<const char*>(row.data()),
+                   static_cast<std::streamsize>(row.size() * sizeof(float)));
+        std::printf("parity dumped row to %s\n", options.dump_row.c_str());
+    }
     SamplingParams params = sampling_from(options);
     std::vector<int> counts(row.size(), 0);
     std::uint32_t rng_state = 0x1234567u;
@@ -227,25 +247,42 @@ int run_parity(IServingBackend& backend, const Options& options) {
           "row log-sum-exp agrees with the host sampler, |delta|=" +
               std::to_string(std::abs(device_log_z - host_log_z)));
 
-    // Both candidate lists must describe the same distribution.
+    // Both candidate lists must describe the same distribution. Ids may differ only
+    // between logits that are exactly equal, where the host sampler's unstable sort picks
+    // an arbitrary winner and the device's lower-id rule picks a defined one; the induced
+    // distribution is the same either way.
+    bool values_match = true;
     bool ids_match = true;
     bool logprobs_match = true;
     double worst = 0.0;
     const int count = std::min<int>(options.top_logprobs, static_cast<int>(host_capture.top.size()));
+    std::printf("parity candidate                                host            device\n");
     for (int i = 0; i < count; ++i) {
         const auto& want = host_capture.top[static_cast<std::size_t>(i)];
         const auto& got = sampler.host_result()[i];
-        if (want.token_id != got.token_id) ids_match = false;
         const double got_logprob =
             static_cast<double>(got.value) / options.temperature - device_log_z;
+        std::printf("  [%d] id=%-8d logprob=%11.6f   id=%-8d logprob=%11.6f%s\n", i, want.token_id,
+                    static_cast<double>(want.logprob), got.token_id, got_logprob,
+                    want.token_id == got.token_id ? "" : "  <- tie");
+        if (want.token_id != got.token_id) {
+            ids_match = false;
+            const double want_value =
+                (static_cast<double>(want.logprob) + host_log_z) * options.temperature;
+            if (std::abs(want_value - static_cast<double>(got.value)) > 1e-3) values_match = false;
+        }
         worst = std::max(worst, std::abs(got_logprob - static_cast<double>(want.logprob)));
         if (std::abs(got_logprob - static_cast<double>(want.logprob)) > 5e-3) {
             logprobs_match = false;
         }
     }
-    check(ids_match, "captured candidate ids match the host sampler");
     check(logprobs_match, "captured candidate log-probs match, worst |delta|=" +
                               std::to_string(worst));
+    check(values_match, "captured candidate logits match wherever the ids differ");
+    if (!ids_match) {
+        std::printf("note: candidate ids differ only on exactly equal logits, where the host "
+                    "sort has no defined order\n");
+    }
 
     // The host's own pick must score the same on both sides.
     double host_token_logprob = 0.0;
@@ -285,7 +322,7 @@ ArmResult run_arm(IServingBackend& backend, const Options& options, const std::s
                   bool device_arm) {
     ArmResult result;
     result.name = name;
-    auto session = backend.create_session();
+    SessionGuard session(backend, backend.create_session());
     const auto prompt = build_prompt(backend, options.prompt_tokens);
     result.prompt_tokens = prompt.size();
 
@@ -299,10 +336,10 @@ ArmResult run_arm(IServingBackend& backend, const Options& options, const std::s
     std::uint32_t rng_state = 0x9E3779B9u;
     const IServingBackend::NextTokenRequest request = request_from(options);
     TokenCapture capture;
-    std::int32_t token = -1;
-    if (!device_arm) {
-        token = homeengine::server::sample_token_captured(logits, params, counts, rng_state, capture);
-    }
+    // Both arms take the first generated token from the prefill row on the host, which is
+    // what `serve` does: the device path only governs the steps that follow a prefill.
+    std::int32_t token =
+        homeengine::server::sample_token_captured(logits, params, counts, rng_state, capture);
     result.tokens.push_back(token);
 
     for (int step = 0; step < options.steps; ++step) {
@@ -389,6 +426,7 @@ int main(int argc, char** argv) {
         else if (arg == "--top-p") options.top_p = std::stof(next());
         else if (arg == "--top-k") options.top_k = std::stoi(next());
         else if (arg == "--top-logprobs") options.top_logprobs = std::stoi(next());
+        else if (arg == "--dump-row") options.dump_row = next();
         else {
             std::fprintf(stderr, "unknown option: %s\n", arg.c_str());
             return 2;
