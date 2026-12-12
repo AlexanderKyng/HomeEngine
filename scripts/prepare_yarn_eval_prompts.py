@@ -7,6 +7,7 @@ for Qwen3.8-27B YaRN-x2 validation:
    (early, middle, late) + multi-evidence multi-step reasoning at 128K, 256K, 384K, 512K.
 """
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -15,8 +16,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
 
-EXL3_DIR = "local/path"
-BF16_DIR = "local/path"
+EXL3_DIR = os.environ.get("HOMEENGINE_EXL3_MODEL_DIR", "")
+BF16_DIR = os.environ.get("HOMEENGINE_OFFICIAL_MODEL_DIR", "")
 OUT_DIR = Path("/tmp/homeengine_yarn_eval")
 
 

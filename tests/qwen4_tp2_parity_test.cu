@@ -462,7 +462,7 @@ int main() {
 
         test_persistent_all_reduce_large_tokens();
 
-        std::filesystem::path ckpt = "local/path";
+        std::filesystem::path ckpt;
         if (const char* env = std::getenv("HOMEENGINE_QWEN4_EXL3_DIR"); env && *env) {
             ckpt = env;
         }

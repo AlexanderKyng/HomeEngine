@@ -713,7 +713,7 @@ void test_negative_cases() {
 
 // 5. Real official Qwen3.6-35B-A3B BF16 checkpoint validation (metadata + 2-byte spot reads only).
 void test_real_official_qwen36_bf16_checkpoint() {
-    const std::filesystem::path model_dir("local/path");
+    const std::filesystem::path model_dir;
     if (!std::filesystem::exists(model_dir / "model.safetensors.index.json")) {
         std::cout << "Skipping real checkpoint test (directory not present)\n";
         return;

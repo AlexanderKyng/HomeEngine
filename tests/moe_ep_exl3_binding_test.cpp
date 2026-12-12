@@ -655,7 +655,7 @@ void test_reject_incomplete_and_incompatible_checkpoints() {
     }
 
     // 6. Real BF16 reference checkpoint on disk (if present) must be cleanly rejected as non-EXL3.
-    const std::filesystem::path bf16_ref = "local/path";
+    const std::filesystem::path bf16_ref;
     if (std::filesystem::exists(bf16_ref / "model.safetensors.index.json")) {
         const CheckpointStore bf16_store(bf16_ref);
         expect_throws([&]() { (void)bind_exl3_rank_layer(plan, bf16_store, 0, 0); },

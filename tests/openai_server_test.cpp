@@ -363,7 +363,7 @@ void test_server_live() {
     MockBackendConfig mb;
     mb.model_id = "qwen4-35b-a3b-mock";
     mb.tokenizer_dir = std::filesystem::path(HOMEENGINE_SOURCE_DIR) ;  // overridden below if model exists
-    const std::filesystem::path model = "local/path";
+    const std::filesystem::path model;
     mb.tokenizer_dir = std::filesystem::exists(model) ? model : std::filesystem::path();
 
     OpenaiServerConfig cfg;
@@ -488,7 +488,7 @@ struct LiveServer {
 OpenaiServerConfig capture_test_config(bool training_actor, std::string model_id) {
     MockBackendConfig mb;
     mb.model_id = std::move(model_id);
-    const std::filesystem::path model = "local/path";
+    const std::filesystem::path model;
     mb.tokenizer_dir = std::filesystem::exists(model) ? model : std::filesystem::path();
     OpenaiServerConfig cfg;
     cfg.port = 0;

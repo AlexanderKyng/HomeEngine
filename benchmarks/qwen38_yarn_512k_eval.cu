@@ -89,7 +89,7 @@ int argmax_f32(const std::vector<float>& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::filesystem::path checkpoint = "local/path";
+    std::filesystem::path checkpoint;
     std::filesystem::path eval_dir = "/tmp/homeengine_yarn_eval";
     bool run_asym = false;
     for (int i = 1; i < argc; ++i) {

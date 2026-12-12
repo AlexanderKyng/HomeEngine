@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -903,7 +904,12 @@ LocalManifestExpectation inspect_local_manifest(const std::filesystem::path& dir
 }
 
 void test_local_qwen36_checkpoint() {
-    const std::filesystem::path local_dir = "local/path";
+    const char* model_env = std::getenv("HOMEENGINE_OFFICIAL_MODEL_DIR");
+    if (model_env == nullptr || *model_env == '\0') {
+        std::cout << "LOCAL_QWEN36_PROBE: SKIPPED (set HOMEENGINE_OFFICIAL_MODEL_DIR)\n";
+        return;
+    }
+    const std::filesystem::path local_dir = model_env;
     if (!std::filesystem::exists(local_dir)) {
         std::cout << "LOCAL_QWEN36_PROBE: SKIPPED (local checkpoint directory not found: "
                   << local_dir.string() << ")\n";

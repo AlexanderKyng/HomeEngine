@@ -1,8 +1,19 @@
-.agents
-.investigate/
-.vscode
-.homecode
-.codex
+# Local agent state, private instructions, and investigation artifacts
+/.agents/
+/.codex/
+/.vibe/
+/.antigravity/
+/.investigate/
+/AGENTS.md
+
+# Personal editor and MCP client configuration
+/.vscode/
+/.homecode/
+/.cursor/
+/.claude/settings.local.json
+/.mcp.json
+/mcp.json
+/mcp-config.json
 
 docs
 
@@ -43,8 +54,17 @@ __pycache__/
 .pytest_cache/
 .cache/
 .idea/
-.agents/
 *.swp
 *.swo
 *~
 .DS_Store
+
+# Local credentials and generated experiment output
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.log
+*.ids
+/benchmarks/results/
+/benchmarks/terminal-bench/

@@ -37,7 +37,7 @@ double median(std::vector<double> values) {
 int main(int argc, char** argv) {
     const int steps = argc > 1 ? std::atoi(argv[1]) : 128;
     const std::string checkpoint = env_or("QSA_PHASE0_CHECKPOINT",
-                                          "local/path");
+                                          "");
     const std::string prompt_file = env_or("QSA_PHASE0_PROMPT_FILE", "");
     const std::string tag = env_or("READOUT_TAG", "arm");
 

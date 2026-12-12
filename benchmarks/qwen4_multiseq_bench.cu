@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
         std::min(steps - 1, std::getenv("BENCH_WARMUP") ? std::atoi(std::getenv("BENCH_WARMUP")) : 3);
     std::string out_path = ".agents/progress/multi-sequence/bench.jsonl";
     if (const char* env = std::getenv("BENCH_OUT"); env && *env) out_path = env;
-    std::string checkpoint = "local/path";
+    std::string checkpoint;
     if (const char* env = std::getenv("QSA_PHASE0_CHECKPOINT"); env && *env) checkpoint = env;
 
     const int max_context =

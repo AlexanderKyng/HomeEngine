@@ -28,10 +28,14 @@ int main(int argc, char** argv) {
     if (const char* ckpt_env = std::getenv("QSA_PHASE0_CHECKPOINT"); ckpt_env && *ckpt_env) {
         cfg.checkpoint_dir = ckpt_env;
     } else {
-        cfg.checkpoint_dir = "local/path";
+        cfg.checkpoint_dir.clear();
     }
-    cfg.adapter_path = ".investigate/looped-qwen4/ckpt_best_alesha_v3.safetensors";
-    cfg.adapter_json = ".investigate/looped-qwen4/ckpt_best_alesha_v3.json";
+    if (const char* env = std::getenv("HOMEENGINE_LOOPED_ADAPTER"); env && *env) {
+        cfg.adapter_path = env;
+    }
+    if (const char* env = std::getenv("HOMEENGINE_LOOPED_ADAPTER_JSON"); env && *env) {
+        cfg.adapter_json = env;
+    }
     if (const char* tok_env = std::getenv("QSA_PHASE0_TOKENIZER"); tok_env && *tok_env) {
         cfg.tokenizer_dir = tok_env;
     } else {

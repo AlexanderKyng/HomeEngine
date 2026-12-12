@@ -407,8 +407,8 @@ void report(const ArmResult& arm) {
 int main(int argc, char** argv) {
     Options options;
     const std::string checkpoint =
-        env_or("QSAMP_CHECKPOINT", "local/path");
-    const std::string tokenizer = env_or("QSAMP_TOKENIZER", "local/path");
+        env_or("QSAMP_CHECKPOINT", "");
+    const std::string tokenizer = env_or("QSAMP_TOKENIZER", "");
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&]() -> std::string {

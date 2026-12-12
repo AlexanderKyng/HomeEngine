@@ -139,7 +139,7 @@ std::vector<std::int32_t> make_prompt(server::IServingBackend& backend, int leng
 int main(int argc, char** argv) {
     const int batch = argc > 1 ? std::max(1, std::atoi(argv[1])) : 2;
     const int steps = argc > 2 ? std::max(1, std::atoi(argv[2])) : 8;
-    std::string checkpoint = "local/path";
+    std::string checkpoint;
     if (const char* env = std::getenv("QSA_PHASE0_CHECKPOINT"); env && *env) checkpoint = env;
 
     std::vector<int> lengths;

@@ -1142,7 +1142,7 @@ void run_validate_asym_256k(const std::filesystem::path& checkpoint,
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
-        std::filesystem::path checkpoint = "local/path";
+        std::filesystem::path checkpoint;
         int kernel_dev = -1;
         bool part_a = true;
         bool part_b = true;
