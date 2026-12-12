@@ -1,0 +1,38 @@
+HomeEngine
+Copyright 2026 Alexander Kyng
+
+This product is licensed under the Apache License, Version 2.0.
+The full license text is in the LICENSE file at the repository root.
+
+Third-party components
+
+ExLlamaV3 EXL3 quantization routines
+  The EXL3 mul1 decoder and trellis-index extraction routines in
+  src/exl3_kernel.cu are adapted from ExLlamaV3:
+    exllamav3/exllamav3_ext/quant/codebook.cuh
+    exllamav3/exllamav3_ext/quant/exl3_dq.cuh
+  Copyright (c) 2025 Turboderp
+  Licensed under the MIT License. The complete MIT text, including the
+  permission notice and warranty disclaimer, is kept verbatim in
+  LICENSES/ExLlamaV3-MIT.txt and is not modified by the Apache-2.0
+  licensing of the rest of this repository.
+  The upstream revision used for the original adaptation was not recorded.
+
+NVIDIA CUDA Toolkit, cuBLAS, cuBLASLt and CUB
+  Used at build and run time through their public headers and library
+  interfaces. No NVIDIA source file, header, binary, sample or object is
+  redistributed in this repository, so no NVIDIA redistribution obligation
+  is triggered. Those components remain governed by the NVIDIA Software
+  License Agreement for each user.
+
+Scope notes
+
+Model weights, private datasets, benchmark result artifacts, agent working
+state and machine-specific configuration are not distributed with this
+repository. The EXL3 routines derived from ExLlamaV3 are the only third-party
+source code incorporated in it.
+
+Product and project names mentioned in this repository are used only to
+describe origin, compatibility or the subject of a benchmark. They are
+trademarks of their respective owners, and nothing here grants any right to
+use them or implies sponsorship or endorsement.
