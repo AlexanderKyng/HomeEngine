@@ -658,7 +658,10 @@ struct OpenaiServer::Impl {
         std::int32_t pending_token = -1;  // >= 0 when the backend sampled this step on device
         training::TokenCapture pending_capture;  // the capture that came back with it
         {
-            std::lock_guard<std::mutex> lock(backend_mu);
+            // A batching backend serializes its own steps and needs several request
+            // threads inside a forward at once, so the process-wide lock is skipped there.
+            std::unique_lock<std::mutex> lock(backend_mu, std::defer_lock);
+            if (!cfg.backend->concurrent_forward()) lock.lock();
             const auto prefill_start = std::chrono::steady_clock::now();
             logits = cfg.backend->forward_last_logits(*guard.s, prompt_ids);
             gm.prefill_ms = std::chrono::duration<double, std::milli>(
@@ -766,7 +769,8 @@ struct OpenaiServer::Impl {
             }
             if (step + 1 >= sp.max_tokens) { finish = "length"; break; }
             {
-                std::lock_guard<std::mutex> lock(backend_mu);
+                std::unique_lock<std::mutex> lock(backend_mu, std::defer_lock);
+                if (!cfg.backend->concurrent_forward()) lock.lock();
                 // The next token is drawn on the device whenever the request's support is
                 // reproducible from a per-shard reduction, which also brings its log-prob
                 // and candidate list back without the vocabulary row.

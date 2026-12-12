@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace homeengine::runtime {
 
@@ -34,7 +35,20 @@ constexpr int kQsaK8V8MaxSelected = 2051;
 // K/V prefix kept in BF16 for exact short-context attention.
 inline constexpr int kPrefixBf16Cap = 256;
 
-constexpr int qsa_k8v8_prefix_rows(int past_len, int seq_len) noexcept {
+// The BF16 prefix split is a host-side per-row decision, so it is only usable when one
+// row is in flight. HOMEENGINE_QSA_K8V8_NO_PREFIX=1 turns it off entirely, which is what
+// a batched decode does: it attends to every position from the INT8 cache. That knob also
+// lets the single-sequence path be qualified with the same numerics.
+inline bool qsa_k8v8_prefix_disabled() noexcept {
+    static const bool disabled = [] {
+        const char* value = std::getenv("HOMEENGINE_QSA_K8V8_NO_PREFIX");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return disabled;
+}
+
+inline int qsa_k8v8_prefix_rows(int past_len, int seq_len) noexcept {
+    if (qsa_k8v8_prefix_disabled()) return 0;
     return past_len >= 0 && past_len < kPrefixBf16Cap && seq_len > 0
         ? (seq_len < kPrefixBf16Cap - past_len ? seq_len : kPrefixBf16Cap - past_len)
         : 0;

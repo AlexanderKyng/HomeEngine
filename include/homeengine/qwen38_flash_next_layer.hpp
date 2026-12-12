@@ -445,7 +445,9 @@ public:
                  void* const* layer_outputs_dev = nullptr,
                  Qwen38FlashNextLayer0Captures* layer0_captures = nullptr);
 
-    void advance_replayed_qsa_state(MultiLayerState& state, int delta = 1) const;
+    // `rows` limits the per-row cursor update to the rows the replayed step covered;
+    // 0 means every row, which is the single-sequence behaviour.
+    void advance_replayed_qsa_state(MultiLayerState& state, int delta = 1, int rows = 0) const;
 
     [[nodiscard]] const MultiLayerConfig& config() const noexcept { return config_; }
     [[nodiscard]] LayerKind layer_kind(int offset) const;

@@ -36,7 +36,8 @@ public:
                          int batch_size,
                          int seq_len,
                          cudaStream_t stream) = 0;
-    virtual void advance_replayed_state(int /*state_id*/, int /*delta*/) {}
+    // `rows` bounds the per-row cursor advance to the rows a step covered; 0 means all.
+    virtual void advance_replayed_state(int /*state_id*/, int /*delta*/, int /*rows*/) {}
     // Moves one sequence's persistent state between batch rows. Used to place a
     // prefilled sequence into a batch slot and to compact slots when one retires.
     virtual void copy_row(int /*dst_state*/, int /*dst_row*/, int /*src_state*/, int /*src_row*/,
@@ -92,7 +93,7 @@ public:
                  int seq_len,
                  LoopedSequenceState& state,
                  cudaStream_t stream);
-    void advance_replayed_state(LoopedSequenceState& state, int delta = 1);
+    void advance_replayed_state(LoopedSequenceState& state, int delta = 1, int rows = 0);
     // Row-level move/reset across the prelude, every core pass and the coda, so a whole
     // sequence can be placed into or cleared out of a batch slot.
     void copy_row(LoopedSequenceState& dst, int dst_row, const LoopedSequenceState& src,

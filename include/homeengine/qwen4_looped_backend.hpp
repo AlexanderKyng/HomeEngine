@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace homeengine::server {
 
@@ -45,8 +46,26 @@ struct Qwen4LoopedBackendConfig {
     // more captured candidates than this falls back to the host sampler rather than
     // silently truncating its logprob list.
     int capture_top_k = 8;
+    // Native multi-sequence execution: several independent sequences share one forward,
+    // each owning a batch row with its own context length, KV cursor and recurrent state.
+    // Off by default; the single-sequence path is unchanged when it is off.
+    bool multi_sequence = false;
+    // Batch rows (concurrent sequences) to provision. Every per-layer state slot is sized
+    // for this many rows at `max_context`, so this is what mostly bounds VRAM.
+    int multi_sequence_batch = 4;
 };
 
 [[nodiscard]] std::unique_ptr<IServingBackend> create_qwen4_looped_backend(Qwen4LoopedBackendConfig config);
+
+// Qualification-only accessors for the native multi-sequence path. They let a harness or a
+// benchmark compare a batch row's logits against the single-sequence path without widening
+// IServingBackend. All of them are no-ops on a single-sequence or foreign backend.
+[[nodiscard]] bool qwen4_multi_sequence_enabled(const IServingBackend& backend);
+[[nodiscard]] bool qwen4_multi_sequence_logits_enabled(const IServingBackend& backend);
+[[nodiscard]] int qwen4_multi_sequence_rows(const IServingBackend& backend);
+[[nodiscard]] int qwen4_multi_sequence_active(const IServingBackend& backend);
+[[nodiscard]] std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend,
+                                                                       int step, int row);
+[[nodiscard]] int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend);
 
 }  // namespace homeengine::server

@@ -75,6 +75,11 @@ void print_usage(std::ostream& out) {
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
         << "      --default-max-tokens N (max_tokens when the request omits it; default 512)\n"
         << "      --max-sessions N       concurrent sessions; sizes per-layer state pools (default 1)\n"
+        << "      --multi-sequence      Native multi-sequence execution: several independent\n"
+        << "                            sequences share one forward, each with its own context\n"
+        << "                            length, KV cursor and recurrent state (default off)\n"
+        << "      --multi-sequence-batch N  Batch rows to provision (default 4)\n"
+        << "                            Requires --no-ple: the PLE prelude is single-row today.\n"
         << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n"
         << "      --training-actor      Opt-in post-training actor mode: request-level\n"
         << "                            logprob/top-k capture, plus prompt and generated\n"
@@ -1603,6 +1608,9 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--prefill-chunk") q4.prefill_chunk = parse_int(next(), "--prefill-chunk");
         else if (arg == "--split-layer") q4.split_layer = parse_int(next(), "--split-layer");
         else if (arg == "--gpu-memory-limit-mib") q4.gpu_memory_limit_mib = static_cast<std::size_t>(parse_int(next(), "--gpu-memory-limit-mib"));
+        else if (arg == "--multi-sequence") q4.multi_sequence = true;
+        else if (arg == "--no-multi-sequence") q4.multi_sequence = false;
+        else if (arg == "--multi-sequence-batch") q4.multi_sequence_batch = parse_int(next(), "--multi-sequence-batch");
         else throw std::invalid_argument("unknown serve option: " + arg);
     }
     cfg.worker_threads = workers;
@@ -1630,6 +1638,8 @@ int run_serve(int argc, char** argv) {
         // The device sampler reserves this many candidates per decode step; a request
         // asking for more falls back to the host sampler.
         q4.capture_top_k = std::max(1, cfg.capture_top_logprobs);
+        if (q4.multi_sequence && q4.multi_sequence_batch < 1)
+            throw std::invalid_argument("--multi-sequence-batch must be at least 1");
         q4.model_id = model_id.empty()
             ? (adapter.empty() ? "Qwen4-35B-A3B" : "Qwen4-35B-A3B-looped")
             : model_id;

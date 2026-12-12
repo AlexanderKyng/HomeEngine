@@ -78,6 +78,11 @@ public:
     [[nodiscard]] virtual std::vector<std::int32_t> eos_token_ids() const = 0;
     [[nodiscard]] virtual int context_window() const = 0;
 
+    // True when the backend batches steps internally and therefore must see several
+    // request threads inside a call at once. The server then stops wrapping forwards in
+    // its process-wide lock; the backend serializes its own steps.
+    [[nodiscard]] virtual bool concurrent_forward() const { return false; }
+
     // Chat template: messages/tools are raw JSON values from the request.
     [[nodiscard]] virtual std::vector<std::int32_t> apply_chat_template(
         const json::Value& messages,

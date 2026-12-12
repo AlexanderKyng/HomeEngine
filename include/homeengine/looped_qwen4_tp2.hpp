@@ -81,13 +81,18 @@ public:
                  int batch_size,
                  int seq_len,
                  State& state);
+    // `input_already_replicated` skips the rank-0 -> rank-1 input broadcast when both
+    // ranks built the same input locally (a batched decode does: each rank reduces its
+    // own sharded embedding). The broadcast is capped at 32768 BF16 elements, so skipping
+    // it is also what lets a decode batch exceed four rows.
     void forward_rank(int rank,
                       const void* input_bf16,
                       void* output_bf16,
                       int batch_size,
                       int seq_len,
-                      State& state);
-    void advance_replayed_state(State& state, int delta = 1);
+                      State& state,
+                      bool input_already_replicated = false);
+    void advance_replayed_state(State& state, int delta = 1, int rows = 0);
     // Moves/clears one batch row's persistent state on both ranks.
     void copy_row(State& dst, int dst_row, const State& src, int src_row);
     void reset_row(State& state, int row);

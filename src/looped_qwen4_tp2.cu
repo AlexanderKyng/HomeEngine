@@ -579,7 +579,8 @@ void LoopedQwen4Tp2Executor::forward_rank(int rank,
                                           void* output_bf16,
                                           int batch_size,
                                           int seq_len,
-                                          State& state) {
+                                          State& state,
+                                          bool input_already_replicated) {
     Impl& impl = *impl_;
     if (rank < 0 || rank > 1) {
         throw std::invalid_argument("LoopedQwen4Tp2Executor::forward_rank: invalid rank");
@@ -589,27 +590,36 @@ void LoopedQwen4Tp2Executor::forward_rank(int rank,
     }
     const int m = batch_size * seq_len;
     const int elems = m * impl.ch.hc_hidden;
-    if (m > 4 || (impl.ch.hc_hidden % 128) != 0 || elems > 32768) {
-        throw std::invalid_argument("LoopedQwen4Tp2Executor::forward_rank requires m <= 4 and hc_hidden % 128 == 0");
+    const int max_elems = input_already_replicated ? impl.ch.hc_hidden * impl.cfg.max_tokens : 32768;
+    if ((impl.ch.hc_hidden % 128) != 0 || elems > max_elems || (!input_already_replicated && m > 4)) {
+        throw std::invalid_argument(
+            "LoopedQwen4Tp2Executor::forward_rank: input exceeds the replication path capacity");
     }
     cuda_check(cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]), "forward_rank setDevice");
     impl.ensure_io(batch_size, seq_len);
     cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
     if (rank == 0) {
         impl.last_out0 = output_bf16;
-        impl.cfg.nvlink_all_reduce->broadcast_from_rank0(
-            0, const_cast<void*>(input_bf16), elems, s);
+        if (!input_already_replicated) {
+            impl.cfg.nvlink_all_reduce->broadcast_from_rank0(
+                0, const_cast<void*>(input_bf16), elems, s);
+        }
         impl.exec[0]->forward(input_bf16, output_bf16, batch_size, seq_len, state.rank[0], s);
     } else {
         void* dst = (output_bf16 != nullptr) ? output_bf16 : impl.dev_out1;
-        impl.cfg.nvlink_all_reduce->broadcast_from_rank0(1, impl.dev_in1, elems, s);
-        impl.exec[1]->forward(impl.dev_in1, dst, batch_size, seq_len, state.rank[1], s);
+        const void* src = impl.dev_in1;
+        if (!input_already_replicated) {
+            impl.cfg.nvlink_all_reduce->broadcast_from_rank0(1, impl.dev_in1, elems, s);
+        } else {
+            src = input_bf16;
+        }
+        impl.exec[1]->forward(src, dst, batch_size, seq_len, state.rank[1], s);
     }
 }
 
-void LoopedQwen4Tp2Executor::advance_replayed_state(State& state, int delta) {
-    impl_->exec[0]->advance_replayed_state(state.rank[0], delta);
-    impl_->exec[1]->advance_replayed_state(state.rank[1], delta);
+void LoopedQwen4Tp2Executor::advance_replayed_state(State& state, int delta, int rows) {
+    impl_->exec[0]->advance_replayed_state(state.rank[0], delta, rows);
+    impl_->exec[1]->advance_replayed_state(state.rank[1], delta, rows);
 }
 
 void LoopedQwen4Tp2Executor::copy_row(State& dst, int dst_row, const State& src, int src_row) {

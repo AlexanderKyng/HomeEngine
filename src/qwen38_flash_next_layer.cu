@@ -3518,7 +3518,9 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
         seq_len <= 0 || seq_len > config_.effective_max_forward_seq_len()) {
         throw std::invalid_argument("forward: batch_size or seq_len exceeds Layer0Config bounds");
     }
-    if (state.batch_size != batch_size || !state.conv_state || !state.recurrent_state) {
+    // The state is allocated for a capacity; a forward may cover fewer rows, and the
+    // unused rows are simply not touched. Only exceeding the capacity is an error.
+    if (batch_size > state.batch_size || !state.conv_state || !state.recurrent_state) {
         throw std::invalid_argument("forward: GdnLayerState does not match batch_size or is unallocated");
     }
 
@@ -4722,7 +4724,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         throw std::invalid_argument("forward: batch_size or seq_len exceeds FullAttentionConfig bounds");
     }
     const bool native_k8v8 = qsa_kv_k8v8_enabled();
-    if (state.batch_size != batch_size || state.max_seq_len != config_.max_seq_len ||
+    if (batch_size > state.batch_size || state.max_seq_len != config_.max_seq_len ||
         (!native_k8v8 && (!state.k_cache || !state.v_cache)) ||
         (native_k8v8 && (!state.k8_cache || !state.k8_scales || !state.v8_cache || !state.v8_scales)) ||
         !state.indexer_k_cache) {
@@ -4933,6 +4935,20 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         const QsaK8V8PrefixBuffers prefix{
             qs.q_states.data(), qs.prefix_gate_states.data(),
             state.k_bf16_prefix.data(), state.v_bf16_prefix.data()};
+        // A per-row batch cannot split prefix/suffix by row on the host, so every row reads
+        // the INT8 cache instead. That is exactly what HOMEENGINE_QSA_K8V8_NO_PREFIX does on
+        // the single-sequence path, which keeps an A/B between the two attributable.
+        if (per_row) {
+            launch_qsa_k8v8_attention(
+                qs.q8.data_as<const std::int8_t>(), qs.q8_scales.data(),
+                qs.gate_states.data_as<const float>(), state.k8_cache.data_as<const std::int8_t>(),
+                state.k8_scales.data(), state.v8_cache.data_as<const std::int8_t>(),
+                state.v8_scales.data(), qs.selected_indices.data_as<const std::int32_t>(),
+                qs.selected_counts.data_as<const std::int32_t>(), nullptr, nullptr, nullptr,
+                qs.attn_out.data(), batch_size, seq_len, past_len, state.max_seq_len,
+                max_selected, 0, stream, d_past_ptr, nullptr, nullptr, nullptr, 0, nullptr,
+                nullptr, qs.k8v8_decode_partials.data_as<float>());
+        } else {
         launch_qsa_k8v8_attention_with_prefix(
             prefix,
             qs.q8.data_as<const std::int8_t>(), qs.q8_scales.data(), qs.gate_states.data_as<const float>(),
@@ -4945,6 +4961,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             config_.attn.head_dim, config_.layer_idx, stream, d_past_ptr,
             qs.k8v8_decode_partials.data_as<float>(), qs.qsa_tc_partial_f32.data(),
             qs.qsa_tc_partial_f32.byte_size());
+        }
     } else {
         launch_qsa_prep_qkv_rope_cache(
             qs.q_proj_out.data(),
@@ -5207,14 +5224,28 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
     }
     auto& d = dst.qsa;
     const auto& s = src.qsa;
-    if (d.batch_size != s.batch_size) {
-        throw std::invalid_argument("copy_layer_state_row: batch sizes differ");
-    }
-    if (!d.row_seq_len.empty() && !s.row_seq_len.empty()) {
-        d.row_seq_len[static_cast<std::size_t>(dst_row)] =
-            s.row_seq_len[static_cast<std::size_t>(src_row)];
+    // Capacities may differ (a prefilled sequence is copied out of the single-row prefill
+    // lane into a batch slot), so what has to match is the size of one row.
+    //
+    // The host length has to cross the copy as well, and the two sides do not agree on how
+    // they store it: a batch keeps one entry per row while the single-row lane keeps only
+    // `current_seq_len`. Reading a batch row's length out of an empty mirror would leave it
+    // at zero, and the layer would then plan the step for a sequence with no history while
+    // the per-row device cursor still holds the prefill length.
+    const int src_len = !s.row_seq_len.empty()
+                            ? s.row_seq_len[static_cast<std::size_t>(src_row)]
+                            : s.current_seq_len;
+    if (!d.row_seq_len.empty()) {
+        d.row_seq_len[static_cast<std::size_t>(dst_row)] = src_len;
         d.current_seq_len = *std::max_element(d.row_seq_len.begin(), d.row_seq_len.end());
+    } else {
+        d.current_seq_len = src_len;
     }
+    // The row brings its own device cursor and its own pooled indexer blocks, so the
+    // destination must not reseed either of them from a host past length of zero.
+    d.d_past_len_synced = s.d_past_len_synced;
+    d.pooled_blocks_count = s.pooled_blocks_count;
+    d.all_valid_history = s.all_valid_history;
     const cuda::DeviceTensor* sources[] = {&s.k_cache,       &s.v_cache,      &s.k8_cache,
                                            &s.k8_scales,     &s.v8_cache,     &s.v8_scales,
                                            &s.k_bf16_prefix, &s.v_bf16_prefix, &s.indexer_k_cache,
@@ -5227,8 +5258,12 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
                                      &d.valid_mask,    &d.d_past_len};
     for (std::size_t i = 0; i < std::size(sources); ++i) {
         if (!*sources[i] || !*targets[i]) continue;
-        copy_tensor_row(targets[i]->data(), sources[i]->data(), row_bytes_of(*sources[i]), dst_row,
-                        src_row, stream, "copy qsa state row");
+        const std::size_t row_bytes = row_bytes_of(*sources[i]);
+        if (row_bytes != row_bytes_of(*targets[i])) {
+            throw std::invalid_argument("copy_layer_state_row: row size mismatch");
+        }
+        copy_tensor_row(targets[i]->data(), sources[i]->data(), row_bytes, dst_row, src_row, stream,
+                        "copy qsa state row");
     }
 }
 
@@ -5245,7 +5280,15 @@ void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream)
     if (!q.row_seq_len.empty()) {
         q.row_seq_len[static_cast<std::size_t>(row)] = 0;
         q.current_seq_len = *std::max_element(q.row_seq_len.begin(), q.row_seq_len.end());
+    } else {
+        q.current_seq_len = 0;
     }
+    // A zeroed row has no history, so the host-side bookkeeping that describes the old one
+    // has to be dropped too: a stale pooled block count would skip the blocks the next
+    // occupant writes, and a stale "cursor already seeded" flag would decode from zero.
+    q.pooled_blocks_count = 0;
+    q.all_valid_history = true;
+    q.d_past_len_synced = false;
     cuda::DeviceTensor* targets[] = {&q.k_cache,       &q.v_cache,      &q.k8_cache,
                                      &q.k8_scales,     &q.v8_cache,     &q.v8_scales,
                                      &q.k_bf16_prefix, &q.v_bf16_prefix, &q.indexer_k_cache,
@@ -5497,7 +5540,7 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
         seq_len <= 0 || seq_len > config_.effective_max_forward_seq_len()) {
         throw std::invalid_argument("Qwen38FlashNextMultiLayer::forward: batch_size or seq_len exceeds bounds");
     }
-    if (state.batch_size != batch_size || state.layers.size() != impl_->layers.size()) {
+    if (batch_size > state.batch_size || state.layers.size() != impl_->layers.size()) {
         throw std::invalid_argument("Qwen38FlashNextMultiLayer::forward: MultiLayerState mismatch");
     }
 
@@ -5546,7 +5589,8 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
     }
 }
 
-void Qwen38FlashNextMultiLayer::advance_replayed_qsa_state(MultiLayerState& state, int delta) const {
+void Qwen38FlashNextMultiLayer::advance_replayed_qsa_state(MultiLayerState& state, int delta,
+                                                           int rows) const {
     if (delta <= 0) return;
     const int num_layers = static_cast<int>(impl_->layers.size());
     for (int i = 0; i < num_layers; ++i) {
@@ -5554,7 +5598,10 @@ void Qwen38FlashNextMultiLayer::advance_replayed_qsa_state(MultiLayerState& stat
         if (slot.kind == LayerKind::FullAttention) {
             auto& qsa = state.layers[static_cast<std::size_t>(i)].qsa;
             if (qsa.multi_sequence()) {
-                for (auto& len : qsa.row_seq_len) len += delta;
+                const int limit = rows > 0 ? std::min(rows, qsa.batch_size) : qsa.batch_size;
+                for (int row = 0; row < limit; ++row) {
+                    qsa.row_seq_len[static_cast<std::size_t>(row)] += delta;
+                }
                 qsa.current_seq_len = *std::max_element(qsa.row_seq_len.begin(), qsa.row_seq_len.end());
             } else {
                 qsa.current_seq_len += delta;
