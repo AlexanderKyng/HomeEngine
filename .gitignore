@@ -6,6 +6,9 @@
 /.investigate
 /AGENTS.md
 
+# Excluded third-party system-skill document: keep the local copy, never publish it
+/skills/system/run-workflow/SKILL.md
+
 # Personal editor and MCP client configuration
 /.vscode/
 /.homecode/
