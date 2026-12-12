@@ -1965,7 +1965,10 @@ private:
     std::map<int, std::array<cudaGraphExec_t, 2>> ms_graphs_;
     std::set<int> ms_warmed_;  // widths that ran one eager step before being captured
     // How long a step leader waits for the rest of the active rows to submit a token.
-    int ms_batch_window_us_ = 1500;
+    // Upper bound on how long a leader waits for a straggler to complete the batch. With
+    // the wakeup on submission this is only paid when a sequence really is late, so the
+    // window trades a little latency at low concurrency for a wider step.
+    int ms_batch_window_us_ = 500;
     mutable std::mutex ms_logits_mu_;
     std::vector<std::vector<std::vector<float>>> ms_step_logits_;
 
@@ -2054,6 +2057,10 @@ private:
         if (qs.slot < 0) return false;
         qs.step_ready = false;
         ms_pending_.push_back(PendingStep{&qs, tokens[0], request});
+        // Wake a leader that is sitting in the batching window: it waits for the window to
+        // end *or* for the batch to fill, and a predicate is only re-checked on a wakeup, so
+        // without this notify a leader would always burn the whole window.
+        ms_done_cv_.notify_all();
         if (!ms_stepping_) {
             ms_stepping_ = true;
             lk.unlock();
