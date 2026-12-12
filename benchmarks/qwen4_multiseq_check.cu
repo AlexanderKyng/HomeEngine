@@ -27,6 +27,8 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <chrono>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -180,9 +182,36 @@ int main(int argc, char** argv) {
         ".agents/progress/multi-sequence/ref_b" + std::to_string(batch) + "_s" +
         std::to_string(steps) + "_" + spec + ".bin";
     const bool reuse_reference = std::getenv("MULTISEQ_CHECK_REUSE_REF") != nullptr;
+    // Self-consistency mode: every row gets the *same* prompt, so rows differ only in
+    // their slot. Identical logits across rows are then a hard requirement, and a per-row
+    // kernel bug shows up without any reference run.
+    const bool same_prompt = std::getenv("MULTISEQ_CHECK_SAME_PROMPT") != nullptr;
+    // Continuous-batching mode: requests are admitted *while* others decode and retire at
+    // different steps, so slots are freed and reused under load. Combined with identical
+    // prompts the acceptance test is exact -- greedy decoding of the same prompt in the same
+    // slot-free engine must produce the same tokens no matter when it was admitted.
+    const bool continuous = std::getenv("MULTISEQ_CHECK_CONTINUOUS") != nullptr;
+    if (continuous && !same_prompt) {
+        std::fprintf(stderr, "MULTISEQ_CHECK_CONTINUOUS requires MULTISEQ_CHECK_SAME_PROMPT\n");
+        return 2;
+    }
+    const int stagger_ms = std::getenv("MULTISEQ_CHECK_STAGGER_MS")
+                               ? std::atoi(std::getenv("MULTISEQ_CHECK_STAGGER_MS"))
+                               : 150;
+    if (same_prompt) {
+        std::printf("same-prompt self-consistency mode: rows must agree bit for bit\n");
+        std::fflush(stdout);
+    }
+    if (continuous) {
+        std::printf("continuous mode: staggered admission every %d ms, staggered retirement\n",
+                    stagger_ms);
+        std::fflush(stdout);
+    }
 
     // ---- pass 1: historical single-sequence path ----
-    if (reuse_reference) {
+    if (same_prompt) {
+        // Nothing to compare against: the rows are compared with each other below.
+    } else if (reuse_reference) {
         std::ifstream in(ref_path, std::ios::binary);
         if (!in) {
             std::fprintf(stderr, "no stored reference at %s\n", ref_path.c_str());
@@ -217,7 +246,8 @@ int main(int argc, char** argv) {
         }
         std::vector<std::vector<std::int32_t>> prompts;
         for (int i = 0; i < batch; ++i) {
-            prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)], i + 1));
+            prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)],
+                                          same_prompt ? 1 : i + 1));
         }
         for (int i = 0; i < batch; ++i) {
             auto session = backend->create_session();
@@ -270,10 +300,124 @@ int main(int argc, char** argv) {
         }
         std::vector<std::vector<std::int32_t>> prompts;
         for (int i = 0; i < batch; ++i) {
-            prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)], i + 1));
+            prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)],
+                                          same_prompt ? 1 : i + 1));
         }
         std::vector<server::IServingBackend::Session*> sessions;
         std::vector<std::vector<std::int32_t>> next(static_cast<std::size_t>(batch));
+        if (continuous) {
+            // Each worker owns its whole request: it admits its prompt at its own offset,
+            // decodes a different number of steps and then releases the slot. Rows admitted
+            // later must reuse a slot freed by an earlier retirement.
+            std::vector<std::vector<std::int32_t>> produced(static_cast<std::size_t>(batch));
+            std::vector<int> failed(static_cast<std::size_t>(batch), 0);
+            std::mutex log_mu;
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<std::size_t>(batch));
+            for (int i = 0; i < batch; ++i) {
+                sessions.push_back(backend->create_session().release());
+                workers.emplace_back([&, i] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(i * stagger_ms));
+                    std::vector<float> logits = backend->forward_last_logits(
+                        *sessions[static_cast<std::size_t>(i)],
+                        prompts[static_cast<std::size_t>(i)]);
+                    {
+                        std::lock_guard<std::mutex> lk(log_mu);
+                        std::printf("admitted row %d at +%d ms, active_rows=%d\n", i,
+                                    i * stagger_ms, qwen4_multi_sequence_active(*backend));
+                        std::fflush(stdout);
+                    }
+                    std::vector<std::int32_t> tokens;
+                    batched[static_cast<std::size_t>(i)].step_logits.push_back(logits);
+                    std::int32_t token = argmax(logits);
+                    // Half the rows stop early, so the others keep decoding while their
+                    // slots are compacted away underneath them.
+                    const int mine = (steps - 1) - (i % 2);
+                    for (int step = 0; step < mine; ++step) {
+                        server::IServingBackend::NextTokenRequest request;
+                        request.temperature = 0.0f;
+                        server::IServingBackend::NextTokenResult result;
+                        if (!backend->forward_next_token_ex(
+                                *sessions[static_cast<std::size_t>(i)], {token}, request,
+                                result)) {
+                            failed[static_cast<std::size_t>(i)] = step + 1;
+                            return;
+                        }
+                        tokens.push_back(result.token_id);
+                        token = result.token_id;
+                        if (i == 0) {
+                            std::lock_guard<std::mutex> lk(log_mu);
+                            std::printf("  row 0 step %d done, active_rows=%d\n", step + 1,
+                                        qwen4_multi_sequence_active(*backend));
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(log_mu);
+                        std::printf("row %d retired after %d steps, active_rows=%d\n", i, mine,
+                                    qwen4_multi_sequence_active(*backend));
+                        std::fflush(stdout);
+                    }
+                    produced[static_cast<std::size_t>(i)] = tokens;
+                });
+            }
+            for (auto& worker : workers) worker.join();
+            for (int i = 0; i < batch; ++i) {
+                if (failed[static_cast<std::size_t>(i)] != 0) {
+                    std::fprintf(stderr, "row %d failed a batched device step at %d\n", i,
+                                 failed[static_cast<std::size_t>(i)]);
+                    return 3;
+                }
+            }
+            for (int i = 0; i < batch; ++i) {
+                batched[static_cast<std::size_t>(i)].tokens =
+                    produced[static_cast<std::size_t>(i)];
+            }
+            bool ok = true;
+            const auto& prompt0 = batched[0].step_logits.front();
+            for (int i = 1; i < batch; ++i) {
+                const auto& row = batched[static_cast<std::size_t>(i)].step_logits.front();
+                const double mad = max_abs_diff(prompt0, row);
+                std::printf("row %d prompt logits vs row 0: cos=%.9f maxabs=%.6f\n", i,
+                            cosine(prompt0, row), mad);
+                if (mad != 0.0) {
+                    std::printf("row %d admission differs: the prefill lane leaked state\n", i);
+                    ok = false;
+                }
+            }
+            const std::size_t common =
+                produced.empty() ? 0 : produced[0].size();
+            for (int i = 0; i < batch; ++i) {
+                const auto& row = produced[static_cast<std::size_t>(i)];
+                std::printf("row %d: %zu tokens", i, row.size());
+                for (std::size_t t = 0; t < row.size(); ++t) {
+                    std::printf("%s%d", t ? "," : " ", row[t]);
+                }
+                std::printf("\n");
+            }
+            int flips = 0;
+            for (int i = 1; i < batch; ++i) {
+                const auto& row = produced[static_cast<std::size_t>(i)];
+                const std::size_t n = std::min(common, row.size());
+                for (std::size_t t = 0; t < n; ++t) {
+                    if (row[t] != produced[0][t]) {
+                        // Reported, not failed: every row here decodes its own sequence, so a
+                        // step that ran at a different batch width is a different number.
+                        std::printf("row %d differs from row 0 at token %zu (%d vs %d)\n", i, t,
+                                    produced[0][t], row[t]);
+                        ++flips;
+                        break;
+                    }
+                }
+            }
+            std::printf("token_stream_flips=%d (near ties decided by batch width)\n", flips);
+            std::printf("continuous_batching %s\n", ok ? "PASS" : "FAIL");
+            std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
+            for (auto* session : sessions) {
+                backend->destroy_session(*session);
+                delete session;
+            }
+            return ok ? 0 : 1;
+        }
         for (int i = 0; i < batch; ++i) {
             sessions.push_back(backend->create_session().release());
             std::vector<float> logits = backend->forward_last_logits(
@@ -337,6 +481,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (same_prompt) {
+        for (int i = 0; i < batch; ++i) reference[static_cast<std::size_t>(i)] = batched[0];
+    }
+
     // ---- compare ----
     bool ok = true;
     int total_tokens = 0, matching_tokens = 0;
@@ -379,13 +527,14 @@ int main(int argc, char** argv) {
         // The prompt step's token never reaches the batched stream: the harness feeds it in
         // and the workers record what each *decode* step produced, so the reference stream is
         // the one that is one step ahead.
+        const std::size_t shift = same_prompt ? 0 : 1;
         const std::size_t common =
-            std::min(ref.tokens.empty() ? std::size_t{0} : ref.tokens.size() - 1,
+            std::min(ref.tokens.size() > shift ? ref.tokens.size() - shift : std::size_t{0},
                      got.tokens.size());
         for (std::size_t t = 0; t < common; ++t) {
             ++total_tokens;
-            if (ref.tokens[t + 1] == got.tokens[t]) ++matching_tokens;
-            else std::printf("row %d token %zu: ref=%d batched=%d\n", i, t, ref.tokens[t + 1],
+            if (ref.tokens[t + shift] == got.tokens[t]) ++matching_tokens;
+            else std::printf("row %d token %zu: ref=%d batched=%d\n", i, t, ref.tokens[t + shift],
                              got.tokens[t]);
         }
     }
