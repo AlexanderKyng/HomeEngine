@@ -67,4 +67,6 @@ __pycache__/
 *.log
 *.ids
 /benchmarks/results/
+/benchmarks/**/results/
 /benchmarks/terminal-bench/
+*.ncu-rep
