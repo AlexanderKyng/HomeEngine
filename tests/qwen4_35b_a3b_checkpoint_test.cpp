@@ -2,8 +2,7 @@
 // native looped runtime: family, dimensions, HC/PLE/indexer fields, layer pattern,
 // and weight format. Reads only config.json + safetensors headers (no weight IO).
 //
-// Checkpoint dir: --dir PATH or HOMEENGINE_QWEN4_MODEL_DIR, default
-// local/path
+// Checkpoint dir: --dir PATH or HOMEENGINE_QWEN4_MODEL_DIR.
 
 #include "homeengine/qwen38_checkpoint.hpp"
 
@@ -26,11 +25,15 @@ void require(bool cond, const std::string& msg) {
 
 int main(int argc, char** argv) {
     try {
-        std::string dir = "local/path";
+        std::string dir;
         if (const char* env = std::getenv("HOMEENGINE_QWEN4_MODEL_DIR")) dir = env;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--dir" && i + 1 < argc) dir = argv[++i];
+        }
+        if (dir.empty()) {
+            std::cout << "qwen4_35b_a3b_checkpoint_test: skipped (pass --dir or set HOMEENGINE_QWEN4_MODEL_DIR)\n";
+            return 0;
         }
         const auto report = probe_qwen38_checkpoint(dir);
         require(report.status == Qwen38CheckpointStatus::Ready,

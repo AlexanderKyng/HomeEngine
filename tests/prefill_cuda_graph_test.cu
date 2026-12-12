@@ -308,7 +308,7 @@ std::vector<std::int32_t> make_prompt(const std::vector<std::int32_t>& seed, int
 
 int main(int argc, char** argv) {
     try {
-        std::filesystem::path checkpoint = "local/path";
+        std::filesystem::path checkpoint;
         bool sanitizer_fast = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -319,6 +319,10 @@ int main(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("unknown argument: " + arg);
             }
+        }
+        if (checkpoint.empty()) {
+            std::cout << "prefill_cuda_graph_test: skipped (pass --checkpoint or set HOMEENGINE_EXL3_MODEL_DIR)\n";
+            return 0;
         }
 
         const auto info = runtime::inspect_qwen38_checkpoint(checkpoint);

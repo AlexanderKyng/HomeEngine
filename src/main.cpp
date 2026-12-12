@@ -5,6 +5,7 @@
 #include "homeengine/mock_backend.hpp"
 #include "homeengine/openai_server.hpp"
 #include "homeengine/qwen4_looped_backend.hpp"
+#include "homeengine/training_actor.hpp"
 
 #include <cuda_runtime.h>
 
@@ -74,7 +75,18 @@ void print_usage(std::ostream& out) {
         << "      --max-context N --prefill-chunk N --metrics-log PATH.jsonl --workers N\n"
         << "      --default-max-tokens N (max_tokens when the request omits it; default 512)\n"
         << "      --max-sessions N       concurrent sessions; sizes per-layer state pools (default 1)\n"
-        << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n";
+        << "      --multi-sequence      Native multi-sequence execution: several independent\n"
+        << "                            sequences share one forward, each with its own context\n"
+        << "                            length, KV cursor and recurrent state (default off)\n"
+        << "      --multi-sequence-batch N  Batch rows to provision (default 4)\n"
+        << "                            Requires --no-ple: the PLE prelude is single-row today.\n"
+        << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n"
+        << "      --training-actor      Opt-in post-training actor mode: request-level\n"
+        << "                            logprob/top-k capture, plus prompt and generated\n"
+        << "                            token IDs in the chat response. Also enabled by\n"
+        << "                            HOMEENGINE_TRAINING_ACTOR=1.\n"
+        << "      --capture-top-logprobs N  Captured candidates when a logprobs request\n"
+        << "                            omits top_logprobs (default 8, max 64)\n";
 }
 
 void print_generate_usage(std::ostream& out) {
@@ -1561,6 +1573,10 @@ int run_serve(int argc, char** argv) {
     int workers = 8;
     bool no_thinking = false;
     std::string reasoning_effort;
+    // Post-training actor mode is opt-in and off by default, so `serve` keeps its
+    // current behaviour, request shapes and response bodies unless it is asked for.
+    bool training_actor = homeengine::training::capture_enabled_by_env();
+    int capture_top_logprobs = 8;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&]() -> std::string {
@@ -1577,6 +1593,9 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--max-sessions") q4.max_sessions = parse_int(next(), "--max-sessions");
         else if (arg == "--no-thinking") no_thinking = true;
         else if (arg == "--reasoning-effort") reasoning_effort = next();
+        else if (arg == "--training-actor") training_actor = true;
+        else if (arg == "--no-training-actor") training_actor = false;
+        else if (arg == "--capture-top-logprobs") capture_top_logprobs = parse_int(next(), "--capture-top-logprobs");
         else if (arg == "--checkpoint") checkpoint = next();
         else if (arg == "--adapter") adapter = next();
         else if (arg == "--adapter-json") adapter_json = next();
@@ -1589,11 +1608,19 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--prefill-chunk") q4.prefill_chunk = parse_int(next(), "--prefill-chunk");
         else if (arg == "--split-layer") q4.split_layer = parse_int(next(), "--split-layer");
         else if (arg == "--gpu-memory-limit-mib") q4.gpu_memory_limit_mib = static_cast<std::size_t>(parse_int(next(), "--gpu-memory-limit-mib"));
+        else if (arg == "--multi-sequence") q4.multi_sequence = true;
+        else if (arg == "--no-multi-sequence") q4.multi_sequence = false;
+        else if (arg == "--multi-sequence-batch") q4.multi_sequence_batch = parse_int(next(), "--multi-sequence-batch");
         else throw std::invalid_argument("unknown serve option: " + arg);
     }
     cfg.worker_threads = workers;
     cfg.enable_thinking_default = !no_thinking;
     cfg.reasoning_effort_default = reasoning_effort;
+    cfg.training_actor = training_actor;
+    if (capture_top_logprobs < 0 || capture_top_logprobs > homeengine::training::CaptureOptions::kMaxTopLogprobs)
+        throw std::invalid_argument("--capture-top-logprobs must be within 0.." +
+                                    std::to_string(homeengine::training::CaptureOptions::kMaxTopLogprobs));
+    cfg.capture_top_logprobs = capture_top_logprobs;
 
     if (backend == "mock") {
         mock.model_id = model_id.empty() ? "homeengine-mock" : model_id;
@@ -1608,6 +1635,11 @@ int run_serve(int argc, char** argv) {
         q4.adapter_path = adapter;
         q4.adapter_json = adapter_json;
         q4.tokenizer_dir = tokenizer;
+        // The device sampler reserves this many candidates per decode step; a request
+        // asking for more falls back to the host sampler.
+        q4.capture_top_k = std::max(1, cfg.capture_top_logprobs);
+        if (q4.multi_sequence && q4.multi_sequence_batch < 1)
+            throw std::invalid_argument("--multi-sequence-batch must be at least 1");
         q4.model_id = model_id.empty()
             ? (adapter.empty() ? "Qwen4-35B-A3B" : "Qwen4-35B-A3B-looped")
             : model_id;
@@ -1636,6 +1668,9 @@ int run_serve(int argc, char** argv) {
               << " listening on 0.0.0.0:" << port
               << " (OpenAI-compatible: GET /v1/models, GET /healthz, POST /v1/chat/completions)"
               << std::endl;
+    if (training_actor)
+        std::cout << "homeengine serve: training-actor mode enabled (logprobs capture, top_logprobs="
+                  << capture_top_logprobs << ")" << std::endl;
     // block until SIGINT/SIGTERM
     sigset_t set;
     sigemptyset(&set);

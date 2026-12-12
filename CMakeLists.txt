@@ -128,12 +128,33 @@ target_include_directories(qwen4_decode_check PRIVATE include)
 target_link_libraries(qwen4_decode_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_decode_check PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(qwen4_multiseq_check
+    benchmarks/qwen4_multiseq_check.cu
+)
+target_include_directories(qwen4_multiseq_check PRIVATE include)
+target_link_libraries(qwen4_multiseq_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_multiseq_check PROPERTIES CUDA_ARCHITECTURES 86)
+
+add_executable(qwen4_multiseq_bench
+    benchmarks/qwen4_multiseq_bench.cu
+)
+target_include_directories(qwen4_multiseq_bench PRIVATE include)
+target_link_libraries(qwen4_multiseq_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_multiseq_bench PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(qwen4_readout_ab
     benchmarks/qwen4_readout_ab.cu
 )
 target_include_directories(qwen4_readout_ab PRIVATE include)
 target_link_libraries(qwen4_readout_ab PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_readout_ab PROPERTIES CUDA_ARCHITECTURES 86)
+
+add_executable(qwen4_sampler_ab
+    benchmarks/qwen4_sampler_ab.cu
+)
+target_include_directories(qwen4_sampler_ab PRIVATE include)
+target_link_libraries(qwen4_sampler_ab PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_sampler_ab PROPERTIES CUDA_ARCHITECTURES 86)
 
 add_executable(nvlink_allreduce_bench
     benchmarks/nvlink_allreduce_bench.cu
@@ -231,6 +252,9 @@ add_library(homeengine_runtime STATIC
     src/looped_qwen4_runtime.cu
     src/json.cpp
     src/openai_server.cpp
+    src/training_actor.cpp
+    src/lora_adapter.cpp
+    src/lora_apply.cu
     src/mock_backend.cpp
     src/chat_worker.cpp
     src/gpu_readout_sampler.cu
@@ -903,10 +927,30 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(lora_test
+        tests/lora_test.cu
+        src/lora_adapter.cpp
+        src/lora_apply.cu
+        src/ops.cu
+        src/tensor.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+        src/safetensors.cpp
+        src/json.cpp
+    )
+    target_include_directories(lora_test PRIVATE include)
+    target_link_libraries(lora_test PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    add_test(NAME lora_adapter_and_apply COMMAND lora_test)
+    set_tests_properties(lora_adapter_and_apply PROPERTIES
+        PASS_REGULAR_EXPRESSION "LORA_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(openai_server_test
         tests/openai_server_test.cpp
         src/json.cpp
         src/openai_server.cpp
+        src/training_actor.cpp
         src/mock_backend.cpp
         src/chat_worker.cpp
     )

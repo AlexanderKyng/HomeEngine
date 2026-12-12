@@ -31,6 +31,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -62,6 +63,145 @@ bool gpu_readout_enabled() {
     const char* raw = std::getenv("HOMEENGINE_GPU_READOUT");
     if (raw == nullptr || *raw == '\0') return true;
     return std::string_view(raw) != "0";
+}
+
+// Ceiling on the candidate width the device sampler reserves; it matches the widest
+// capture a request may ask for.
+constexpr int kMaxCapturedCandidates = 64;
+
+// Turns both ranks' sampler output into one token and the log-probability the actor
+// contract asks for. `log_z` is the normaliser of the *retained* support, which is the
+// whole row when no top-k is requested and the kept candidates otherwise -- exactly the
+// set the host sampler renormalises over.
+struct ResolvedSample {
+    std::int32_t token_id = -1;
+    double log_z = 0.0;
+    int kept = 0;
+    cuda::GpuReadoutCandidate candidates[2 * kMaxCapturedCandidates];
+};
+
+// `row` selects one logits row of a multi-row sampler; the single-sequence path is row 0.
+bool resolve_sample(const cuda::GpuSampler& rank0,
+                    const cuda::GpuSampler& rank1,
+                    const IServingBackend::NextTokenRequest& req,
+                    std::uint64_t draw_nonce,
+                    IServingBackend::NextTokenResult& out,
+                    int row = 0) {
+    const int width = rank0.max_top_k();
+    if (rank1.max_top_k() != width) return false;
+    if (row < 0 || row >= rank0.max_rows() || row >= rank1.max_rows()) return false;
+    const auto& info0 = rank0.host_sample_info(row);
+    const auto& info1 = rank1.host_sample_info(row);
+    const auto stats = cuda::merge_row_stats(&info0.stats, &info1.stats);
+    if (!(stats.sum_exp > 0.0f)) return false;
+    const double row_log_z =
+        static_cast<double>(stats.max_score) + std::log(static_cast<double>(stats.sum_exp));
+
+    ResolvedSample resolved;
+    for (int rank = 0; rank < 2; ++rank) {
+        const cuda::GpuSampler& sampler = rank == 0 ? rank0 : rank1;
+        for (int i = 0; i < width; ++i) {
+            const auto& item = sampler.host_result(row)[i];
+            if (item.token_id < 0) continue;
+            resolved.candidates[resolved.kept++] = item;
+        }
+    }
+    std::stable_sort(resolved.candidates, resolved.candidates + resolved.kept,
+                     [](const cuda::GpuReadoutCandidate& a, const cuda::GpuReadoutCandidate& b) {
+                         if (a.value != b.value) return a.value > b.value;
+                         return a.token_id < b.token_id;
+                     });
+
+    // Greedy is a point mass: the merged whole-row draw is the argmax, and neither the
+    // support nor the normaliser changes that.
+    const bool greedy = req.temperature <= 0.0f;
+    if (greedy) {
+        std::int32_t token = resolved.kept > 0 ? resolved.candidates[0].token_id : -1;
+        if (info0.drawn_score > info1.drawn_score) token = info0.drawn_id;
+        else if (info1.drawn_score > info0.drawn_score) token = info1.drawn_id;
+        else token = std::min(info0.drawn_id, info1.drawn_id);
+        if (token < 0) return false;
+        out.token_id = token;
+        out.processed_logprob = 0.0f;
+        out.top.clear();
+        if (req.capture_top_k > 0) out.top.push_back({token, 0.0f});
+        return true;
+    }
+
+    const int keep = req.top_k > 0 ? std::min(req.top_k, resolved.kept) : resolved.kept;
+    if (keep <= 0) return false;
+    // Truncated support logs a normaliser over the kept candidates; an untruncated one
+    // uses the whole-row reduction the device already produced.
+    double log_z = row_log_z;
+    if (req.top_k > 0) {
+        const double peak = static_cast<double>(resolved.candidates[0].value) /
+                            static_cast<double>(req.temperature);
+        double sum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            sum += std::exp(static_cast<double>(resolved.candidates[i].value) /
+                                static_cast<double>(req.temperature) -
+                            peak);
+        }
+        log_z = peak + std::log(sum);
+    }
+    resolved.log_z = log_z;
+
+    std::int32_t token = -1;
+    if (req.top_k > 0) {
+        // The retained support is the top-k, so the draw has to walk that set rather
+        // than the whole row.
+        cuda::GpuSamplerParams params{};
+        params.temperature = req.temperature;
+        params.top_k = req.top_k;
+        params.top_p = 1.0f;
+        params.mode = cuda::kGpuSamplerStochastic;
+        std::uint64_t rng = draw_nonce | 1u;
+        token = cuda::sample_from_candidates(resolved.candidates, resolved.kept, nullptr, 0, params,
+                                             rng);
+    } else {
+        // Full support: the device draw over the perturbed row already is a categorical
+        // sample of softmax(logits / T), so both ranks merge with one comparison.
+        if (info0.drawn_score > info1.drawn_score) token = info0.drawn_id;
+        else if (info1.drawn_score > info0.drawn_score) token = info1.drawn_id;
+        else token = std::min(info0.drawn_id, info1.drawn_id);
+    }
+    if (token < 0) return false;
+
+    out.token_id = token;
+    out.top.clear();
+    const float inv_temperature = 1.0f / req.temperature;
+    if (req.capture_top_k > 0) {
+        const int count = std::min(req.capture_top_k, resolved.kept);
+        out.top.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            out.top.push_back({resolved.candidates[i].token_id,
+                               static_cast<float>(
+                                   static_cast<double>(resolved.candidates[i].value) * inv_temperature -
+                                   log_z)});
+        }
+    }
+    if (req.capture_logprob) {
+        // The drawn token sits outside the candidate list whenever the whole row is in
+        // the support, and its own logit travelled back with the draw.
+        double logit = 0.0;
+        bool found = false;
+        if (req.top_k <= 0) {
+            logit = static_cast<double>(token == info0.drawn_id ? info0.drawn_logit
+                                                                : info1.drawn_logit);
+            found = true;
+        } else {
+            for (int i = 0; i < resolved.kept; ++i) {
+                if (resolved.candidates[i].token_id == token) {
+                    logit = static_cast<double>(resolved.candidates[i].value);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return false;
+        out.processed_logprob = static_cast<float>(logit * inv_temperature - log_z);
+    }
+    return true;
 }
 
 std::string b64_encode(std::string_view in) {
@@ -998,13 +1138,13 @@ public:
         if (pre_uploaded_state_id_ == state_id) pre_uploaded_state_id_ = -1;
     }
 
-    void advance_replayed_state(int state_id, int delta) override {
+    void advance_replayed_state(int state_id, int delta, int rows) override {
         if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
             return;
         }
         auto& st = *states_[static_cast<std::size_t>(state_id)];
-        layer0_->advance_replayed_state(st.s0, delta);
-        rest_->advance_replayed_state(st.s1, delta);
+        layer0_->advance_replayed_state(st.s0, delta, rows);
+        rest_->advance_replayed_state(st.s1, delta, rows);
     }
 
     [[nodiscard]] std::size_t state_bytes(int state_id) const override {
@@ -1138,13 +1278,13 @@ public:
         rest_->reset_state(st.s1, stream);
     }
 
-    void advance_replayed_state(int state_id, int delta) override {
+    void advance_replayed_state(int state_id, int delta, int rows) override {
         if (delta <= 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)]) {
             return;
         }
         auto& st = *states_[static_cast<std::size_t>(state_id)];
-        layer0_->advance_replayed_state(st.s0, delta);
-        rest_->advance_replayed_state(st.s1, delta);
+        layer0_->advance_replayed_state(st.s0, delta, rows);
+        rest_->advance_replayed_state(st.s1, delta, rows);
     }
 
     [[nodiscard]] std::size_t state_bytes(int state_id) const override {
@@ -1251,6 +1391,16 @@ public:
         const int hc_dim = hidden * hc;
         const int hc_lowrank = info.hc_lowrank;
         const int max_m = cfg_.prefill_chunk;
+        multi_sequence_ = cfg_.multi_sequence;
+        rows_ = multi_sequence_ ? std::max(1, cfg_.multi_sequence_batch) : 1;
+        if (multi_sequence_ && cfg_.enable_ple && info.has_ple) {
+            // The Engram/PLE prelude is single-row today: its conv state, n-gram history and
+            // gate kernels carry no batch index, so batching it needs its own change. Refuse
+            // rather than silently compute a different model than the single-sequence path.
+            throw std::invalid_argument(
+                "qwen4_looped_backend: --multi-sequence requires --no-ple for now (PLE is single-row)");
+        }
+        const int head_rows = rows_;
         if (vocab_ <= 0 || (vocab_ % 256) != 0) {
             throw std::runtime_error("qwen4_looped_backend: vocab_size must be positive and divisible by 256 for TP=2");
         }
@@ -1284,6 +1434,8 @@ public:
             static_cast<std::size_t>(std::max(1, embed_count_1)) * hidden * 2,  // embedding shard 1
             static_cast<std::size_t>(max_m) * sizeof(std::int32_t),             // token ids rank 1
             static_cast<std::size_t>(max_m) * hidden * 2,                       // embed out rank 1
+            static_cast<std::size_t>(multi_sequence_ ? max_m : 1) *
+                static_cast<std::size_t>(hc_dim) * 2,                           // hyper in rank 1
         };
         pool1_.emplace(cfg_.devices[1], caps1);
         auto& pool1 = *pool1_;
@@ -1338,6 +1490,12 @@ public:
         cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice rank 1 io");
         token_ids_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::I32, {max_m});
         embed_out_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::BF16, {max_m, hidden});
+        if (multi_sequence_) {
+            // The batched decode builds the hyper input on both ranks from the reduced
+            // embedding, so rank 1 needs its own buffer instead of receiving a broadcast.
+            hyper_in_1_ = cuda::DeviceTensor::allocate(pool1, safetensors::DType::BF16,
+                                                       {max_m, hc_dim});
+        }
         cuda_check(cudaSetDevice(cfg_.devices[0]), "restoreDevice rank 0");
 
         store_->validate_tensor(lm + "hyper_connection_mixer.hc_norm.weight", safetensors::DType::F16,
@@ -1354,22 +1512,23 @@ public:
             hr.vocab_count = (rank == 0) ? half_vocab : (vocab_ - half_vocab);
             cuda_check(cudaSetDevice(hr.device), "setDevice head rank");
             const std::size_t v_local = static_cast<std::size_t>(hr.vocab_count);
+            const std::size_t cap_rows = static_cast<std::size_t>(head_rows);
             std::vector<std::size_t> head_caps{
                 static_cast<std::size_t>(hc_dim) * 2,                      // hc_norm
                 static_cast<std::size_t>(hc_lowrank) * hc_dim * 2,         // final down
                 static_cast<std::size_t>(hc_dim) * hc_lowrank * 2,         // final up
-                static_cast<std::size_t>(hc_dim) * 2,                      // final normed (m=1)
-                static_cast<std::size_t>(hc_dim) * 2,                      // proj_in (f16, m=1)
-                static_cast<std::size_t>(hc_lowrank) * 2,                  // final down out (f16, m=1)
-                static_cast<std::size_t>(hc_lowrank) * 2,                  // final down act (bf16, m=1)
-                static_cast<std::size_t>(hc_dim) * 2,                      // final up out (f16, m=1)
-                static_cast<std::size_t>(hc_dim) * 2,                      // final up out (bf16, m=1)
-                static_cast<std::size_t>(hidden) * 2,                      // collapsed (m=1)
-                v_local * 2,                                               // logits bf16 (m=1)
-                static_cast<std::size_t>(hidden) * 2,                      // head hadamard (m=1)
-                static_cast<std::size_t>(hidden),                          // head act i8 (m=1)
-                sizeof(float),                                             // head act scales (m=1)
-                v_local * sizeof(std::int32_t),                            // head accum (m=1)
+                cap_rows * static_cast<std::size_t>(hc_dim) * 2,                 // final normed
+                cap_rows * static_cast<std::size_t>(hc_dim) * 2,                 // proj_in (f16)
+                cap_rows * static_cast<std::size_t>(hc_lowrank) * 2,             // final down out (f16)
+                cap_rows * static_cast<std::size_t>(hc_lowrank) * 2,             // final down act (bf16)
+                cap_rows * static_cast<std::size_t>(hc_dim) * 2,                 // final up out (f16)
+                cap_rows * static_cast<std::size_t>(hc_dim) * 2,                 // final up out (bf16)
+                cap_rows * static_cast<std::size_t>(hidden) * 2,                 // collapsed
+                cap_rows * v_local * 2,                                          // logits bf16
+                cap_rows * static_cast<std::size_t>(hidden) * 2,                 // head hadamard
+                cap_rows * static_cast<std::size_t>(hidden),                     // head act i8
+                cap_rows * sizeof(float),                                        // head act scales
+                cap_rows * v_local * sizeof(std::int32_t),                       // head accum
                 32ull * mib,                                               // w8a8 workspace
                 v_local * hidden,                                          // lm_head prepared i8
                 v_local * sizeof(float),                                   // lm_head scales
@@ -1425,23 +1584,30 @@ public:
             hr.lm_head = runtime::load_exl3_projection_sliced(
                 *store_, "lm_head", hidden, vocab_, hr.vocab_offset, hr.vocab_count, hp);
 
-            hr.final_normed = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hc_dim});
-            hr.proj_in = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {1, hc_dim});
-            hr.down_out = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {1, hc_lowrank});
-            hr.down_act = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hc_lowrank});
-            hr.up_out_f16 = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {1, hc_dim});
-            hr.up_out = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hc_dim});
-            hr.collapsed = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hidden});
-            hr.logits = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hr.vocab_count});
-            hr.head_had = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {1, hidden});
-            hr.head_act_i8 = cuda::DeviceTensor::allocate(hp, safetensors::DType::I8, {1, hidden});
-            hr.head_scales = cuda::DeviceTensor::allocate(hp, safetensors::DType::F32, {1});
-            hr.head_accum = cuda::DeviceTensor::allocate(hp, safetensors::DType::I32, {1, hr.vocab_count});
+            hr.final_normed = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {head_rows, hc_dim});
+            hr.proj_in = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {head_rows, hc_dim});
+            hr.down_out = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {head_rows, hc_lowrank});
+            hr.down_act = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {head_rows, hc_lowrank});
+            hr.up_out_f16 = cuda::DeviceTensor::allocate(hp, safetensors::DType::F16, {head_rows, hc_dim});
+            hr.up_out = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {head_rows, hc_dim});
+            hr.collapsed = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {head_rows, hidden});
+            hr.logits = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {head_rows, hr.vocab_count});
+            hr.head_had = cuda::DeviceTensor::allocate(hp, safetensors::DType::BF16, {head_rows, hidden});
+            hr.head_act_i8 = cuda::DeviceTensor::allocate(hp, safetensors::DType::I8, {head_rows, hidden});
+            hr.head_scales = cuda::DeviceTensor::allocate(hp, safetensors::DType::F32, {head_rows});
+            hr.head_accum = cuda::DeviceTensor::allocate(hp, safetensors::DType::I32, {head_rows, hr.vocab_count});
             hr.head_ws = cuda::DeviceTensor::allocate(hp, safetensors::DType::U8, {32ull * mib});
             hr.gemm = std::make_unique<cuda::CublasBf16Gemm>(hr.device, 32ull * mib);
             hr.head_gemm = std::make_unique<cuda::W8A8Gemm>(hr.head_ws.lease());
             if (gpu_readout_enabled_) {
-                hr.sampler = std::make_unique<cuda::GpuSampler>(hr.device, hr.vocab_count, hr.vocab_offset);
+                // The candidate width is fixed at construction because the launch shapes
+                // are baked into the decode graph; a wider capture request falls back to
+                // the host sampler instead of being silently truncated.
+                hr.sampler = std::make_unique<cuda::GpuSampler>(
+                    hr.device, hr.vocab_count, hr.vocab_offset,
+                    cuda::GpuSamplerConfig{
+                        std::clamp(cfg_.capture_top_k, 1, kMaxCapturedCandidates), true,
+                        head_rows});
             }
         }
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice rank 0");
@@ -1464,10 +1630,12 @@ public:
         base.precision_mode = runtime::LayerPrecisionMode::Exl3;
         base.enable_exl3_w8a8_dense = true;
         base.gpu_memory_limit_bytes = cfg_.gpu_memory_limit_mib * mib;
-        base.max_batch_size = 1;
+        base.max_batch_size = rows_;
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
-        const int max_sessions = std::max(1, cfg_.max_sessions);
+        // Multi-sequence keeps exactly two state sets: the shared batch and the single-row
+        // prefill lane. Single-sequence keeps the historical per-session slots.
+        const int max_sessions = multi_sequence_ ? 2 : std::max(1, cfg_.max_sessions);
         const int requested_passes = cfg_.loop_passes > 0 ? cfg_.loop_passes : loop.num_passes;
         if (!adapter_ && requested_passes != 1)
             throw std::invalid_argument("qwen4_looped_backend: recurrent passes require an adapter");
@@ -1569,6 +1737,12 @@ public:
         executor_ = std::make_unique<LoopedQwen4Tp2Executor>(tcfg, adapter_);
         passes_ = executor_->effective_passes();
         rank1_launcher_ = std::make_unique<Rank1GraphLauncher>(cfg_.devices[1]);
+        if (multi_sequence_) {
+            ms_batch_ = executor_->create_state(rows_);
+            ms_slots_.assign(static_cast<std::size_t>(rows_), nullptr);
+            ms_prefill_session_ = std::make_unique<Qwen4Session>();
+            ms_prefill_session_->state = executor_->create_state(1);
+        }
     }
 
     [[nodiscard]] std::string model_id() const override { return cfg_.model_id; }
@@ -1620,24 +1794,46 @@ public:
         }
         LoopedQwen4Tp2Executor::State state;
         cudaGraphExec_t decode_graph_exec[2] = {nullptr, nullptr};
+        // A graph bakes its readout in: one is captured with the device sampler, the other
+        // with the full-row copy. Replaying the wrong one silently reads a stale buffer.
+        bool decode_graph_device_readout = false;
+        bool decode_graph_has_readout = false;
         bool decode_warmup_done = false;
         int max_seen_m = 1;
         int sequence_len = 0;
+        // A seeded request rewinds the device draw counter once, at its first device step,
+        // so a replay sequence stays reproducible from the same seed.
+        bool seed_pending = true;
+        // Multi-sequence: a row of the shared batch, or -1 while still prefilling.
+        int slot = -1;
+        // Result of the step this session is currently waiting for.
+        bool step_ready = false;
+        NextTokenResult step_result;
     };
 
     [[nodiscard]] std::unique_ptr<Session> create_session() override {
         auto s = std::make_unique<Qwen4Session>();
-        s->state = executor_->create_state(1);
+        if (!multi_sequence_) s->state = executor_->create_state(1);
         return s;
     }
     void destroy_session(Session& s) override {
         auto& qs = static_cast<Qwen4Session&>(s);
         qs.destroy_graphs();
+        if (multi_sequence_) {
+            release_batch_slot(qs);
+            return;
+        }
         executor_->destroy_state(qs.state);
     }
 
+    // The batched path serializes its own steps, so the server must not wrap a call in a
+    // process-wide lock: several request threads have to be inside the backend at once for
+    // a batch to form.
+    [[nodiscard]] bool concurrent_forward() const override { return multi_sequence_; }
+
     std::vector<float> forward_last_logits(Session& session,
                                            const std::vector<std::int32_t>& tokens) override {
+        if (multi_sequence_) return run_multi_prefill(session, tokens);
         return run_forward(session, tokens, false, nullptr);
     }
 
@@ -1650,7 +1846,566 @@ public:
         return true;
     }
 
+    bool forward_next_token_ex(Session& session,
+                               const std::vector<std::int32_t>& tokens,
+                               const NextTokenRequest& request,
+                               NextTokenResult& result) override {
+        if (!gpu_readout_enabled_) return false;
+        if (!decode_graph_applicable(tokens)) return false;
+        if (!device_sampling_applicable(request)) return false;
+        if (multi_sequence_) return run_multi_decode(session, tokens, request, result);
+        run_forward(session, tokens, true, nullptr, &request, &result);
+        return true;
+    }
+
+    // Qualification hook: the FP32 logits row of one batch row from the last batched
+    // step. Only populated when HOMEENGINE_MULTISEQ_LOGITS_DUMP=1, which copies each
+    // rank's shard of the step's logits back to the host.
+    // [step][row], appended once per batched step while the dump is enabled.
+    [[nodiscard]] std::vector<float> take_step_logits(int step, int row) {
+        std::lock_guard<std::mutex> lk(ms_logits_mu_);
+        if (step < 0 || step >= static_cast<int>(ms_step_logits_.size())) return {};
+        const auto& rows = ms_step_logits_[static_cast<std::size_t>(step)];
+        if (row < 0 || row >= static_cast<int>(rows.size())) return {};
+        return rows[static_cast<std::size_t>(row)];
+    }
+    [[nodiscard]] int step_logits_count() const {
+        std::lock_guard<std::mutex> lk(ms_logits_mu_);
+        return static_cast<int>(ms_step_logits_.size());
+    }
+    [[nodiscard]] bool step_logits_enabled() const noexcept { return logits_dump_enabled(); }
+    [[nodiscard]] bool multi_sequence_mode() const noexcept { return multi_sequence_; }
+    [[nodiscard]] int multi_sequence_rows() const noexcept { return rows_; }
+    [[nodiscard]] int multi_sequence_active() const noexcept { return ms_active_; }
+
 private:
+    static bool logits_dump_enabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("HOMEENGINE_MULTISEQ_LOGITS_DUMP");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    void capture_step_logits(int n) {
+        const int vocab = vocab_;
+        const int half = vocab / 2;
+        std::vector<std::vector<float>> step_rows(static_cast<std::size_t>(n));
+        std::vector<std::uint16_t> shard0(static_cast<std::size_t>(n) * static_cast<std::size_t>(half));
+        std::vector<std::uint16_t> shard1(static_cast<std::size_t>(n) *
+                                          static_cast<std::size_t>(vocab - half));
+        for (int rank = 0; rank < 2; ++rank) {
+            auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
+            cuda_check(cudaSetDevice(hr.device), "dump logits setDevice");
+            if (rank == 0) {
+                cuda_check(cudaStreamSynchronize(executor_->stream(0)), "dump logits drain rank0");
+                cuda_check(cudaMemcpy(shard0.data(), hr.logits.data(),
+                                      shard0.size() * sizeof(std::uint16_t),
+                                      cudaMemcpyDeviceToHost),
+                           "dump logits rank0");
+            } else {
+                cuda_check(cudaStreamSynchronize(executor_->stream(1)), "dump logits drain rank1");
+                cuda_check(cudaMemcpy(shard1.data(), hr.logits.data(),
+                                      shard1.size() * sizeof(std::uint16_t),
+                                      cudaMemcpyDeviceToHost),
+                           "dump logits rank1");
+            }
+        }
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "dump logits restore rank0");
+        auto to_float = [](std::uint16_t bits) {
+            const std::uint32_t widened = static_cast<std::uint32_t>(bits) << 16;
+            float value = 0.0f;
+            std::memcpy(&value, &widened, sizeof(value));
+            return value;
+        };
+        std::lock_guard<std::mutex> lk(ms_logits_mu_);
+        for (int row = 0; row < n; ++row) {
+            auto& out = step_rows[static_cast<std::size_t>(row)];
+            out.resize(static_cast<std::size_t>(vocab));
+            const std::uint16_t* r0 = shard0.data() + static_cast<std::size_t>(row) * half;
+            const std::uint16_t* r1 = shard1.data() +
+                                      static_cast<std::size_t>(row) * (vocab - half);
+            for (int i = 0; i < half; ++i) out[static_cast<std::size_t>(i)] = to_float(r0[i]);
+            for (int i = 0; i < vocab - half; ++i) {
+                out[static_cast<std::size_t>(half + i)] = to_float(r1[i]);
+            }
+        }
+        ms_step_logits_.push_back(std::move(step_rows));
+    }
+
+    // ------------------------------------------------------------------------------
+    // Native multi-sequence execution
+    //
+    // One shared batch state holds `rows_` sequences, one per row. Rows advance together
+    // (one token per step, or one equal-width prefill chunk) but each keeps its own QSA
+    // cursor, KV prefix and GDN recurrent state, so their context lengths differ freely.
+    //
+    // A decode step batches whatever sessions submitted a token, so no background thread
+    // is needed: the first arriving request becomes the step leader, takes the whole
+    // pending list, runs one batched forward and publishes every row's result. Requests
+    // that arrive while the leader runs are picked up by the next step.
+    // ------------------------------------------------------------------------------
+
+    struct PendingStep {
+        Qwen4Session* session = nullptr;
+        std::int32_t token = -1;
+        NextTokenRequest request;
+        NextTokenResult done;
+    };
+
+    std::mutex ms_mu_;               // pending list and per-session results
+    std::mutex ms_gpu_mu_;           // every multi-sequence GPU operation, one at a time
+    std::condition_variable ms_done_cv_;
+    std::vector<PendingStep> ms_pending_;
+    bool ms_stepping_ = false;
+    int ms_active_ = 0;
+    LoopedQwen4Tp2Executor::State ms_batch_;
+    std::unique_ptr<Qwen4Session> ms_prefill_session_;
+    std::vector<Qwen4Session*> ms_slots_;
+    std::map<int, std::array<cudaGraphExec_t, 2>> ms_graphs_;
+    std::set<int> ms_warmed_;  // widths that ran one eager step before being captured
+    // How long a step leader waits for the rest of the active rows to submit a token.
+    // Upper bound on how long a leader waits for a straggler to complete the batch. With
+    // the wakeup on submission this is only paid when a sequence really is late, so the
+    // window trades a little latency at low concurrency for a wider step.
+    int ms_batch_window_us_ = 500;
+    mutable std::mutex ms_logits_mu_;
+    std::vector<std::vector<std::vector<float>>> ms_step_logits_;
+
+    void admit_locked(Qwen4Session& session) {
+        // Prefill already wrote this sequence into row 0 of the prefill lane.
+        int slot = -1;
+        for (int i = 0; i < rows_; ++i) {
+            if (ms_slots_[static_cast<std::size_t>(i)] == nullptr) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) throw std::runtime_error("qwen4 multi-sequence: no free batch row");
+        cuda::DeviceGuard guard(cfg_.devices[0]);
+        executor_->copy_row(ms_batch_, slot, ms_prefill_session_->state, 0);
+        executor_->reset_row(ms_prefill_session_->state, 0);
+        ms_slots_[static_cast<std::size_t>(slot)] = &session;
+        session.slot = slot;
+        session.sequence_len = ms_prefill_session_->sequence_len;
+        ms_prefill_session_->sequence_len = 0;
+        ms_prefill_session_->decode_warmup_done = false;
+        ms_prefill_session_->max_seen_m = 1;
+        ms_active_ = std::max(ms_active_, slot + 1);
+    }
+
+    void release_batch_slot(Qwen4Session& session) {
+        std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+        std::lock_guard<std::mutex> lk(ms_mu_);
+        const int slot = session.slot;
+        if (slot < 0) return;
+        session.slot = -1;
+        ms_slots_[static_cast<std::size_t>(slot)] = nullptr;
+        // Keep the active rows contiguous: the last active row moves down into the hole.
+        int last = -1;
+        for (int i = rows_ - 1; i >= 0; --i) {
+            if (ms_slots_[static_cast<std::size_t>(i)] != nullptr) { last = i; break; }
+        }
+        const int active = last + 1;
+        if (slot < last) {
+            cuda::DeviceGuard guard(cfg_.devices[0]);
+            executor_->copy_row(ms_batch_, slot, ms_batch_, last);
+            Qwen4Session* moved = ms_slots_[static_cast<std::size_t>(last)];
+            ms_slots_[static_cast<std::size_t>(slot)] = moved;
+            ms_slots_[static_cast<std::size_t>(last)] = nullptr;
+            if (moved != nullptr) moved->slot = slot;
+        }
+        cuda::DeviceGuard guard(cfg_.devices[0]);
+        executor_->reset_row(ms_batch_, active > 0 ? active - 1 : 0);
+        ms_active_ = active > 0 ? active - 1 : 0;
+        ms_done_cv_.notify_all();
+    }
+
+    // Prefill runs on the historical single-row path and is copied into a batch row when
+    // the prompt is exhausted, which keeps prefill bit-identical to the mono-sequence path.
+    std::vector<float> run_multi_prefill(Session& session, const std::vector<std::int32_t>& tokens) {
+        auto& qs = static_cast<Qwen4Session&>(session);
+        if (qs.slot >= 0) {
+            throw std::logic_error("qwen4 multi-sequence: forward_last_logits on an admitted session");
+        }
+        const int chunk = std::max(1, cfg_.prefill_chunk);
+        std::vector<float> logits;
+        for (std::size_t off = 0; off < tokens.size(); off += static_cast<std::size_t>(chunk)) {
+            const std::size_t take = std::min<std::size_t>(chunk, tokens.size() - off);
+            std::vector<std::int32_t> piece(tokens.begin() + static_cast<std::ptrdiff_t>(off),
+                                            tokens.begin() + static_cast<std::ptrdiff_t>(off + take));
+            std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+            logits = run_forward(*ms_prefill_session_, piece, false, nullptr);
+        }
+        if (ms_prefill_session_->sequence_len + 1 > cfg_.max_context) {
+            throw std::length_error("qwen4 multi-sequence: prompt exceeds --max-context");
+        }
+        {
+            std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+            std::lock_guard<std::mutex> lk(ms_mu_);
+            admit_locked(qs);
+        }
+        return logits;
+    }
+
+    bool run_multi_decode(Session& session,
+                          const std::vector<std::int32_t>& tokens,
+                          const NextTokenRequest& request,
+                          NextTokenResult& result) {
+        auto& qs = static_cast<Qwen4Session&>(session);
+        std::unique_lock<std::mutex> lk(ms_mu_);
+        if (qs.slot < 0) return false;
+        qs.step_ready = false;
+        ms_pending_.push_back(PendingStep{&qs, tokens[0], request});
+        // Wake a leader that is sitting in the batching window: it waits for the window to
+        // end *or* for the batch to fill, and a predicate is only re-checked on a wakeup, so
+        // without this notify a leader would always burn the whole window.
+        ms_done_cv_.notify_all();
+        if (!ms_stepping_) {
+            ms_stepping_ = true;
+            lk.unlock();
+            drain_decode_steps();
+            lk.lock();
+        }
+        ms_done_cv_.wait(lk, [&] { return qs.step_ready; });
+        result = qs.step_result;
+        qs.step_ready = false;
+        return result.token_id >= 0;
+    }
+
+    void drain_decode_steps() {
+        for (;;) {
+            std::vector<PendingStep> batch;
+            {
+                std::unique_lock<std::mutex> lk(ms_mu_);
+                if (ms_pending_.empty()) {
+                    ms_stepping_ = false;
+                    return;
+                }
+                // Give the other active sequences a moment to submit, otherwise the leader
+                // would run a batch of one on every step and nothing would ever be shared.
+                // The window is only opened when a wider batch is actually possible.
+                if (static_cast<int>(ms_pending_.size()) < ms_active_ && ms_batch_window_us_ > 0) {
+                    const auto deadline = std::chrono::steady_clock::now() +
+                                          std::chrono::microseconds(ms_batch_window_us_);
+                    ms_done_cv_.wait_until(lk, deadline, [&] {
+                        return static_cast<int>(ms_pending_.size()) >= ms_active_;
+                    });
+                }
+                batch.swap(ms_pending_);
+            }
+            {
+                std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+                run_batched_decode_step(batch);
+            }
+            {
+                std::lock_guard<std::mutex> lk(ms_mu_);
+                for (auto& row : batch) {
+                    row.session->step_result = row.done;
+                    row.session->step_ready = true;
+                }
+            }
+            ms_done_cv_.notify_all();
+        }
+    }
+
+    void run_batched_decode_step(std::vector<PendingStep>& batch) {
+        const int n = static_cast<int>(batch.size());
+        ms_trace("batched step", n);
+        if (n <= 0) return;
+        if (n > rows_) throw std::logic_error("qwen4 multi-sequence: step wider than the batch");
+        const int hc_dim = loop_config_.hc_hidden();
+        const int hc = loop_config_.hc_count;
+        const int hidden = loop_config_.hidden_size;
+        const int hc_lowrank = probe_hc_lowrank_;
+        cudaStream_t stream = executor_->stream(0);
+        cudaStream_t stream1 = executor_->stream(1);
+
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(n));
+        for (int row = 0; row < n; ++row) ids[static_cast<std::size_t>(row)] = batch[static_cast<std::size_t>(row)].token;
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode setDevice rank0");
+        cuda_check(cudaMemcpyAsync(token_ids_.data(), ids.data(),
+                                   static_cast<std::size_t>(n) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "multi decode token ids rank0");
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "multi decode setDevice rank1");
+        cuda_check(cudaMemcpyAsync(token_ids_1_.data(), ids.data(),
+                                   static_cast<std::size_t>(n) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream1),
+                   "multi decode token ids rank1");
+
+        for (int row = 0; row < n; ++row) {
+            const auto& request = batch[static_cast<std::size_t>(row)].request;
+            for (int rank = 0; rank < 2; ++rank) {
+                auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+                auto& staged = sampler.staged_params(row);
+                staged.temperature = request.temperature;
+                staged.top_k = request.top_k;
+                staged.top_p = request.top_p;
+                staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
+                                                         : cuda::kGpuSamplerGreedy;
+                staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
+            }
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+            cuda_check(cudaSetDevice(cfg_.devices[static_cast<std::size_t>(rank)]),
+                       "multi decode sampler setDevice");
+            sampler.upload_params(rank == 0 ? stream : stream1);
+        }
+
+        // The first step at a given width runs eagerly: pool growth and workspace
+        // allocation are illegal inside a stream capture, and the capture must record a
+        // graph whose buffers already exist. That eager step is a real step, exactly like
+        // the single-sequence path's decode warm-up.
+        ms_trace("decode step begin", n);
+        const bool captured = ms_graphs_.find(n) != ms_graphs_.end();
+        const bool warmed = ms_warmed_.find(n) != ms_warmed_.end();
+        if (!captured && !warmed) {
+            run_eager_batched_step(n, stream, stream1);
+            ms_warmed_.insert(n);
+        } else {
+            const bool captured_now = !captured;
+            ms_trace(captured_now ? "capturing width" : "replaying width", n);
+            auto graphs = decode_graph_for(n);
+            ms_trace("graph ready", n);
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "multi decode launch rank1");
+            rank1_launcher_->launch_async(graphs[1], stream1);
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode launch rank0");
+            cuda_check(cudaGraphLaunch(graphs[0], stream), "launch multi decode graph rank0");
+            ms_trace("graphs launched", n);
+            rank1_launcher_->wait();
+            ms_trace("rank1 launch returned", n);
+            ms_trace("rank0 stream drain begin", n);
+            cuda_check(cudaStreamSynchronize(stream), "drain multi decode rank0");
+            ms_trace("rank0 stream drain done", n);
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode restore rank0");
+            // A replay never runs the layer's host code, so the per-row host cursors of the
+            // rows this step covered are advanced here instead.
+            if (!captured_now) executor_->advance_replayed_state(ms_batch_, 1, n);
+        }
+
+        ms_trace("decode step readout", n);
+        if (logits_dump_enabled()) capture_step_logits(n);
+        for (int row = 0; row < n; ++row) {
+            auto& entry = batch[static_cast<std::size_t>(row)];
+            const std::uint64_t nonce =
+                static_cast<std::uint64_t>(entry.request.seed >= 0 ? entry.request.seed : 0) *
+                    0x9E3779B97F4A7C15ull +
+                static_cast<std::uint64_t>(entry.session->sequence_len) * 0xD1B54A32D192ED03ull;
+            if (!resolve_sample(*head_ranks_[0].sampler, *head_ranks_[1].sampler, entry.request,
+                                nonce, entry.done, row)) {
+                throw std::runtime_error("qwen4 multi-sequence: device sampler produced no usable draw");
+            }
+            entry.session->sequence_len += 1;
+        }
+    }
+
+    static bool ms_debug() {
+        static const bool enabled = std::getenv("HOMEENGINE_MULTISEQ_DEBUG") != nullptr;
+        return enabled;
+    }
+    static void ms_trace(const char* what, int n = -1) {
+        if (!ms_debug()) return;
+        std::fprintf(stderr, "[multiseq] %s (%d)\n", what, n);
+        std::fflush(stderr);
+    }
+
+    // A capture freezes the kernels and therefore how many collectives a rank performs.
+    // Two ranks that disagree on that count deadlock on the first replay that outlives
+    // the shorter graph, and the profiler shows only spinning SM warps, so a debug run
+    // prints both node sequences and lets the asymmetry speak for itself.
+    static void ms_dump_graph(const char* tag, cudaGraph_t graph) {
+        if (!ms_debug()) return;
+        std::size_t count = 0;
+        if (cudaGraphGetNodes(graph, nullptr, &count) != cudaSuccess || count == 0) return;
+        std::vector<cudaGraphNode_t> nodes(count);
+        if (cudaGraphGetNodes(graph, nodes.data(), &count) != cudaSuccess) return;
+        std::fprintf(stderr, "[multiseq] %s nodes=%zu\n", tag, count);
+        for (std::size_t i = 0; i < count; ++i) {
+            cudaGraphNodeType type{};
+            if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) continue;
+            const char* kind = "other";
+            const char* name = "";
+            if (type == cudaGraphNodeTypeKernel) {
+                kind = "kernel";
+                cudaKernelNodeParams params{};
+                if (cudaGraphKernelNodeGetParams(nodes[i], &params) == cudaSuccess) {
+                    const char* func_name = nullptr;
+                    if (cudaFuncGetName(&func_name, params.func) == cudaSuccess && func_name) {
+                        name = func_name;
+                    }
+                }
+            } else if (type == cudaGraphNodeTypeMemcpy) {
+                kind = "memcpy";
+            } else if (type == cudaGraphNodeTypeMemset) {
+                kind = "memset";
+            } else if (type == cudaGraphNodeTypeHost) {
+                kind = "host";
+            }
+            std::fprintf(stderr, "[multiseq] %s node %zu %s %s\n", tag, i, kind, name);
+        }
+        std::fflush(stderr);
+    }
+
+    void run_eager_batched_step(int n, cudaStream_t stream, cudaStream_t stream1) {
+        (void)stream;
+        (void)stream1;
+        const int hc_dim = loop_config_.hc_hidden();
+        const int hc = loop_config_.hc_count;
+        const int hidden = loop_config_.hidden_size;
+        const int hc_lowrank = probe_hc_lowrank_;
+        // The executor's own two-worker dispatch is the validated single-thread entry point
+        // (it is what prefill uses), so the first step at a new width reuses it.
+        ms_trace("eager begin", n);
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "multi eager setDevice");
+        embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, executor_->stream(0)>>>(
+            embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+            token_ids_.data_as<const std::int32_t>(), embed_out_.data_as<__nv_bfloat16>(), n,
+            hidden, 0, embed_split_0_);
+        cuda_check(cudaGetLastError(), "multi eager embed rank0");
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "multi eager setDevice rank1");
+        embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, executor_->stream(1)>>>(
+            embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+            token_ids_1_.data_as<const std::int32_t>(), embed_out_1_.data_as<__nv_bfloat16>(), n,
+            hidden, embed_split_0_, vocab_);
+        cuda_check(cudaGetLastError(), "multi eager embed rank1");
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "multi eager restore setDevice");
+        ms_trace("eager embed launched", n);
+        // The executor's entry point takes the repeated Hyper-Connection streams, not the
+        // embedding: `run_hc_pre` reads hc_count streams per token. Feeding it the [m, hidden]
+        // embedding computes a different model, silently, because both are BF16 rows.
+        cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), n, hc, hidden,
+                                  executor_->stream(0));
+        // `forward` replicates the streams to rank 1 itself and reduces both shards.
+        executor_->forward(hyper_in_.data(), hyper_out_.data(), n, 1, ms_batch_);
+        ms_trace("eager forward done", n);
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "multi eager head setDevice");
+        launch_final_hc_and_head(0, executor_->rank_output_bf16(0), 0, n, hc_dim, hc, hc_lowrank,
+                                 hidden,
+                                 head_logits_host_.as<std::uint16_t>() +
+                                     head_ranks_[0].vocab_offset,
+                                 true, executor_->stream(0));
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "multi eager head setDevice rank1");
+        launch_final_hc_and_head(1, executor_->rank_output_bf16(1), 0, n, hc_dim, hc, hc_lowrank,
+                                 hidden,
+                                 head_logits_host_.as<std::uint16_t>() +
+                                     head_ranks_[1].vocab_offset,
+                                 true, executor_->stream(1));
+        ms_trace("eager head launched", n);
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "multi eager sync rank1");
+        cuda_check(cudaStreamSynchronize(executor_->stream(1)), "multi eager drain rank1");
+        ms_trace("eager rank1 drained", n);
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "multi eager sync rank0");
+        cuda_check(cudaStreamSynchronize(executor_->stream(0)), "multi eager drain rank0");
+        ms_trace("eager complete", n);
+    }
+
+    // One captured graph pair per batch width: a graph freezes the grid and every kernel
+    // argument, so admitting or retiring a sequence changes the width and needs a new one.
+    std::array<cudaGraphExec_t, 2> decode_graph_for(int n) {
+        auto it = ms_graphs_.find(n);
+        if (it != ms_graphs_.end()) return it->second;
+        std::array<cudaGraphExec_t, 2> exec{nullptr, nullptr};
+        const int hc_dim = loop_config_.hc_hidden();
+        const int hc = loop_config_.hc_count;
+        const int hidden = loop_config_.hidden_size;
+        const int hc_lowrank = probe_hc_lowrank_;
+        cudaStream_t stream = executor_->stream(0);
+        cudaStream_t stream1 = executor_->stream(1);
+        auto launch_embed = [&](int rank, cudaStream_t s) {
+            const int dev = cfg_.devices[static_cast<std::size_t>(rank)];
+            cuda_check(cudaSetDevice(dev), "multi capture setDevice embed");
+            if (rank == 0) {
+                embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, s>>>(
+                    embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+                    token_ids_.data_as<const std::int32_t>(), embed_out_.data_as<__nv_bfloat16>(),
+                    n, hidden, 0, embed_split_0_);
+                nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), n, s);
+            } else {
+                embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, s>>>(
+                    embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+                    token_ids_1_.data_as<const std::int32_t>(), embed_out_1_.data_as<__nv_bfloat16>(),
+                    n, hidden, embed_split_0_, vocab_);
+                nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), n, s);
+                cuda::repeat_streams_bf16(embed_out_1_.data(), hyper_in_1_.data(), n, hc, hidden, s);
+            }
+        };
+
+        cudaGraph_t g0 = nullptr;
+        cudaGraph_t g1 = nullptr;
+        try {
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "multi capture rank0 setDevice");
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                       "multi capture begin rank0");
+            launch_embed(0, stream);
+            cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), n, hc, hidden, stream);
+            // `launch_embed` already replicated the embedding with a paired all-reduce, so
+            // both ranks declare the input replicated. Letting rank 0 ask forward_rank for
+            // the rank0->rank1 broadcast instead would capture a push that no pull ever
+            // answers, and the push blocks once its two-deep ack window runs dry.
+            executor_->forward_rank(0, hyper_in_.data(), hyper_out_.data(), n, 1, ms_batch_, true);
+            launch_final_hc_and_head(0, executor_->rank_output_bf16(0), 0, n, hc_dim, hc, hc_lowrank,
+                                     hidden,
+                                     head_logits_host_.as<std::uint16_t>() +
+                                         head_ranks_[0].vocab_offset,
+                                     true, stream);
+            cuda_check(cudaStreamEndCapture(stream, &g0), "multi capture end rank0");
+
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "multi capture rank1 setDevice");
+            cuda_check(cudaStreamBeginCapture(stream1, cudaStreamCaptureModeThreadLocal),
+                       "multi capture begin rank1");
+            launch_embed(1, stream1);
+            executor_->forward_rank(1, hyper_in_1_.data(), nullptr, n, 1, ms_batch_, true);
+            launch_final_hc_and_head(1, executor_->rank_output_bf16(1), 0, n, hc_dim, hc, hc_lowrank,
+                                     hidden,
+                                     head_logits_host_.as<std::uint16_t>() +
+                                         head_ranks_[1].vocab_offset,
+                                     true, stream1);
+            cuda_check(cudaStreamEndCapture(stream1, &g1), "multi capture end rank1");
+
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "multi instantiate rank0");
+            cuda_check(cudaGraphInstantiate(&exec[0], g0, nullptr, nullptr, 0),
+                       "multi instantiate rank0");
+            cuda_check(cudaGraphUpload(exec[0], stream), "multi upload rank0");
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "multi instantiate rank1");
+            cuda_check(cudaGraphInstantiate(&exec[1], g1, nullptr, nullptr, 0),
+                       "multi instantiate rank1");
+            cuda_check(cudaGraphUpload(exec[1], stream1), "multi upload rank1");
+            ms_dump_graph("rank0", g0);
+            ms_dump_graph("rank1", g1);
+            (void)cudaGraphDestroy(g0);
+            (void)cudaGraphDestroy(g1);
+        } catch (...) {
+            if (g0) (void)cudaGraphDestroy(g0);
+            if (g1) (void)cudaGraphDestroy(g1);
+            for (auto* e : exec) {
+                if (e) (void)cudaGraphExecDestroy(e);
+            }
+            throw;
+        }
+        // Capture records rather than executes, but the layer's host code inside the
+        // recorded region already bumped the per-row host cursors for rows [0, n). The
+        // first launch completes that step, so it must not be advanced a second time.
+        ms_graphs_.emplace(n, exec);
+        return exec;
+    }
+
+    // The device draw covers the whole row, which is the untruncated support. A top-k
+    // inside the reserved candidate width is also exact, because the retained set is
+    // reproducible from the merged candidates. Nucleus truncation, penalties and a raw
+    // pre-transform log-probability all need the row itself, so they stay on the host
+    // sampler rather than being approximated here.
+    [[nodiscard]] bool device_sampling_applicable(const NextTokenRequest& request) const {
+        if (!(request.top_p >= 1.0f)) return false;
+        if (request.top_k < 0) return false;
+        const int width = head_ranks_[0].sampler ? head_ranks_[0].sampler->max_top_k() : 0;
+        if (request.top_k > width) return false;
+        if (request.capture_top_k > width) return false;
+        // A greedy capture is a point mass, which resolve_sample reports without needing
+        // anything else from the row -- exactly as the host sampler does.
+        return true;
+    }
     // The M=1 replays are the only steps whose readout can stay on the device; the
     // prefill path needs the full logits row on the host.
     [[nodiscard]] bool decode_graph_applicable(const std::vector<std::int32_t>& tokens) const {
@@ -1659,12 +2414,16 @@ private:
         return (hc_dim % 128) == 0 && hc_dim <= 32768;
     }
 
-    // With `gpu_readout` the trailing argmax runs inside the capture and only a
-    // (value, id) pair is copied back per rank; the returned logits stay empty.
+    // With `gpu_readout` the trailing readout runs inside the capture and only a fixed
+    // record leaves the device per rank; the returned logits stay empty. When a sampler
+    // request is supplied the record is resolved here into the token and its exact
+    // log-probability, so the vocabulary row never reaches the host.
     std::vector<float> run_forward(Session& session,
                                    const std::vector<std::int32_t>& tokens,
                                    bool gpu_readout,
-                                   std::int32_t* token_out) {
+                                   std::int32_t* token_out,
+                                   const NextTokenRequest* sampler_request = nullptr,
+                                   NextTokenResult* sampler_result = nullptr) {
         auto& qs = static_cast<Qwen4Session&>(session);
         const int hidden = loop_config_.hidden_size;
         const int hc_dim = loop_config_.hc_hidden();
@@ -1681,6 +2440,7 @@ private:
                     rank,
                     executor_->rank_output_bf16(rank),
                     token_index,
+                    1,
                     hc_dim,
                     hc,
                     hc_lowrank,
@@ -1708,9 +2468,8 @@ private:
             return logits;
         };
 
-        // Both ranks' argmax pairs are already in pinned host memory; the global winner
-        // is the larger value, with an exact tie going to the lower token id, which is
-        // what a single argmax over the concatenated shards returns.
+        // Both ranks' sampler records are already in pinned host memory; the merge is the
+        // one-comparison rule that reproduces a single argmax over the concatenated row.
         auto decode_gpu_token = [&]() -> std::int32_t {
             cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice readout rank 1");
             cuda_check(cudaStreamSynchronize(stream1), "sync readout rank 1");
@@ -1723,9 +2482,53 @@ private:
             return std::min(first.token_id, second.token_id);
         };
 
+        // Publish this step's sampling knobs on both ranks. The copy is ordered before the
+        // graph launch and stays outside the capture, which is what lets a replayed graph
+        // pick up new parameters without being re-captured.
+        auto upload_sampler_params = [&](const NextTokenRequest& request, Qwen4Session& target) {
+            auto& staged = head_ranks_[0].sampler->staged_params();
+            staged.temperature = request.temperature;
+            staged.top_k = request.top_k;
+            staged.top_p = request.top_p;
+            staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
+                                                     : cuda::kGpuSamplerGreedy;
+            staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
+            head_ranks_[1].sampler->staged_params() = staged;
+            const bool reseed = request.seed >= 0 && target.seed_pending;
+            for (int rank = 0; rank < 2; ++rank) {
+                auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+                sampler.upload_params(rank == 0 ? stream : stream1);
+                if (reseed) sampler.reset_rng(rank == 0 ? stream : stream1);
+            }
+            if (reseed) target.seed_pending = false;
+        };
+
         auto finish_readout = [&](bool gpu, std::int32_t* out_token) {
+            std::int32_t scratch_token = -1;
+            std::int32_t* target = out_token != nullptr ? out_token : &scratch_token;
             if (gpu) {
-                *out_token = decode_gpu_token();
+                if (sampler_request != nullptr && sampler_result != nullptr) {
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice sample rank 1");
+                    cuda_check(cudaStreamSynchronize(stream1), "sync sample rank 1");
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice sample rank 0");
+                    cuda_check(cudaStreamSynchronize(stream), "sync sample rank 0");
+                    // The step counter keeps the host draw from replaying one uniform value
+                    // for a truncated support across a whole request.
+                    const std::uint64_t nonce =
+                        static_cast<std::uint64_t>(sampler_request->seed >= 0
+                                                       ? sampler_request->seed
+                                                       : 0) *
+                            0x9E3779B97F4A7C15ull +
+                        static_cast<std::uint64_t>(qs.sequence_len) * 0xD1B54A32D192ED03ull;
+                    if (!resolve_sample(*head_ranks_[0].sampler, *head_ranks_[1].sampler,
+                                        *sampler_request, nonce, *sampler_result)) {
+                        throw std::runtime_error(
+                            "qwen4_looped_backend: device sampler produced no usable draw");
+                    }
+                    *target = sampler_result->token_id;
+                    return std::vector<float>{};
+                }
+                *target = decode_gpu_token();
                 return std::vector<float>{};
             }
             return decode_host_logits();
@@ -1761,6 +2564,15 @@ private:
                     nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m_tok, s);
                 }
             };
+            // A request keeps one readout mode for its whole lifetime, but a session is
+            // cheap to reuse across modes; drop the graph rather than replay the wrong one.
+            if (qs.decode_graph_has_readout &&
+                qs.decode_graph_device_readout != gpu_readout) {
+                qs.destroy_graphs();
+                qs.decode_graph_has_readout = false;
+                qs.decode_warmup_done = false;
+            }
+            if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
             if (!qs.decode_warmup_done) {
                 launch_sharded_embed_rank(0, 1, stream);
                 launch_sharded_embed_rank(1, 1, stream1);
@@ -1784,7 +2596,7 @@ private:
                     cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), 1, hc, hidden, stream);
                     executor_->forward_rank(0, hyper_in_.data(), hyper_out_.data(), 1, 1, qs.state);
                     launch_final_hc_and_head(
-                        0, executor_->rank_output_bf16(0), 0, hc_dim, hc, hc_lowrank, hidden,
+                        0, executor_->rank_output_bf16(0), 0, 1, hc_dim, hc, hc_lowrank, hidden,
                         head_logits_host_.as<std::uint16_t>() + head_ranks_[0].vocab_offset,
                         gpu_readout, stream);
                     cuda_check(cudaStreamEndCapture(stream, &g0), "end capture rank0");
@@ -1795,7 +2607,7 @@ private:
                     launch_sharded_embed_rank(1, 1, stream1);
                     executor_->forward_rank(1, nullptr, nullptr, 1, 1, qs.state);
                     launch_final_hc_and_head(
-                        1, executor_->rank_output_bf16(1), 0, hc_dim, hc, hc_lowrank, hidden,
+                        1, executor_->rank_output_bf16(1), 0, 1, hc_dim, hc, hc_lowrank, hidden,
                         head_logits_host_.as<std::uint16_t>() + head_ranks_[1].vocab_offset,
                         gpu_readout, stream1);
                     cuda_check(cudaStreamEndCapture(stream1, &g1), "end capture rank1");
@@ -1818,6 +2630,8 @@ private:
                     qs.destroy_graphs();
                     throw;
                 }
+                qs.decode_graph_device_readout = gpu_readout;
+                qs.decode_graph_has_readout = true;
                 // Note: capture already advanced host QSA current_seq_len by +1 for this step.
                 rank1_launcher_->launch_async(qs.decode_graph_exec[1], stream1);
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "launch rank0 setDevice");
@@ -1971,9 +2785,11 @@ private:
 
     // `gpu_readout` swaps the 248,320-element logits D2H for an on-device argmax over
     // this rank's vocabulary shard plus an 8-byte pair copy.
+    // `rows` consecutive positions starting at `token_row`; one batch row per sequence.
     void launch_final_hc_and_head(int rank,
                                   const void* coda_out_bf16,
                                   int token_row,
+                                  int rows,
                                   int hc_dim,
                                   int hc,
                                   int hc_lowrank,
@@ -1983,16 +2799,22 @@ private:
                                   cudaStream_t stream) {
         auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
         cuda_check(cudaSetDevice(hr.device), "final head setDevice");
+        const int m = rows;
         const __nv_bfloat16* streams = static_cast<const __nv_bfloat16*>(coda_out_bf16) +
                                        static_cast<std::size_t>(token_row) * hc_dim;
         cuda::grouped_rms_norm_zero_centered_f16w_bf16(
-            streams, hr.final_norm.data(), hr.final_normed.data(), 1, hc_dim, hidden, 1e-6f, stream);
-        hr.gemm->linear(hr.final_normed.data(), hr.final_down.data(), hr.down_act.data(), 1, hc_lowrank, hc_dim, stream);
-        cuda::scale_silu_bf16(hr.down_act.data(), hr.down_act.data(), hc_lowrank, 1.0f / hc, stream);
-        hr.gemm->linear(hr.down_act.data(), hr.final_up.data(), hr.up_out.data(), 1, hc_dim, hc_lowrank, stream);
+            streams, hr.final_norm.data(), hr.final_normed.data(), m, hc_dim, hidden, 1e-6f, stream);
+        hr.gemm->linear(hr.final_normed.data(), hr.final_down.data(), hr.down_act.data(), m,
+                        hc_lowrank, hc_dim, stream);
+        cuda::scale_silu_bf16(hr.down_act.data(), hr.down_act.data(),
+                              static_cast<std::size_t>(m) * static_cast<std::size_t>(hc_lowrank),
+                              1.0f / hc, stream);
+        hr.gemm->linear(hr.down_act.data(), hr.final_up.data(), hr.up_out.data(), m, hc_dim,
+                        hc_lowrank, stream);
         cuda::hc_mix_streams_bf16(
-            hr.up_out.data(), hr.final_normed.data(), hr.collapsed.data(), 1, hc, hidden, stream);
-        if ((hr.vocab_count % 128) == 0 && (hidden % 128) == 0) {
+            hr.up_out.data(), hr.final_normed.data(), hr.collapsed.data(), m, hc, hidden, stream);
+        // The skinny DP4A GEMV is M=1 only; every batched readout takes the generic W8A8 path.
+        if (m == 1 && (hr.vocab_count % 128) == 0 && (hidden % 128) == 0) {
             cuda::exl3_w8a8_skinny_linear_m1_bf16(
                 hr.collapsed.data(), hr.lm_head.suh.data(), hr.lm_head.svh.data(),
                 hr.lm_head.w8a8_prepared_i8.data_as<const std::int8_t>(),
@@ -2003,23 +2825,29 @@ private:
             cuda::exl3_w8a8_input_transform_quant_i8_bf16(
                 hr.collapsed.data(), hr.lm_head.suh.data(),
                 hr.head_act_i8.data_as<std::int8_t>(), hr.head_scales.data_as<float>(),
-                1, hidden, stream);
+                m, hidden, stream);
             hr.head_gemm->matmul_prepared_raw(
                 hr.head_act_i8.data(),
                 hr.lm_head.w8a8_prepared_i8.data(),
                 hr.head_accum.data(),
-                1, hr.vocab_count, hidden, stream);
+                m, hr.vocab_count, hidden, stream);
             cuda::exl3_w8a8_dequant_output_transform_bf16(
                 hr.head_accum.data_as<const std::int32_t>(),
                 hr.head_scales.data_as<const float>(),
                 hr.lm_head.w8a8_scale_f32.data_as<const float>(),
                 hr.lm_head.svh.data(),
                 hr.logits.data(),
-                1, hr.vocab_count, stream);
+                m, hr.vocab_count, stream);
         }
         if (gpu_readout) {
-            hr.sampler->sample(hr.logits.data(), cuda::GpuReadoutDType::Bf16, nullptr, stream);
+            hr.sampler->sample_rows(hr.logits.data(), m,
+                                    static_cast<std::size_t>(hr.vocab_count) * sizeof(std::uint16_t),
+                                    cuda::GpuReadoutDType::Bf16, nullptr, stream);
             return;
+        }
+        if (m != 1) {
+            throw std::logic_error(
+                "qwen4_looped_backend: the host readout serves one row; use the device readout");
         }
         const std::size_t logits_bytes = static_cast<std::size_t>(hr.vocab_count) * sizeof(std::uint16_t);
         cuda_check(cudaMemcpyAsync(host_dst, hr.logits.data(), logits_bytes, cudaMemcpyDeviceToHost, stream),
@@ -2028,6 +2856,10 @@ private:
 
     Qwen4LoopedBackendConfig cfg_;
     bool gpu_readout_enabled_ = true;
+    // Native multi-sequence execution: one shared batch state of `rows_` rows, one
+    // single-row scratch state for prefill, and one captured graph per batch width.
+    bool multi_sequence_ = false;
+    int rows_ = 1;
     ChatWorker worker_;
     std::shared_ptr<LoopedQwen4Adapter> adapter_;
     LoopedQwen4LoopConfig loop_config_;
@@ -2047,6 +2879,8 @@ private:
     std::vector<std::int32_t> eos_;
     cuda::DeviceTensor embedding_, embedding_1_;
     cuda::DeviceTensor token_ids_, token_ids_1_, embed_out_, embed_out_1_, hyper_in_, hyper_out_;
+    // Multi-sequence only: rank 1 builds the hyper input from its own reduced embedding.
+    cuda::DeviceTensor hyper_in_1_;
     std::unique_ptr<LoopedQwen4Tp2Executor> executor_;
     std::unique_ptr<Rank1GraphLauncher> rank1_launcher_;
 };
@@ -2055,6 +2889,45 @@ private:
 
 std::unique_ptr<IServingBackend> create_qwen4_looped_backend(Qwen4LoopedBackendConfig config) {
     return std::make_unique<Qwen4LoopedBackend>(std::move(config));
+}
+
+namespace {
+
+[[nodiscard]] Qwen4LoopedBackend* as_qwen4(IServingBackend& backend) {
+    return dynamic_cast<Qwen4LoopedBackend*>(&backend);
+}
+
+}  // namespace
+
+bool qwen4_multi_sequence_enabled(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 != nullptr && qwen4->multi_sequence_mode();
+}
+
+bool qwen4_multi_sequence_logits_enabled(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 != nullptr && qwen4->step_logits_enabled();
+}
+
+int qwen4_multi_sequence_rows(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : qwen4->multi_sequence_rows();
+}
+
+int qwen4_multi_sequence_active(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : qwen4->multi_sequence_active();
+}
+
+std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend, int step,
+                                                         int row) {
+    auto* qwen4 = as_qwen4(backend);
+    return qwen4 == nullptr ? std::vector<float>{} : qwen4->take_step_logits(step, row);
+}
+
+int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : qwen4->step_logits_count();
 }
 
 }  // namespace homeengine::server

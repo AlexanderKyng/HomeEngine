@@ -111,7 +111,7 @@ bool matches_length_filter(const std::string& name, const std::vector<std::strin
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::filesystem::path checkpoint = "local/path";
+    std::filesystem::path checkpoint;
     std::filesystem::path eval_dir = "/tmp/homeengine_long_ctx_eval";
     std::string backend = "k8v2";   // k8v2 | bf16
     std::string profile_arg = "both"; // native | yarn2 | both

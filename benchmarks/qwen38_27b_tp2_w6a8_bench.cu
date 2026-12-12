@@ -453,7 +453,7 @@ void print_stage_breakdown(const char* label,
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
-        std::filesystem::path checkpoint = "local/path";
+        std::filesystem::path checkpoint;
         bool check_tp1 = true;
         bool skip_fp16_32k = true;
         bool w6a8_only = false;

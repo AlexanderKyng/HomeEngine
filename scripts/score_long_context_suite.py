@@ -2,13 +2,14 @@
 """Scores the HomeEngine 128K/256K/512K long-context evaluation suite."""
 import argparse
 import json
+import os
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 from transformers import AutoTokenizer
 
-EXL3_DIR = "local/path"
+EXL3_DIR = os.environ.get("HOMEENGINE_EXL3_MODEL_DIR", "")
 DEFAULT_EVAL_DIR = Path("/tmp/homeengine_long_ctx_eval")
 
 

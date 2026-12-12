@@ -100,14 +100,25 @@ struct QsaLayerState {
     cuda::DeviceTensor pos_cos;          // [B, max_seq_len, half_rotary_dim] BF16
     cuda::DeviceTensor pos_sin;          // [B, max_seq_len, half_rotary_dim] BF16
     cuda::DeviceTensor valid_mask;       // [B, max_seq_len] U8 (1 = valid, 0 = masked/padding)
-    cuda::DeviceTensor d_past_len;       // [1] I32 device-side past sequence length
+    // Per-row device-side past length. Shape is [B]: batch row b owns the KV prefix
+    // [0, d_past_len[b]) of its own cache slab, so rows may sit at different lengths.
+    // The mono-sequence path is unchanged because B == 1 makes d_past_len[b] == d_past_len[0].
+    cuda::DeviceTensor d_past_len;
 
     int batch_size = 0;
     int max_seq_len = 0;
+    // Longest row, i.e. max_b d_past_len[b]. The mono path keeps it as the one length.
     int current_seq_len = 0;
+    // Per-row host mirror, sized batch_size when batch_size > 1 and empty otherwise so
+    // the single-sequence path allocates nothing and reads nothing.
+    std::vector<int> row_seq_len;
     int pooled_blocks_count = 0;
     bool all_valid_history = true;
     bool d_past_len_synced = false;
+
+    // Multi-sequence mode: rows advance independently, so the host keeps no single
+    // authoritative length and the kernels read the device cursor per row.
+    [[nodiscard]] bool multi_sequence() const noexcept { return batch_size > 1; }
 
     void allocate(cuda::DeviceBufferPool& pool,
                   int batch,
@@ -207,7 +218,10 @@ void launch_qsa_pool_blocks(const void* indexer_k_cache_bf16,
                             cudaStream_t stream,
                             int start_block = 0);
 
-// Fixed-grid single-token M=1 unpadded indexer block pooling driven by *d_past_len.
+// Fixed-grid indexer block pooling driven by *d_past_len. In multi-sequence mode
+// d_past_len is the per-row cursor array [batch_size] and each row pools the blocks
+// that its own cursor completed during this step; rows that did not cross a block
+// boundary contribute nothing.
 void launch_qsa_pool_block_m1(const void* indexer_k_cache_bf16,
                               const void* k_layernorm_w_bf16,
                               const void* pos_cos_bf16,
@@ -220,10 +234,17 @@ void launch_qsa_pool_block_m1(const void* indexer_k_cache_bf16,
                               int rotary_dim,
                               int block_size,
                               float eps,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              int batch_size = 1,
+                              int seq_len = 1);
 
+// `rows` addresses a per-row cursor array; 1 keeps the historical single-value behaviour.
 void launch_qsa_set_past_len(int* d_past_len, int value, cudaStream_t stream);
-void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream);
+void launch_qsa_set_row_past_len(int* d_past_len, int row, int value, cudaStream_t stream);
+void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream, int rows = 1);
+
+// Per-row cursor recovery after a replay the host did not observe: max over rows.
+void launch_qsa_read_max_row_past(const int* d_past_len, int* d_out, int rows, cudaStream_t stream);
 
 // Scores pooled blocks per query via sum_h(relu(dot(q_h, block_k)) / sqrt(head_dim)), selects Top-512 blocks
 // deterministically, expands blocks into selected_indices [M, max_selected], and appends trailing 0..3 tokens.

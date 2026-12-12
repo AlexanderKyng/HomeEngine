@@ -103,6 +103,13 @@ void launch_qsa_k8v8_attention_with_prefix(
     (void)union_capacity;
 
     const int prefix_rows = qsa_k8v8_prefix_rows(past_len, seq_len);
+    // The BF16 prefix split is a per-row decision only the host can make, so this entry
+    // point stays single-row: with several sequences the loop below would give every row
+    // the first row's split point.
+    if (prefix_rows != 0 && batch_size > 1) {
+        throw std::invalid_argument(
+            "K8V8 prefix attention requires batch_size == 1 when the BF16 prefix is live");
+    }
     if (prefix_rows == 0) {
         launch_qsa_k8v8_attention(q8, q_scales, gate_f32, k8, k_scales, v8, v_scales,
                                   selected_indices, selected_counts, nullptr, nullptr,
@@ -123,6 +130,12 @@ void launch_qsa_k8v8_attention_with_prefix(
 
     for (int batch = 0; batch < batch_size; ++batch) {
         const std::size_t row_offset = static_cast<std::size_t>(batch) * seq_len;
+        // Each row owns its decode-split slots; sharing the base would make every row
+        // overwrite row 0's partials when this loop runs with batch_size > 1.
+        float* const row_partials = decode_partials_f32 == nullptr
+            ? nullptr
+            : decode_partials_f32 + static_cast<std::size_t>(batch) *
+                  qsa_k8v8_decode_partials_row_stride();
         const std::size_t prefix_query_offset = static_cast<std::size_t>(batch) * kPrefixBf16Cap * q_dim;
         const std::size_t prefix_kv_offset =
             static_cast<std::size_t>(batch) * kPrefixBf16Cap * kv_dim;
@@ -164,8 +177,7 @@ void launch_qsa_k8v8_attention_with_prefix(
             suffix_indices, suffix_counts, nullptr, nullptr, nullptr,
             static_cast<__nv_bfloat16*>(output_bf16) + suffix_offset * q_dim,
             1, suffix_rows, suffix_past, cache_capacity, max_selected, 0, stream,
-            nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
-            decode_partials_f32);
+            nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, row_partials);
     }
 }
 

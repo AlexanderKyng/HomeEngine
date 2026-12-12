@@ -14,6 +14,7 @@
 // OpenAI tool_calls, think-tag reasoning_content extraction, and JSONL metrics.
 
 #include "homeengine/json.hpp"
+#include "homeengine/training_actor.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -32,6 +33,11 @@ struct SamplingParams {
     std::int64_t seed = -1;  // < 0 -> random device
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    // Training-actor capture. All three default to the pre-capture behaviour:
+    // the sampler then runs its original code path and fills no record.
+    bool logprobs = false;
+    int top_logprobs = 0;
+    bool raw_logprobs = false;
 };
 
 // Backend interface implemented by the model (looped Qwen4 TP2 backend, mock, ...).
@@ -41,6 +47,29 @@ public:
         virtual ~Session() = default;
     };
 
+    // What a decode step must produce besides the token itself. A backend that can draw
+    // and score on the device fills the whole thing without the logits row reaching the
+    // host; a backend that cannot leaves forward_next_token_ex() returning false and the
+    // caller runs its own sampler on the row.
+    struct NextTokenRequest {
+        float temperature = 0.0f;  // <= 0 draws the argmax
+        int top_k = 0;             // 0 disables truncation
+        float top_p = 1.0f;        // < 1 keeps the request on the host sampler
+        std::int64_t seed = -1;    // < 0 leaves the device draw stream running
+        int capture_top_k = 0;     // 0 disables the candidate list
+        bool capture_logprob = false;
+    };
+
+    struct NextTokenResult {
+        std::int32_t token_id = -1;
+        // log p of `token_id` under the final sampling distribution, renormalised over
+        // the retained support. A point mass (greedy) yields 0.
+        float processed_logprob = 0.0f;
+        // Descending processed probability, truncated to `capture_top_k` and *not*
+        // renormalised among themselves.
+        std::vector<training::SampledCandidate> top;
+    };
+
     virtual ~IServingBackend() = default;
 
     [[nodiscard]] virtual std::string model_id() const = 0;
@@ -48,6 +77,11 @@ public:
     [[nodiscard]] virtual int vocab_size() const = 0;
     [[nodiscard]] virtual std::vector<std::int32_t> eos_token_ids() const = 0;
     [[nodiscard]] virtual int context_window() const = 0;
+
+    // True when the backend batches steps internally and therefore must see several
+    // request threads inside a call at once. The server then stops wrapping forwards in
+    // its process-wide lock; the backend serializes its own steps.
+    [[nodiscard]] virtual bool concurrent_forward() const { return false; }
 
     // Chat template: messages/tools are raw JSON values from the request.
     [[nodiscard]] virtual std::vector<std::int32_t> apply_chat_template(
@@ -76,6 +110,21 @@ public:
         (void)token_out;
         return false;
     }
+
+    // One decode step served entirely on the device under an explicit sampling request.
+    // On success the session has advanced and `result` holds the token and its exact
+    // log-probability; on failure nothing has advanced and the caller must use the host
+    // path. Eligibility is decided before the forward, so a partial step is impossible.
+    virtual bool forward_next_token_ex(Session& session,
+                                       const std::vector<std::int32_t>& tokens,
+                                       const NextTokenRequest& request,
+                                       NextTokenResult& result) {
+        (void)session;
+        (void)tokens;
+        (void)request;
+        (void)result;
+        return false;
+    }
 };
 
 struct OpenaiServerConfig {
@@ -88,6 +137,14 @@ struct OpenaiServerConfig {
     std::string reasoning_effort_default;  // empty -> template default
     int default_max_tokens = 512;  // used when the request omits max_tokens/max_completion_tokens
     std::string extra_model_description;
+    // Opt-in post-training actor mode. When false the server behaves exactly as
+    // before: the capture fields of a request are ignored and every response
+    // carries `"logprobs": null`.
+    bool training_actor = false;
+    // Captured candidate count when a request asks for logprobs without naming
+    // `top_logprobs`. The Harness capture pipeline needs 8; a larger value is
+    // clamped per request to training::CaptureOptions::kMaxTopLogprobs.
+    int capture_top_logprobs = 8;
 };
 
 class OpenaiServer {
@@ -112,6 +169,16 @@ private:
                                         const SamplingParams& params,
                                         const std::vector<int>& token_counts,
                                         std::uint32_t& rng_state);
+
+// Same draw, additionally recording the sampled token's processed log-probability
+// and its `params.top_logprobs` highest-probability candidates. The returned token
+// is identical to what sample_token() would return for the same rng_state; the
+// capture only observes the distribution the draw already built.
+[[nodiscard]] std::int32_t sample_token_captured(const std::vector<float>& logits,
+                                                 const SamplingParams& params,
+                                                 const std::vector<int>& token_counts,
+                                                 std::uint32_t& rng_state,
+                                                 training::TokenCapture& capture);
 
 // Parses Qwen4 XML <tool_call> blocks from raw assistant text.
 // Returns tool_calls JSON array value; strips the blocks from `raw` (in/out).

@@ -14,12 +14,13 @@ Categories (12 cases per length, identical structure across lengths):
 """
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 from transformers import AutoTokenizer
 
-EXL3_DIR = "local/path"
+EXL3_DIR = os.environ.get("HOMEENGINE_EXL3_MODEL_DIR", "")
 DEFAULT_OUT_DIR = Path("/tmp/homeengine_long_ctx_eval")
 
 NEUTRAL_PARAGRAPHS = [

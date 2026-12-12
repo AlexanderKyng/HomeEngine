@@ -359,7 +359,7 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
     const int t = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     if (j >= half_rotary || t >= seq_len || b >= batch_size) return;
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
 
     const float pos_freq = powf(static_cast<float>(rope_params.rope_theta),
                                 static_cast<float>(2 * j) / static_cast<float>(rotary_dim));
@@ -433,7 +433,7 @@ void update_valid_mask_kernel(std::uint8_t* __restrict__ valid_mask,
     const int b = static_cast<int>(blockIdx.y);
     if (t >= seq_len || b >= batch_size) return;
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
     const std::uint8_t val =
         (step_valid_mask != nullptr)
             ? static_cast<std::uint8_t>(step_valid_mask[static_cast<std::size_t>(b) * seq_len + t] != 0)
@@ -463,7 +463,7 @@ void qsa_indexer_prep_q_cache_k_kernel(const __nv_bfloat16* __restrict__ index_q
 
     const int b = row / seq_len;
     const int t = row % seq_len;
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
     const int kv_pos = eff_past + t;
     const int row_stride = (num_idx_heads + 1) * idx_head_dim;
 
@@ -637,6 +637,9 @@ void qsa_pool_blocks_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
         b, blk, d, max_seq_len, max_blocks, idx_head_dim, rotary_dim, block_size, eps);
 }
 
+// Pools the indexer blocks that this step completed, from the row's own cursor. A row
+// whose cursor did not cross a block boundary contributes nothing, which is what lets a
+// batch of independently sized sequences share one launch.
 __global__ __launch_bounds__(128)
 void qsa_pool_block_m1_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
                               const __nv_bfloat16* __restrict__ k_layernorm_w,
@@ -649,15 +652,18 @@ void qsa_pool_block_m1_kernel(const __nv_bfloat16* __restrict__ indexer_k_cache,
                               int idx_head_dim,
                               int rotary_dim,
                               int block_size,
-                              float eps) {
+                              float eps,
+                              int seq_len) {
     const int d = static_cast<int>(threadIdx.x);
     if (d >= idx_head_dim) return;
-    const int total_kv = *d_past_len + 1;
-    if ((total_kv % block_size) != 0) return;
-    const int blk = (total_kv / block_size) - 1;
+    const int b = static_cast<int>(blockIdx.y);
+    const int past = d_past_len[b];
+    const int blk = past / block_size + static_cast<int>(blockIdx.x);
+    // A block is complete only once every one of its positions is cached.
+    if (blk >= (past + seq_len) / block_size) return;
     qsa_pool_single_block_impl(
         indexer_k_cache, k_layernorm_w, pos_cos, pos_sin, nullptr, block_keys,
-        0, blk, d, max_seq_len, max_blocks, idx_head_dim, rotary_dim, block_size, eps);
+        b, blk, d, max_seq_len, max_blocks, idx_head_dim, rotary_dim, block_size, eps);
 }
 
 __global__ __launch_bounds__(1)
@@ -665,9 +671,22 @@ void qsa_set_past_len_kernel(int* __restrict__ d_past_len, int value) {
     *d_past_len = value;
 }
 
+// `d_ce_row` already points at the row being reset, so the body is the single-value store.
 __global__ __launch_bounds__(1)
-void qsa_advance_past_len_kernel(int* __restrict__ d_past_len, int delta) {
-    *d_past_len += delta;
+void qsa_set_row_past_len_kernel(int* __restrict__ d_ce_row, int value) {
+    *d_ce_row = value;
+}
+
+__global__ __launch_bounds__(1)
+void qsa_read_max_row_past_kernel(const int* __restrict__ d_past_len, int* __restrict__ out, int rows) {
+    int m = 0;
+    for (int i = 0; i < rows; ++i) m = max(m, d_past_len[i]);
+    *out = m;
+}
+
+__global__ __launch_bounds__(1)
+void qsa_advance_past_len_kernel(int* __restrict__ d_past_len, int delta, int rows) {
+    for (int i = 0; i < rows; ++i) d_past_len[i] += delta;
 }
 
 __global__ __launch_bounds__(256)
@@ -697,7 +716,7 @@ void qsa_score_select_blocks_kernel(const __nv_bfloat16* __restrict__ idx_q,
     const int tid = static_cast<int>(threadIdx.x);
     const int row = b * seq_len + t;
 
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
     const std::size_t cache_row_base = static_cast<std::size_t>(b) * max_seq_len;
     const std::int32_t* vis_pos_b = (vis_pos != nullptr) ? (vis_pos + cache_row_base) : nullptr;
     const int num_vis = (vis_prefix != nullptr) ? vis_prefix[cache_row_base + (eff_past + t)] : (eff_past + t + 1);
@@ -1109,7 +1128,7 @@ void qsa_prep_qkv_rope_cache_kernel(const __nv_bfloat16* __restrict__ q_proj_out
 
     const int b = row / seq_len;
     const int t = row % seq_len;
-    const int eff_past = (d_past_len != nullptr) ? *d_past_len : past_len;
+    const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
     const int logical_pos = eff_past + t;
     const int cache_pos = write_at_past ? logical_pos : t;
 
@@ -2099,8 +2118,10 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         {batch, max_seq, cfg.half_rotary_dim()});
     valid_mask = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::U8, {batch, max_seq});
+    // One cursor per batch row so sequences of different lengths share a launch.
     d_past_len = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::I32, {1});
+        pool, safetensors::DType::I32, {batch});
+    if (batch > 1) row_seq_len.assign(static_cast<std::size_t>(batch), 0);
     if (native_k8v8 || qsa_k8v8_enabled()) {
         k8_cache = cuda::DeviceTensor::allocate(
             pool, safetensors::DType::I8,
@@ -2148,6 +2169,7 @@ void QsaLayerState::reset(cudaStream_t stream) {
     zero_buf(pos_sin, "reset qsa pos_sin");
     zero_buf(valid_mask, "reset qsa valid_mask");
     zero_buf(d_past_len, "reset qsa d_past_len");
+    std::fill(row_seq_len.begin(), row_seq_len.end(), 0);
     if (k8_cache) {
         zero_buf(k8_cache, "reset qsa k8_cache");
         zero_buf(k8_scales, "reset qsa k8_scales");
@@ -2413,11 +2435,17 @@ void launch_qsa_pool_block_m1(const void* indexer_k_cache_bf16,
                               int rotary_dim,
                               int block_size,
                               float eps,
-                              cudaStream_t stream) {
+                              cudaStream_t stream,
+                              int batch_size,
+                              int seq_len) {
     if (idx_head_dim != 128) {
         throw std::invalid_argument("qsa_pool_block_m1 requires idx_head_dim == 128");
     }
-    qsa_pool_block_m1_kernel<<<1, 128, 0, stream>>>(
+    if (batch_size <= 0 || seq_len <= 0) {
+        throw std::invalid_argument("qsa_pool_block_m1 requires batch_size > 0 and seq_len > 0");
+    }
+    const int blocks_per_step = (seq_len + block_size - 1) / block_size;
+    qsa_pool_block_m1_kernel<<<dim3(blocks_per_step, batch_size), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(indexer_k_cache_bf16),
         static_cast<const __nv_bfloat16*>(k_layernorm_w_bf16),
         static_cast<const __nv_bfloat16*>(pos_cos_bf16),
@@ -2429,7 +2457,8 @@ void launch_qsa_pool_block_m1(const void* indexer_k_cache_bf16,
         idx_head_dim,
         rotary_dim,
         block_size,
-        eps);
+        eps,
+        seq_len);
     cuda::cuda_check(cudaGetLastError(), "qsa_pool_block_m1_kernel");
 }
 
@@ -2438,9 +2467,22 @@ void launch_qsa_set_past_len(int* d_past_len, int value, cudaStream_t stream) {
     cuda::cuda_check(cudaGetLastError(), "qsa_set_past_len_kernel");
 }
 
-void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream) {
-    qsa_advance_past_len_kernel<<<1, 1, 0, stream>>>(d_past_len, delta);
+void launch_qsa_set_row_past_len(int* d_past_len, int row, int value, cudaStream_t stream) {
+    if (row < 0) throw std::invalid_argument("qsa_set_row_past_len requires row >= 0");
+    qsa_set_row_past_len_kernel<<<1, 1, 0, stream>>>(d_past_len + row, value);
+    cuda::cuda_check(cudaGetLastError(), "qsa_set_row_past_len_kernel");
+}
+
+void launch_qsa_advance_past_len(int* d_past_len, int delta, cudaStream_t stream, int rows) {
+    if (rows <= 0) throw std::invalid_argument("qsa_advance_past_len requires rows > 0");
+    qsa_advance_past_len_kernel<<<1, 1, 0, stream>>>(d_past_len, delta, rows);
     cuda::cuda_check(cudaGetLastError(), "qsa_advance_past_len_kernel");
+}
+
+void launch_qsa_read_max_row_past(const int* d_past_len, int* d_out, int rows, cudaStream_t stream) {
+    if (rows <= 0) throw std::invalid_argument("qsa_read_max_row_past requires rows > 0");
+    qsa_read_max_row_past_kernel<<<1, 1, 0, stream>>>(d_past_len, d_out, rows);
+    cuda::cuda_check(cudaGetLastError(), "qsa_read_max_row_past_kernel");
 }
 
 __global__ __launch_bounds__(256)
@@ -2453,7 +2495,7 @@ void qsa_score_decode_split_kernel(const __nv_bfloat16* idx_q,
                                    const int* d_past_len) {
     const int tid = threadIdx.x;
     const int b = blockIdx.y;
-    const int eff_past = d_past_len ? *d_past_len : past_len;
+    const int eff_past = d_past_len ? d_past_len[b] : past_len;
     const int num_vis = vis_prefix ? vis_prefix[static_cast<std::size_t>(b) * max_seq_len + eff_past] : eff_past + 1;
     const int nb = num_vis / block_size;
     if (nb <= topk_blocks) return;
@@ -2500,7 +2542,7 @@ void qsa_decode_local_topk_kernel(const std::uint32_t* scores,
     __shared__ int indices[512];
     const int tid = threadIdx.x;
     const int b = blockIdx.y;
-    const int past = d_past_len ? *d_past_len : past_len;
+    const int past = d_past_len ? d_past_len[b] : past_len;
     const int visible = vis_prefix ? vis_prefix[static_cast<std::size_t>(b) * max_seq_len + past] : past + 1;
     const int nb = visible / block_size;
     const int start = static_cast<int>(blockIdx.x) * 2048;

@@ -394,6 +394,13 @@ struct MultiLayerState {
     [[nodiscard]] const LayerStateEntry& layer(int offset) const;
 };
 
+// Persistent state tensors are [batch, ...], so one sequence's slice is contiguous and
+// moving a sequence between batch rows is a plain device copy. Slot admission and slot
+// compaction both go through these instead of re-running the sequence.
+void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
+                          const LayerStateEntry& src, int src_row, cudaStream_t stream);
+void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream);
+
 struct MultiLayerMemoryReport {
     std::vector<LayerMemoryReport> per_layer;
     std::size_t weight_pool_reserved_bytes = 0;
@@ -438,7 +445,9 @@ public:
                  void* const* layer_outputs_dev = nullptr,
                  Qwen38FlashNextLayer0Captures* layer0_captures = nullptr);
 
-    void advance_replayed_qsa_state(MultiLayerState& state, int delta = 1) const;
+    // `rows` limits the per-row cursor update to the rows the replayed step covered;
+    // 0 means every row, which is the single-sequence behaviour.
+    void advance_replayed_qsa_state(MultiLayerState& state, int delta = 1, int rows = 0) const;
 
     [[nodiscard]] const MultiLayerConfig& config() const noexcept { return config_; }
     [[nodiscard]] LayerKind layer_kind(int offset) const;

@@ -2,12 +2,14 @@
 """Scores HomeEngine short-context logits vs HF BF16 and long-context retrieval/reasoning outputs."""
 import json
 import math
+import os
+import os
 from pathlib import Path
 
 import numpy as np
 from transformers import AutoTokenizer
 
-EXL3_DIR = "local/path"
+EXL3_DIR = os.environ.get("HOMEENGINE_EXL3_MODEL_DIR", "")
 EVAL_DIR = Path("/tmp/homeengine_yarn_eval")
 
 

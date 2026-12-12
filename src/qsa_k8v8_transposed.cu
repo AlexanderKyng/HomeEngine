@@ -278,7 +278,8 @@ __global__ __launch_bounds__(128, 2) void qsa_k8v8_transposed_kernel(
     const int query = decode ? 0 : group;
     const int count_row = batch * seq_len + query;
     const int selected_count = min(max(counts[count_row], 0), max_selected);
-    const int past = d_past_len ? *d_past_len : past_len;
+    // Per-row cursor: every row is causal up to its own length, not the batch maximum.
+    const int past = d_past_len ? d_past_len[batch] : past_len;
     const int causal_limit = past + query;
     const int split = decode ? group : 0;
     const int range_start = decode ? split * kDecodeKeysPerSplit : 0;
@@ -666,6 +667,10 @@ void launch_qsa_k8v8_transposed_attention(
             decode_partials_f32, gate_f32, static_cast<__nv_bfloat16*>(output_bf16));
         cuda::cuda_check(cudaGetLastError(), "qsa_k8v8_transposed_reduce_kernel");
     }
+}
+
+std::size_t qsa_k8v8_decode_partials_row_stride() noexcept {
+    return static_cast<std::size_t>(kDecodeSplits) * kHeads * 258;
 }
 
 } // namespace homeengine::runtime
