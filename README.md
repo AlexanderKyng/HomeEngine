@@ -57,3 +57,21 @@ model), per-pass isolated GDN/QSA state (registered as distinct HUAM logical blo
 `HCWorkspaceEntry` at each extra-pass entry, `HCCrossPassMixer` before the QSA boundary
 layers, optional LoopCD-Hidden before the coda. Backbone weights are shared by
 reference across passes — never duplicated.
+
+## License
+
+HomeEngine is licensed under the Apache License, Version 2.0. The full text is
+in `LICENSE`; the copyright line and third-party attributions are in `NOTICE`.
+
+The EXL3 mul1 decoder and trellis-index extraction routines in
+`src/exl3_kernel.cu` are adapted from ExLlamaV3 under the MIT license
+(Copyright (c) 2025 Turboderp). That license text is kept verbatim in
+`LICENSES/ExLlamaV3-MIT.txt` and is unaffected by the Apache-2.0 licensing of
+the rest of the repository.
+
+Most of this code was written by AI coding agents — Mistral Vibe, Codex and
+Antigravity — working under human direction. The project owner set the
+architecture and objectives, directed the agents, selected and rejected what
+they produced, and validated the result against tests, numerical parity and
+benchmarks. Sole human authorship of every line is not claimed. Model weights,
+private datasets and agent working state are not distributed here.
