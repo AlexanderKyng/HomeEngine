@@ -6366,10 +6366,15 @@ namespace {
 
 constexpr int kSkinnyMaxSplitTiles = 256;  // max (n / 128) * SPLIT_K for split_accum (128 KB)
 constexpr int kSkinnyMaxNb = 256;          // max (n / 128) for arrival counters (1 KB)
+constexpr int kSkinnyMaxRows = 8;          // widest small-M batching the row variant serves
+constexpr int kSplitTilesForRows = 164;    // same tile budget the M=1 split-K heuristic targets
 
 struct SkinnySplitWorkspace {
     std::int32_t* accum = nullptr;
     std::uint32_t* counters = nullptr;
+    // Row variant: [tile][column][row][split], so a lane reads one (column,row) pair's
+    // splits as one contiguous run and the reducer stays vectorised.
+    std::int32_t* accum_rows = nullptr;
 };
 
 SkinnySplitWorkspace& get_skinny_workspace(int device, bool allow_alloc) {
@@ -6377,10 +6382,11 @@ SkinnySplitWorkspace& get_skinny_workspace(int device, bool allow_alloc) {
     static std::map<int, SkinnySplitWorkspace> ws_map;
     std::lock_guard<std::mutex> lock(ws_mutex);
     auto& entry = ws_map[device];
-    if (!entry.accum && allow_alloc) {
+    if ((!entry.accum || !entry.accum_rows) && allow_alloc) {
         cuda_check(cudaSetDevice(device), "skinny ws setDevice");
         std::int32_t* acc = nullptr;
         std::uint32_t* cnt = nullptr;
+        std::int32_t* acc_rows = nullptr;
         cuda_check(cudaMalloc(&acc, static_cast<std::size_t>(kSkinnyMaxSplitTiles) * 128 * sizeof(std::int32_t)),
                    "skinny ws accum");
         cuda_check(cudaMalloc(&cnt, static_cast<std::size_t>(kSkinnyMaxNb) * sizeof(std::uint32_t)),
@@ -6389,6 +6395,11 @@ SkinnySplitWorkspace& get_skinny_workspace(int device, bool allow_alloc) {
                    "skinny ws memset counters");
         entry.accum = acc;
         entry.counters = cnt;
+        cuda_check(cudaMalloc(&acc_rows,
+                              static_cast<std::size_t>(kSkinnyMaxSplitTiles) * 128 *
+                                  kSkinnyMaxRows * sizeof(std::int32_t)),
+                   "skinny ws accum_rows");
+        entry.accum_rows = acc_rows;
     }
     return entry;
 }
@@ -6528,6 +6539,187 @@ void exl3_w8a8_skinny_dp4a_svh_m1_kernel(const std::int8_t* __restrict__ act_i8,
     }
 }
 
+
+// Row variant of the skinny GEMV: the same one-pass-over-the-weights walk, but each weight
+// element is multiplied against every batch row before it is discarded. That is what makes a
+// two-row decode cost a two-row decode instead of falling back to a 128-wide tile kernel that
+// spends 63 of its 64 rows on padding. The reduction and the H128+svh epilogue are per row and
+// identical to the M=1 kernel, so a row's arithmetic does not depend on how many rows share
+// the launch.
+template <int kSplitK, int kRows>
+__global__ __launch_bounds__(128)
+void exl3_w8a8_skinny_dp4a_svh_rows_kernel(const std::int8_t* __restrict__ act_i8,
+                                           const float* __restrict__ act_scales_f32,
+                                           const std::int8_t* __restrict__ weights_nk_i8,
+                                           const float* __restrict__ w_scales_f32,
+                                           const __half* __restrict__ svh_f16,
+                                           std::int32_t* __restrict__ split_accum,
+                                           std::uint32_t* __restrict__ counters,
+                                           __nv_bfloat16* __restrict__ out_bf16,
+                                           int n,
+                                           int k) {
+    const int nb = static_cast<int>(blockIdx.x);
+    const int split = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int kl = lane & 3;
+    const int row_base = warp_id * 32 + g;
+
+    const int k_slice = k / kSplitK;
+    const int k_lo = split * k_slice;
+    const int k_slice_int4 = k_slice >> 4;
+    const int total_k_int4 = k >> 4;
+    const auto* w4 = reinterpret_cast<const int4*>(weights_nk_i8);
+
+    __shared__ int4 sh_act[kRows][128];
+    int acc[kRows][4];
+    #pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        acc[r][0] = 0;
+        acc[r][1] = 0;
+        acc[r][2] = 0;
+        acc[r][3] = 0;
+    }
+
+    for (int tile_base = 0; tile_base < k_slice_int4; tile_base += 128) {
+        const int tile_len = min(128, k_slice_int4 - tile_base);
+        if (tid < tile_len) {
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const auto* act4 = reinterpret_cast<const int4*>(
+                    act_i8 + static_cast<std::size_t>(r) * k + k_lo + (tile_base << 4));
+                sh_act[r][tid] = act4[tid];
+            }
+        }
+        __syncthreads();
+
+        for (int k4 = kl; k4 < tile_len; k4 += 4) {
+            const std::size_t k_idx = static_cast<std::size_t>(k_lo >> 4) + tile_base + k4;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int row = nb * 128 + row_base + it * 8;
+                const int4 w = __ldg(&w4[static_cast<std::size_t>(row) * total_k_int4 + k_idx]);
+                #pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    const int4 a = sh_act[r][k4];
+                    acc[r][it] = __dp4a(a.x, w.x, acc[r][it]);
+                    acc[r][it] = __dp4a(a.y, w.y, acc[r][it]);
+                    acc[r][it] = __dp4a(a.z, w.z, acc[r][it]);
+                    acc[r][it] = __dp4a(a.w, w.w, acc[r][it]);
+                }
+            }
+        }
+        if (tile_base + 128 < k_slice_int4) {
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            acc[r][it] += __shfl_xor_sync(0xffffffffu, acc[r][it], 2);
+            acc[r][it] += __shfl_xor_sync(0xffffffffu, acc[r][it], 1);
+        }
+    }
+
+    const std::size_t col_base = static_cast<std::size_t>(nb) * 128 +
+                                 static_cast<std::size_t>(lane) * 4;
+    auto apply_had_svh_store = [&](int r, int4 raw4) {
+        const float sa = act_scales_f32[r];
+        const float4 ws = *reinterpret_cast<const float4*>(w_scales_f32 + col_base);
+        const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
+        float v0 = exl3_round_bf16(static_cast<float>(raw4.x) * sa * ws.x);
+        float v1 = exl3_round_bf16(static_cast<float>(raw4.y) * sa * ws.y);
+        float v2 = exl3_round_bf16(static_cast<float>(raw4.z) * sa * ws.z);
+        float v3 = exl3_round_bf16(static_cast<float>(raw4.w) * sa * ws.w);
+        had128_warp_4elem(v0, v1, v2, v3, lane);
+        const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
+        uint2 out_u2;
+        auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+        ob[0] = __floats2bfloat162_rn(v0 * __half2float(sv[0]), v1 * __half2float(sv[1]));
+        ob[1] = __floats2bfloat162_rn(v2 * __half2float(sv[2]), v3 * __half2float(sv[3]));
+        *reinterpret_cast<uint2*>(out_bf16 + static_cast<std::size_t>(r) * n + col_base) = out_u2;
+    };
+
+    if constexpr (kSplitK == 1) {
+        auto* sh_red = reinterpret_cast<std::int32_t*>(sh_act);
+        // kRows * 128 ints of staging fits the activation tile (kRows * 128 int4).
+        __syncthreads();
+        if (kl == 0) {
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                #pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    sh_red[r * 128 + row_base + it * 8] = acc[r][it];
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const int4 raw4 = *reinterpret_cast<const int4*>(&sh_red[r * 128 + lane * 4]);
+                apply_had_svh_store(r, raw4);
+            }
+        }
+        return;
+    }
+
+    // [tile][column][row][split]
+    std::int32_t* base = split_accum +
+        (static_cast<std::size_t>(nb) * 128 +
+         static_cast<std::size_t>(row_base)) * kRows * kSplitK;
+    if (kl == 0) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                base[(static_cast<std::size_t>(it) * 8) * kRows * kSplitK + r * kSplitK + split] =
+                    acc[r][it];
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+
+    __shared__ int sh_arrived;
+    if (tid == 0) {
+        sh_arrived = static_cast<int>(atomicAdd(&counters[nb], 1u));
+    }
+    __syncthreads();
+
+    if (sh_arrived == kSplitK - 1) {
+        if (warp_id == 0) {
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                int4 sum4{0, 0, 0, 0};
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(nb) * 128 + static_cast<std::size_t>(lane) * 4 +
+                         static_cast<std::size_t>(c)) * kRows * kSplitK + r * kSplitK;
+                    #pragma unroll
+                    for (int sp = 0; sp < kSplitK; ++sp) {
+                        const int v = __ldcg(split_accum + idx + sp);
+                        if (c == 0) sum4.x += v;
+                        else if (c == 1) sum4.y += v;
+                        else if (c == 2) sum4.z += v;
+                        else sum4.w += v;
+                    }
+                }
+                apply_had_svh_store(r, sum4);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            atomicExch(&counters[nb], 0u);
+        }
+    }
+}
+
 }  // namespace
 
 namespace {
@@ -6592,7 +6784,106 @@ void exl3_w8a8_skinny_gemv_m1_from_i8(const void* svh_f16,
     cuda_check(cudaGetLastError(), "exl3_w8a8_skinny_dp4a_svh_m1_kernel");
 }
 
+
+// Picks the split-K that puts the launch near one full device's worth of blocks, then runs
+// one row-specialised instantiation. Row count is a runtime value, so the variant is selected
+// rather than templated at the call site.
+void exl3_w8a8_skinny_gemv_rows_from_i8(const void* svh_f16,
+                                        const std::int8_t* weights_nk_i8,
+                                        const float* w_scales_f32,
+                                        const std::int8_t* act_i8,
+                                        const float* act_scales_f32,
+                                        void* output_bf16,
+                                        int rows,
+                                        int n,
+                                        int k,
+                                        cudaStream_t stream) {
+    const int nb = n / 128;
+    int split_k = 1;
+    if (nb < 64 && nb <= kSkinnyMaxNb) {
+        for (int candidate : {16, 8, 4, 2}) {
+            if ((k % (candidate * 64)) == 0 && nb * candidate <= kSplitTilesForRows &&
+                nb * candidate <= kSkinnyMaxSplitTiles) {
+                split_k = candidate;
+                break;
+            }
+        }
+    }
+
+    SkinnySplitWorkspace ws{};
+    if (split_k > 1) {
+        int dev = 0;
+        cuda_check(cudaGetDevice(&dev), "skinny rows getDevice");
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool is_capturing =
+            cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone;
+        ws = get_skinny_workspace(dev, !is_capturing);
+        if (!ws.accum_rows || !ws.counters) split_k = 1;
+    }
+
+    const dim3 grid(static_cast<unsigned int>(nb), static_cast<unsigned int>(split_k));
+    const auto* svh = static_cast<const __half*>(svh_f16);
+    auto* out = static_cast<__nv_bfloat16*>(output_bf16);
+#define HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, ROWS)                                             \
+    exl3_w8a8_skinny_dp4a_svh_rows_kernel<SPLIT, ROWS><<<grid, 128, 0, stream>>>(            \
+        act_i8, act_scales_f32, weights_nk_i8, w_scales_f32, svh, ws.accum_rows, ws.counters, \
+        out, n, k)
+#define HOMEENGINE_SKINNY_ROWS_SPLIT(SPLIT)                                                  \
+    do {                                                                                     \
+        switch (rows) {                                                                      \
+            case 2: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 2); break;                             \
+            case 3: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 3); break;                             \
+            case 4: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 4); break;                             \
+            case 5: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 5); break;                             \
+            case 6: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 6); break;                             \
+            case 7: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 7); break;                             \
+            case 8: HOMEENGINE_SKINNY_ROWS_CASE(SPLIT, 8); break;                             \
+            default: throw std::invalid_argument("skinny rows: unsupported row count");       \
+        }                                                                                    \
+    } while (false)
+    switch (split_k) {
+        case 16: HOMEENGINE_SKINNY_ROWS_SPLIT(16); break;
+        case 8: HOMEENGINE_SKINNY_ROWS_SPLIT(8); break;
+        case 4: HOMEENGINE_SKINNY_ROWS_SPLIT(4); break;
+        case 2: HOMEENGINE_SKINNY_ROWS_SPLIT(2); break;
+        default: HOMEENGINE_SKINNY_ROWS_SPLIT(1); break;
+    }
+#undef HOMEENGINE_SKINNY_ROWS_SPLIT
+#undef HOMEENGINE_SKINNY_ROWS_CASE
+    cuda_check(cudaGetLastError(), "exl3_w8a8_skinny_dp4a_svh_rows_kernel");
+}
+
 }  // namespace
+
+void exl3_w8a8_skinny_linear_rows_bf16(const void* input_bf16,
+                                      const void* suh_f16,
+                                      const void* svh_f16,
+                                      const std::int8_t* weights_nk_i8,
+                                      const float* w_scales_f32,
+                                      std::int8_t* scratch_act_i8,
+                                      float* scratch_act_scale_f32,
+                                      void* output_bf16,
+                                      int rows,
+                                      int n,
+                                      int k,
+                                      cudaStream_t stream) {
+    if (n <= 0 || k <= 0 || (n % 128) != 0 || (k % 128) != 0) {
+        throw std::invalid_argument("exl3_w8a8_skinny_linear_rows_bf16: invalid dimensions");
+    }
+    if (rows < 2 || rows > kSkinnyMaxRows) {
+        throw std::invalid_argument("exl3_w8a8_skinny_linear_rows_bf16: unsupported row count");
+    }
+    if (!input_bf16 || !suh_f16 || !svh_f16 || !weights_nk_i8 || !w_scales_f32 ||
+        !scratch_act_i8 || !scratch_act_scale_f32 || !output_bf16) {
+        throw std::invalid_argument("exl3_w8a8_skinny_linear_rows_bf16: null pointer");
+    }
+    exl3_w8a8_input_transform_quant_i8_bf16(
+        input_bf16, suh_f16, scratch_act_i8, scratch_act_scale_f32, rows, k, stream);
+    exl3_w8a8_skinny_gemv_rows_from_i8(svh_f16, weights_nk_i8, w_scales_f32,
+                                       scratch_act_i8, scratch_act_scale_f32,
+                                       output_bf16, rows, n, k, stream);
+}
 
 void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
                                      const void* suh_f16,

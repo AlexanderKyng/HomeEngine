@@ -2608,6 +2608,29 @@ void run_linear_weight(LinearWeight& w,
             throw std::logic_error("EXL3 W8A8 projection scratch was not initialized");
         }
         const auto exl3 = w.exl3_w.ptrs();
+        // Widening the skinny GEMV to the widths a decode batch actually uses keeps the
+        // weight pass single and avoids the 128-row tile the generic path would spend on
+        // padding. Opt-in until measured: the generic path stays the default.
+        static const bool skinny_rows = [] {
+            const char* raw = std::getenv("HOMEENGINE_W8A8_SKINNY_ROWS");
+            return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+        }();
+        if (skinny_rows && m >= 2 && m <= 8 && (w.n % 128) == 0 && (w.k % 128) == 0) {
+            cuda::exl3_w8a8_skinny_linear_rows_bf16(
+                input.data(),
+                exl3.suh_f16,
+                exl3.svh_f16,
+                w.w8a8_prepared_i8.data_as<const std::int8_t>(),
+                w.w8a8_scale_f32.data_as<const float>(),
+                s.w8a8_act_i8->data_as<std::int8_t>(),
+                s.w8a8_act_scales_f32->data_as<float>(),
+                output.data(),
+                m,
+                w.n,
+                w.k,
+                stream);
+            return;
+        }
         if (m == 1 && (w.n % 128) == 0 && (w.k % 128) == 0) {
             cuda::exl3_w8a8_skinny_linear_m1_bf16(
                 input.data(),

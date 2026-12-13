@@ -204,6 +204,22 @@ void exl3_w8a8_skinny_linear_m1_bf16(const void* input_bf16,
                                      int n,
                                      int k,
                                      cudaStream_t stream);
+// Row variant of the same GEMV for a small batch (2 <= rows <= 8): each weight element is
+// multiplied against every row before being discarded, so the launch pays one weight pass
+// instead of rows passes, and no padding row is computed. Requires N and K multiples of 128
+// and the same INT8 activation layout the M=1 entry point writes.
+void exl3_w8a8_skinny_linear_rows_bf16(const void* input_bf16,
+                                       const void* suh_f16,
+                                       const void* svh_f16,
+                                       const std::int8_t* weights_nk_i8,
+                                       const float* w_scales_f32,
+                                       std::int8_t* scratch_act_i8,
+                                       float* scratch_act_scale_f32,
+                                       void* output_bf16,
+                                       int rows,
+                                       int n,
+                                       int k,
+                                       cudaStream_t stream);
 // Gate/up variant using independently transformed INT8 rows from the paired
 // input transform above; both projections retain the existing skinny GEMV path.
 void exl3_w8a8_skinny_gate_up_m1_bf16(const void* input_bf16,
