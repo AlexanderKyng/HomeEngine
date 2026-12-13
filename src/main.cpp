@@ -79,7 +79,6 @@ void print_usage(std::ostream& out) {
         << "                            sequences share one forward, each with its own context\n"
         << "                            length, KV cursor and recurrent state (default off)\n"
         << "      --multi-sequence-batch N  Batch rows to provision (default 4)\n"
-        << "                            Requires --no-ple: the PLE prelude is single-row today.\n"
         << "      --no-thinking --reasoning-effort high|xhigh|low|off --model-id STR\n"
         << "      --training-actor      Opt-in post-training actor mode: request-level\n"
         << "                            logprob/top-k capture, plus prompt and generated\n"

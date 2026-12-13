@@ -146,9 +146,11 @@ int main(int argc, char** argv) {
     cfg.tokenizer_dir = checkpoint + "/tokenizer-compat";
     cfg.model_id = "qwen4-multiseq-bench";
     cfg.loop_passes = 1;
-    // Both configurations run without the PLE prelude: it is single-row and a batched
-    // decode cannot use it yet, so leaving it on would compare two models.
-    cfg.enable_ple = false;
+    // The PLE/Engram prelude is now batched with the rest: it keeps one conv history and one
+    // n-gram history per row, so a batched row computes what the mono path computes for it.
+    // BENCH_PLE=1 turns it on for both configurations so the comparison stays like for like.
+    cfg.enable_ple = std::getenv("BENCH_PLE") != nullptr &&
+                     std::atoi(std::getenv("BENCH_PLE")) != 0;
     cfg.max_context = max_context;
     cfg.prefill_chunk = 256;
     cfg.max_sessions = std::max(max_concurrency, rows);

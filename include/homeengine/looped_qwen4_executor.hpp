@@ -38,6 +38,11 @@ public:
                          cudaStream_t stream) = 0;
     // `rows` bounds the per-row cursor advance to the rows a step covered; 0 means all.
     virtual void advance_replayed_state(int /*state_id*/, int /*delta*/, int /*rows*/) {}
+    // Host-side half of a replayed decode step for ranges that stage data from the host:
+    // the captured graph can only re-run kernels, so any per-step gather happens here,
+    // immediately before the launch, and advances the same host state the eager path would.
+    virtual void prefetch_decode_rows(int /*state_id*/, const std::int32_t* /*token_ids*/,
+                                      int /*rows*/, cudaStream_t /*stream*/) {}
     // Moves one sequence's persistent state between batch rows. Used to place a
     // prefilled sequence into a batch slot and to compact slots when one retires.
     virtual void copy_row(int /*dst_state*/, int /*dst_row*/, int /*src_state*/, int /*src_row*/,
@@ -94,6 +99,10 @@ public:
                  LoopedSequenceState& state,
                  cudaStream_t stream);
     void advance_replayed_state(LoopedSequenceState& state, int delta = 1, int rows = 0);
+    // Staged host data for a replayed batched decode step (currently the PLE n-gram gather).
+    // Forwarded to the prelude range only; every other range ignores it.
+    void prefetch_decode_rows(LoopedSequenceState& state, const std::int32_t* token_ids,
+                              int rows, cudaStream_t stream);
     // Row-level move/reset across the prelude, every core pass and the coda, so a whole
     // sequence can be placed into or cleared out of a batch slot.
     void copy_row(LoopedSequenceState& dst, int dst_row, const LoopedSequenceState& src,

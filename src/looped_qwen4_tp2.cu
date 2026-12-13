@@ -622,6 +622,18 @@ void LoopedQwen4Tp2Executor::advance_replayed_state(State& state, int delta, int
     impl_->exec[1]->advance_replayed_state(state.rank[1], delta, rows);
 }
 
+void LoopedQwen4Tp2Executor::prefetch_decode_rows(State& state, const std::int32_t* token_ids,
+                                                  int rows) {
+    // Rank 0 owns the PLE prelude; the rank-1 range is a pass-through proxy for it.
+    Impl& impl = *impl_;
+    for (int rank = 0; rank < 2; ++rank) {
+        cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]);
+        impl.exec[rank]->prefetch_decode_rows(state.rank[rank], token_ids, rows,
+                                              impl.streams[static_cast<std::size_t>(rank)]);
+    }
+    cudaSetDevice(impl.devices[0]);
+}
+
 void LoopedQwen4Tp2Executor::copy_row(State& dst, int dst_row, const State& src, int src_row) {
     Impl& impl = *impl_;
     for (int rank = 0; rank < 2; ++rank) {

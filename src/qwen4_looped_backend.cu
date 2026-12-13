@@ -8,6 +8,7 @@
 #include "homeengine/looped_qwen4_tp2.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/nvlink_all_reduce.hpp"
+#include "homeengine/nvtx_profile.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/qsa_attention.hpp"
 #include "homeengine/qwen38_checkpoint.hpp"
@@ -59,6 +60,15 @@ void cuda_check(cudaError_t status, const char* op) {
 
 // The decode graph can end on a device argmax instead of a full-vocabulary D2H.
 // HOMEENGINE_GPU_READOUT=0 restores the host readout for A/B work.
+
+// Opt-in switch for the batched PLE prelude. Off by default on purpose: the per-row conv and
+// n-gram state are in place, but a batched row does not yet reproduce the mono path bit for
+// bit, so enabling it silently would change the model a served batch computes.
+bool multi_sequence_ple_enabled() {
+    const char* raw = std::getenv("HOMEENGINE_MULTISEQ_PLE");
+    return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+}
+
 bool gpu_readout_enabled() {
     const char* raw = std::getenv("HOMEENGINE_GPU_READOUT");
     if (raw == nullptr || *raw == '\0') return true;
@@ -765,6 +775,67 @@ void ple_q4_update_conv_state_kernel(const __half* __restrict__ old_state,
     }
 }
 
+// Batched-decode variants: every row is an independent sequence contributing exactly one
+// token, so each row reads its own conv history slab and the sequential `normed` lookahead
+// of `ple_q4_conv_add_kernel` collapses to the row's own value. The math per row is
+// identical to the single-row kernel with t == 0, which is what keeps a batched step
+// bit-comparable with the mono path.
+__global__ __launch_bounds__(256)
+void ple_q4_conv_add_rows_kernel(const float* __restrict__ gated,
+                                 const __half* __restrict__ normed,
+                                 const __half* __restrict__ conv_weight,
+                                 const __half* __restrict__ prev_state,
+                                 const __nv_bfloat16* __restrict__ streams,
+                                 __nv_bfloat16* __restrict__ out,
+                                 int rows,
+                                 int hc_dim,
+                                 int conv_hist,
+                                 int dilation,
+                                 std::size_t state_row_stride) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int total = rows * hc_dim;
+    if (idx >= total) return;
+    const int t = idx / hc_dim;
+    const int c = idx - t * hc_dim;
+    const __half* row_state = prev_state + static_cast<std::size_t>(t) * state_row_stride;
+    float conv = 0.0f;
+    #pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+        const int source = tap * dilation;
+        const float x = source < conv_hist
+            ? __half2float(row_state[static_cast<std::size_t>(c) * conv_hist + source])
+            : __half2float(normed[static_cast<std::size_t>(t) * hc_dim + c]);
+        conv += x * __half2float(conv_weight[static_cast<std::size_t>(c) * 4 + tap]);
+    }
+    const float silu = conv / (1.0f + expf(-conv));
+    const float delta = gated[idx] + silu;
+    out[idx] = __float2bfloat16_rn(__bfloat162float(streams[idx]) + delta);
+}
+
+__global__ __launch_bounds__(256)
+void ple_q4_update_conv_state_rows_kernel(const __half* __restrict__ old_state,
+                                          const __half* __restrict__ normed,
+                                          __half* __restrict__ new_state,
+                                          int rows,
+                                          int hc_dim,
+                                          int conv_hist,
+                                          std::size_t state_row_stride) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int total = rows * hc_dim * conv_hist;
+    if (idx >= total) return;
+    const int t = idx / (hc_dim * conv_hist);
+    const int rem = idx - t * (hc_dim * conv_hist);
+    const int c = rem / conv_hist;
+    const int j = rem - c * conv_hist;
+    // One token per row: the history shifts by one and the tail is this token's normed value.
+    if (j + 1 < conv_hist) {
+        new_state[idx] = old_state[static_cast<std::size_t>(t) * state_row_stride +
+                                   static_cast<std::size_t>(c) * conv_hist + j + 1];
+    } else {
+        new_state[idx] = normed[static_cast<std::size_t>(t) * hc_dim + c];
+    }
+}
+
 class Qwen4PleModule {
 public:
     Qwen4PleModule(const std::filesystem::path& ckpt_dir,
@@ -776,7 +847,8 @@ public:
                    int ngram_size,
                    int ple_eos_id,
                    float rms_norm_eps,
-                   int max_m)
+                   int max_m,
+                   int max_decode_rows = 1)
         : gemm_(gemm),
           device_(device),
           hidden_(hidden),
@@ -786,7 +858,8 @@ public:
           conv_hist_(3 * std::max(1, ngram_size)),
           ple_eos_id_(ple_eos_id),
           eps_(rms_norm_eps),
-          max_m_(max_m) {
+          max_m_(max_m),
+          max_decode_rows_(std::max(1, max_decode_rows)) {
         const std::filesystem::path ngram_path = ckpt_dir / "ngram_embedding.safetensors";
         if (!std::filesystem::exists(ngram_path)) {
             throw std::runtime_error("qwen4_looped_backend: missing PLE table: " + ngram_path.string());
@@ -797,7 +870,6 @@ public:
             static_cast<std::size_t>(max_m_) * meta_.ngram_heads * meta_.record_bytes);
 
         cuda_check(cudaSetDevice(device_), "ple setDevice");
-        cuda_check(cudaEventCreateWithFlags(&staging_ev_, cudaEventDisableTiming), "ple staging event");
 
         const std::size_t M = static_cast<std::size_t>(max_m_);
         const std::size_t H = static_cast<std::size_t>(hidden_);
@@ -817,6 +889,7 @@ public:
             M * HC * 4,                          // ple_gated_f32
             M * HC * 2,                          // ple_normed_f16
             HC * static_cast<std::size_t>(conv_hist_) * 2,  // ple_state_scratch
+            static_cast<std::size_t>(max_decode_rows_) * HC * static_cast<std::size_t>(conv_hist_) * 2,
         };
         pool_.emplace(device_, caps);
         auto& pool = *pool_;
@@ -853,25 +926,23 @@ public:
         gated_f32_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F32, {max_m_, hc_dim_});
         normed_f16_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {max_m_, hc_dim_});
         state_scratch_ = cuda::DeviceTensor::allocate(pool, safetensors::DType::F16, {hc_dim_, conv_hist_});
-    }
-
-    ~Qwen4PleModule() {
-        if (staging_ev_) {
-            cudaSetDevice(device_);
-            cudaEventDestroy(staging_ev_);
-        }
+        state_rows_scratch_ = cuda::DeviceTensor::allocate(
+            pool, safetensors::DType::F16, {max_decode_rows_, hc_dim_, conv_hist_});
     }
 
     [[nodiscard]] int hc_dim() const noexcept { return hc_dim_; }
     [[nodiscard]] int conv_hist() const noexcept { return conv_hist_; }
     [[nodiscard]] int ple_eos_id() const noexcept { return ple_eos_id_; }
+    [[nodiscard]] int max_decode_rows() const noexcept { return max_decode_rows_; }
+    [[nodiscard]] std::size_t conv_row_stride() const noexcept {
+        return static_cast<std::size_t>(hc_dim_) * static_cast<std::size_t>(conv_hist_);
+    }
 
     void upload_rows(int seq_len,
                      std::span<const std::int32_t> token_ids,
                      std::array<std::int64_t, 2>& token_history,
                      bool& history_initialized,
-                     cudaStream_t stream,
-                     bool record_staging_event) {
+                     cudaStream_t stream) {
         if (static_cast<int>(token_ids.size()) != seq_len || seq_len <= 0 || seq_len > max_m_) {
             throw std::invalid_argument("Qwen4PleModule::upload_rows: invalid token span");
         }
@@ -883,7 +954,12 @@ public:
             throw std::runtime_error("Qwen4PleModule: PLE staging capacity exceeded");
         }
         if (staging_busy_) {
-            cuda_check(cudaEventSynchronize(staging_ev_), "ple staging sync");
+            // The staged rows are read by whatever ran on the previous stream. Draining that
+            // stream is a superset of waiting on the copy and, unlike an event handle kept
+            // across two devices, cannot be used after the context moved.
+            if (staging_stream_ != nullptr) {
+                cuda_check(cudaStreamSynchronize(staging_stream_), "ple staging drain");
+            }
             staging_busy_ = false;
         }
         auto* dst = staging_.as<std::int8_t>();
@@ -902,10 +978,8 @@ public:
         }
         cuda_check(cudaMemcpyAsync(ngram_rows_i8_.data(), dst, raw_bytes, cudaMemcpyHostToDevice, stream),
                    "ple h2d ngram rows");
-        if (record_staging_event) {
-            cuda_check(cudaEventRecord(staging_ev_, stream), "ple record staging_ev");
-            staging_busy_ = true;
-        }
+        staging_busy_ = true;
+        staging_stream_ = stream;
         token_history = {
             seq_len > 1 ? token_ids[static_cast<std::size_t>(seq_len - 2)]
                         : (history_initialized ? token_history[1] : ple_eos_id_),
@@ -914,58 +988,155 @@ public:
         history_initialized = true;
     }
 
+    // Batched decode: one token per row, each row carrying its own n-gram history. The hash
+    // is the single-token case of `hash_ngram_rows_qwen4`, run per row, so a row's row ids
+    // are exactly what the mono path would produce for the same two-token history.
+    void upload_rows_per_row(int rows,
+                             const std::int32_t* token_ids,
+                             std::int32_t* history,       // [rows][2]
+                             std::uint8_t* initialized,   // [rows]
+                             cudaStream_t stream) {
+        if (rows <= 0 || rows > max_decode_rows_ || rows > max_m_) {
+            throw std::invalid_argument("Qwen4PleModule::upload_rows_per_row: invalid row count");
+        }
+        cuda_check(cudaSetDevice(device_), "ple rows setDevice");
+        row_ids_.clear();
+        for (int r = 0; r < rows; ++r) {
+            const std::array<std::int64_t, 2> hist{history[2 * r], history[2 * r + 1]};
+            std::vector<std::uint64_t> row_rows;
+            hash_ngram_rows_qwen4(std::span<const std::int32_t>(&token_ids[r], 1), 1, hist,
+                                  initialized[r] != 0u, ple_eos_id_, meta_, row_rows);
+            row_ids_.insert(row_ids_.end(), row_rows.begin(), row_rows.end());
+            history[2 * r] = initialized[r] != 0u ? static_cast<std::int32_t>(hist[1]) : ple_eos_id_;
+            history[2 * r + 1] = token_ids[r];
+            initialized[r] = 1u;
+        }
+
+        const std::size_t raw_bytes = row_ids_.size() * static_cast<std::size_t>(meta_.record_bytes);
+        if (raw_bytes > staging_.capacity_bytes()) {
+            throw std::runtime_error("Qwen4PleModule: PLE staging capacity exceeded");
+        }
+        if (staging_busy_) {
+            // The staged rows are read by whatever ran on the previous stream. Draining that
+            // stream is a superset of waiting on the copy and, unlike an event handle kept
+            // across two devices, cannot be used after the context moved.
+            if (staging_stream_ != nullptr) {
+                cuda_check(cudaStreamSynchronize(staging_stream_), "ple staging drain");
+            }
+            staging_busy_ = false;
+        }
+        auto* dst = staging_.as<std::int8_t>();
+        for (std::size_t i = 0; i < row_ids_.size(); ++i) {
+            const std::uint64_t row = row_ids_[i];
+            const std::size_t shard = static_cast<std::size_t>(row / meta_.rows_per_shard);
+            const std::uint64_t row_in_shard = row % meta_.rows_per_shard;
+            if (shard >= meta_.shard_keys.size()) {
+                throw std::runtime_error("Qwen4PleModule: PLE row id exceeds table rows");
+            }
+            ngram_store_->load_cpu_range(
+                meta_.shard_keys[shard],
+                row_in_shard * static_cast<std::uint64_t>(meta_.record_bytes),
+                static_cast<std::size_t>(meta_.record_bytes),
+                dst + i * static_cast<std::size_t>(meta_.record_bytes));
+        }
+        cuda_check(cudaMemcpyAsync(ngram_rows_i8_.data(), dst, raw_bytes, cudaMemcpyHostToDevice, stream),
+                   "ple h2d ngram rows");
+        staging_busy_ = true;
+        staging_stream_ = stream;
+    }
+
+    // `conv_state_row0` is the first row of a [rows][hc_dim][conv_hist] slab; the sequential
+    // form below always uses row 0 because it keeps one history for the whole token span.
     void apply_preuploaded_gpu(void* streams_bf16,
                                int seq_len,
-                               cuda::DeviceTensor& conv_state,
+                               __half* conv_state_row0,
                                cudaStream_t stream) {
-        const int row_count = seq_len * meta_.ngram_heads;
-        ngram_dequant_int8_rows_kernel<<<static_cast<unsigned int>(row_count), 128, 0, stream>>>(
-            ngram_rows_i8_.data_as<const std::int8_t>(), ngram_emb_.data_as<__half>(),
-            row_count, meta_.row_dim);
-        cuda_check(cudaGetLastError(), "ngram_dequant_int8_rows_kernel");
-
-        gemm_->linear_f16(ngram_emb_.data(), key_proj_.data(), key_f16_.data(), seq_len, hc_dim_, hidden_, stream);
-        gemm_->linear_f16(ngram_emb_.data(), value_proj_.data(), value_f16_.data(), seq_len, hidden_, hidden_, stream);
-
-        ple_q4_norm_f16_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
-            key_f16_.data_as<const __half>(), norm_key_.data_as<const __nv_bfloat16>(),
-            norm_key_f32_.data_as<float>(), seq_len, hc_count_, hidden_, eps_);
-        ple_q4_norm_bf16_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(streams_bf16), norm_query_.data_as<const __nv_bfloat16>(),
-            norm_query_f32_.data_as<float>(), seq_len, hc_count_, hidden_, eps_);
-        ple_q4_gate_values_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
-            norm_query_f32_.data_as<const float>(), norm_key_f32_.data_as<const float>(),
-            value_f16_.data_as<const __half>(), gated_f32_.data_as<float>(),
-            seq_len * hc_count_, hc_count_, hidden_, 1.0f / std::sqrt(static_cast<float>(hidden_)));
-        ple_q4_norm_conv_input_kernel<<<seq_len * hc_count_, 256, 0, stream>>>(
-            gated_f32_.data_as<const float>(), norm_conv_.data_as<const __nv_bfloat16>(),
-            normed_f16_.data_as<__half>(), seq_len, hc_count_, hidden_, eps_);
+        upload_ngram_embeddings(streams_bf16, seq_len, stream);
         ple_q4_conv_add_kernel<<<(seq_len * hc_dim_ + 255) / 256, 256, 0, stream>>>(
             gated_f32_.data_as<const float>(), normed_f16_.data_as<const __half>(),
-            conv_w_.data_as<const __half>(), conv_state.data_as<const __half>(),
+            conv_w_.data_as<const __half>(), conv_state_row0,
             static_cast<const __nv_bfloat16*>(streams_bf16), static_cast<__nv_bfloat16*>(streams_bf16),
             seq_len, hc_dim_, conv_hist_, dilation_);
         ple_q4_update_conv_state_kernel<<<(hc_dim_ * conv_hist_ + 255) / 256, 256, 0, stream>>>(
-            conv_state.data_as<const __half>(), normed_f16_.data_as<const __half>(),
+            conv_state_row0, normed_f16_.data_as<const __half>(),
             state_scratch_.data_as<__half>(), seq_len, hc_dim_, conv_hist_);
         cuda_check(cudaGetLastError(), "ple kernels");
-        cuda_check(cudaMemcpyAsync(conv_state.data(), state_scratch_.data(),
-                                   conv_state.byte_size(), cudaMemcpyDeviceToDevice, stream),
+        cuda_check(cudaMemcpyAsync(conv_state_row0, state_scratch_.data(),
+                                   static_cast<std::size_t>(hc_dim_) * conv_hist_ * sizeof(__half),
+                                   cudaMemcpyDeviceToDevice, stream),
                    "ple commit conv state");
+    }
+
+    // Batched-decode application: `rows` independent sequences, one token each, with the
+    // conv history of each row at `conv_state_rows[row * row_stride_elems]`. Only the conv
+    // stage differs from the single-row path; the n-gram gather and the projection/gate
+    // stages are the same kernels indexed by row, so a row computes exactly what it would
+    // compute alone.
+    void apply_preuploaded_rows_gpu(void* streams_bf16,
+                                    int rows,
+                                    __half* conv_state_rows,
+                                    std::size_t state_row_stride,
+                                    cudaStream_t stream) {
+        upload_ngram_embeddings(streams_bf16, rows, stream);
+        __half* scratch_rows = state_rows_scratch_.data_as<__half>();
+        ple_q4_conv_add_rows_kernel<<<(rows * hc_dim_ + 255) / 256, 256, 0, stream>>>(
+            gated_f32_.data_as<const float>(), normed_f16_.data_as<const __half>(),
+            conv_w_.data_as<const __half>(), conv_state_rows,
+            static_cast<const __nv_bfloat16*>(streams_bf16), static_cast<__nv_bfloat16*>(streams_bf16),
+            rows, hc_dim_, conv_hist_, dilation_, state_row_stride);
+        ple_q4_update_conv_state_rows_kernel<<<
+            (static_cast<int>(static_cast<std::size_t>(rows) * hc_dim_ * conv_hist_) + 255) / 256,
+            256, 0, stream>>>(
+            conv_state_rows, normed_f16_.data_as<const __half>(), scratch_rows,
+            rows, hc_dim_, conv_hist_, state_row_stride);
+        cuda_check(cudaGetLastError(), "ple row kernels");
+        cuda_check(cudaMemcpyAsync(conv_state_rows, scratch_rows,
+                                   static_cast<std::size_t>(rows) * state_row_stride * sizeof(__half),
+                                   cudaMemcpyDeviceToDevice, stream),
+                   "ple commit row conv state");
     }
 
     void apply(void* streams_bf16,
                int seq_len,
                std::span<const std::int32_t> token_ids,
-               cuda::DeviceTensor& conv_state,
+               __half* conv_state_row0,
                std::array<std::int64_t, 2>& token_history,
                bool& history_initialized,
                cudaStream_t stream) {
-        upload_rows(seq_len, token_ids, token_history, history_initialized, stream, true);
-        apply_preuploaded_gpu(streams_bf16, seq_len, conv_state, stream);
+        upload_rows(seq_len, token_ids, token_history, history_initialized, stream);
+        apply_preuploaded_gpu(streams_bf16, seq_len, conv_state_row0, stream);
     }
 
 private:
+    // Everything the PLE contributes before the causal conv: the n-gram row dequantisation
+    // and the projection/norm/gate stages. Both entry points share it because these kernels
+    // already carry a row index, so batching changes nothing about them.
+    void upload_ngram_embeddings(void* streams_bf16, int rows, cudaStream_t stream) {
+        const int row_count = rows * meta_.ngram_heads;
+        ngram_dequant_int8_rows_kernel<<<static_cast<unsigned int>(row_count), 128, 0, stream>>>(
+            ngram_rows_i8_.data_as<const std::int8_t>(), ngram_emb_.data_as<__half>(),
+            row_count, meta_.row_dim);
+        cuda_check(cudaGetLastError(), "ngram_dequant_int8_rows_kernel");
+
+        gemm_->linear_f16(ngram_emb_.data(), key_proj_.data(), key_f16_.data(), rows, hc_dim_, hidden_, stream);
+        gemm_->linear_f16(ngram_emb_.data(), value_proj_.data(), value_f16_.data(), rows, hidden_, hidden_, stream);
+
+        ple_q4_norm_f16_kernel<<<rows * hc_count_, 256, 0, stream>>>(
+            key_f16_.data_as<const __half>(), norm_key_.data_as<const __nv_bfloat16>(),
+            norm_key_f32_.data_as<float>(), rows, hc_count_, hidden_, eps_);
+        ple_q4_norm_bf16_kernel<<<rows * hc_count_, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(streams_bf16), norm_query_.data_as<const __nv_bfloat16>(),
+            norm_query_f32_.data_as<float>(), rows, hc_count_, hidden_, eps_);
+        ple_q4_gate_values_kernel<<<rows * hc_count_, 256, 0, stream>>>(
+            norm_query_f32_.data_as<const float>(), norm_key_f32_.data_as<const float>(),
+            value_f16_.data_as<const __half>(), gated_f32_.data_as<float>(),
+            rows * hc_count_, hc_count_, hidden_, 1.0f / std::sqrt(static_cast<float>(hidden_)));
+        ple_q4_norm_conv_input_kernel<<<rows * hc_count_, 256, 0, stream>>>(
+            gated_f32_.data_as<const float>(), norm_conv_.data_as<const __nv_bfloat16>(),
+            normed_f16_.data_as<__half>(), rows, hc_count_, hidden_, eps_);
+        cuda_check(cudaGetLastError(), "ple projection kernels");
+    }
+
     cuda::CublasBf16Gemm* gemm_ = nullptr;
     int device_ = 0;
     int hidden_ = 2048;
@@ -979,14 +1150,53 @@ private:
     std::unique_ptr<CheckpointStore> ngram_store_;
     PleNgramMeta meta_;
     cuda::PinnedHostBuffer staging_;
-    cudaEvent_t staging_ev_ = nullptr;
     bool staging_busy_ = false;
+    cudaStream_t staging_stream_ = nullptr;  // stream the last staging upload was enqueued on
     std::vector<std::uint64_t> row_ids_;
+    // One conv-history slab per batch row for the batched-decode path; the single-row path
+    // keeps using state_scratch_. Sized at construction because a stream capture cannot
+    // allocate.
+    int max_decode_rows_ = 1;
     std::optional<cuda::DeviceBufferPool> pool_;
     cuda::DeviceTensor key_proj_, value_proj_, norm_key_, norm_query_, norm_conv_, conv_w_;
     cuda::DeviceTensor ngram_rows_i8_, ngram_emb_, key_f16_, value_f16_, norm_key_f32_, norm_query_f32_,
-        gated_f32_, normed_f16_, state_scratch_;
+        gated_f32_, normed_f16_, state_scratch_, state_rows_scratch_;
 };
+
+
+// The PLE hyper stream is one row per batch row, which outgrows the low-latency mailbox in
+// a single call. Chunking keeps every broadcast inside the mailbox capacity and keeps the
+// two ranks issuing the same number of collectives, which is what a stream capture requires.
+constexpr int kPleBroadcastChunkElements = 32768;
+
+
+// Which transport the PLE hyper-stream replica uses. A capturing stream forbids host
+// handshakes, so a captured step must use the device mailbox; an eager step keeps whichever
+// form it already used. Both ranks see the same stream state during a paired capture.
+bool ple_transport_is_device(cuda::NvlinkAllReduceBf16* all_reduce,
+                            int hc_dim,
+                            int elements,
+                            cudaStream_t stream) {
+    if (all_reduce == nullptr || (hc_dim % 128) != 0 || elements <= 0) return false;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
+        status != cudaStreamCaptureStatusNone) {
+        return true;
+    }
+    return elements <= kPleBroadcastChunkElements;
+}
+
+void ple_broadcast(cuda::NvlinkAllReduceBf16& all_reduce,
+                   int rank,
+                   void* buffer_bf16,
+                   int elements,
+                   cudaStream_t stream) {
+    auto* base = static_cast<__nv_bfloat16*>(buffer_bf16);
+    for (int off = 0; off < elements; off += kPleBroadcastChunkElements) {
+        const int take = std::min(kPleBroadcastChunkElements, elements - off);
+        all_reduce.broadcast_from_rank0(rank, base + off, take, stream);
+    }
+}
 
 struct PlePeerSync {
     PlePeerSync(int src_dev, int dst_dev) : src_device(src_dev), dst_device(dst_dev) {
@@ -1071,8 +1281,12 @@ public:
           nvlink_all_reduce_(std::move(nvlink_all_reduce)),
           scratch_pool_(device, {static_cast<std::size_t>(max_m) * hc_dim * 2}),
           state_pool_(device, [&] {
-              const std::size_t slot_bytes =
-                  static_cast<std::size_t>(ple_->hc_dim()) * ple_->conv_hist() * sizeof(std::uint16_t);
+              // One conv history per batch row: the prelude state is per sequence, and a
+              // multi-sequence state holds `multi_sequence_batch` of them.
+              const std::size_t slot_bytes = static_cast<std::size_t>(ple_->max_decode_rows()) *
+                                             static_cast<std::size_t>(ple_->hc_dim()) *
+                                             static_cast<std::size_t>(ple_->conv_hist()) *
+                                             sizeof(std::uint16_t);
               return std::vector<std::size_t>(static_cast<std::size_t>(std::max(1, max_state_slots)), slot_bytes);
           }()) {
         mid_buf_ = cuda::DeviceTensor::allocate(scratch_pool_, safetensors::DType::BF16, {max_m, hc_dim});
@@ -1089,7 +1303,7 @@ public:
         }
         auto& st = *states_[static_cast<std::size_t>(state_id)];
         active_tokens_.assign(1, token_id);
-        ple_->upload_rows(1, active_tokens_, st.token_history, st.history_initialized, upload_stream, false);
+        ple_->upload_rows(1, active_tokens_, st.token_history, st.history_initialized, upload_stream);
         pre_uploaded_state_id_ = state_id;
     }
 
@@ -1100,12 +1314,16 @@ public:
         auto st = std::make_unique<State>();
         st->s0 = layer0_->create_state(batch_size);
         st->s1 = rest_->create_state(batch_size);
+        st->rows = batch_size;
+        st->conv_row_elems = ple_->conv_row_stride();
         st->conv_state = cuda::DeviceTensor::allocate(
-            state_pool_, safetensors::DType::F16, {ple_->hc_dim(), ple_->conv_hist()});
+            state_pool_, safetensors::DType::F16, {batch_size, ple_->hc_dim(), ple_->conv_hist()});
         cuda_check(cudaSetDevice(device_), "ple create_state setDevice");
         cuda_check(cudaMemset(st->conv_state.data(), 0, st->conv_state.byte_size()), "zero ple conv_state");
         st->token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
         st->history_initialized = false;
+        st->row_history.assign(static_cast<std::size_t>(batch_size) * 2, ple_->ple_eos_id());
+        st->row_initialized.assign(static_cast<std::size_t>(batch_size), 0u);
         for (int i = 0; i < static_cast<int>(states_.size()); ++i) {
             if (!states_[static_cast<std::size_t>(i)]) {
                 states_[static_cast<std::size_t>(i)] = std::move(st);
@@ -1135,7 +1353,88 @@ public:
         cuda_check(cudaMemsetAsync(st.conv_state.data(), 0, st.conv_state.byte_size(), stream), "reset ple conv_state");
         st.token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
         st.history_initialized = false;
+        std::fill(st.row_history.begin(), st.row_history.end(), ple_->ple_eos_id());
+        std::fill(st.row_initialized.begin(), st.row_initialized.end(), std::uint8_t{0});
         if (pre_uploaded_state_id_ == state_id) pre_uploaded_state_id_ = -1;
+    }
+
+    // Moves one sequence's conv history and n-gram history between batch rows, so a
+    // prefilled sequence can be placed into a slot and an arriving one can take the freed
+    // row. Without this a multi-sequence batch would lose the PLE context of every row that
+    // changes slot -- the reason multi-sequence used to require --no-ple.
+    void copy_row(int dst_state, int dst_row, int src_state, int src_row,
+                  cudaStream_t stream) override {
+        if (dst_state == src_state && dst_row == src_row) return;
+        if (dst_state < 0 || dst_state >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(dst_state)]) return;
+        if (src_state < 0 || src_state >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(src_state)]) return;
+        auto& dst = *states_[static_cast<std::size_t>(dst_state)];
+        auto& src = *states_[static_cast<std::size_t>(src_state)];
+        if (dst_row < 0 || dst_row >= dst.rows || src_row < 0 || src_row >= src.rows) return;
+        cuda_check(cudaSetDevice(device_), "ple copy_row setDevice");
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(ple_->hc_dim()) * static_cast<std::size_t>(ple_->conv_hist()) *
+            sizeof(std::uint16_t);
+        cuda_check(cudaMemcpyAsync(static_cast<std::uint8_t*>(dst.conv_state.data()) +
+                                       static_cast<std::size_t>(dst_row) * row_bytes,
+                                   static_cast<const std::uint8_t*>(src.conv_state.data()) +
+                                       static_cast<std::size_t>(src_row) * row_bytes,
+                                   row_bytes, cudaMemcpyDeviceToDevice, stream),
+                   "ple copy_row conv_state");
+        for (int i = 0; i < 2; ++i) {
+            dst.row_history[static_cast<std::size_t>(dst_row) * 2 + i] =
+                src.row_history[static_cast<std::size_t>(src_row) * 2 + i];
+        }
+        dst.row_initialized[static_cast<std::size_t>(dst_row)] =
+            src.row_initialized[static_cast<std::size_t>(src_row)];
+    }
+
+    void reset_row(int state_id, int row, cudaStream_t stream) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) return;
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        if (row < 0 || row >= st.rows) return;
+        cuda_check(cudaSetDevice(device_), "ple reset_row setDevice");
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(ple_->hc_dim()) * static_cast<std::size_t>(ple_->conv_hist()) *
+            sizeof(std::uint16_t);
+        cuda_check(cudaMemsetAsync(static_cast<std::uint8_t*>(st.conv_state.data()) +
+                                       static_cast<std::size_t>(row) * row_bytes,
+                                   0, row_bytes, stream),
+                   "ple reset_row conv_state");
+        st.row_history[static_cast<std::size_t>(row) * 2] = ple_->ple_eos_id();
+        st.row_history[static_cast<std::size_t>(row) * 2 + 1] = ple_->ple_eos_id();
+        st.row_initialized[static_cast<std::size_t>(row)] = 0u;
+        // Row 0 also carries the scalar history the sequential (prefill) form keeps. Leaving it
+        // behind would seed the next admitted sequence from the previous prompt's tail, which is
+        // exactly the difference that made two identical prompts diverge after admission.
+        if (row == 0) {
+            st.token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
+            st.history_initialized = false;
+        }
+    }
+
+    // Host side of a replayed batched decode step: the captured graph carries the PLE kernels
+    // but not the n-gram gather, so the gather and its H2D copy run here, immediately before
+    // the launch, on the same stream. Histories advance exactly as the eager path would.
+    void prefetch_decode_rows(int state_id,
+                              const std::int32_t* token_ids,
+                              int rows,
+                              cudaStream_t stream) override {
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) {
+            throw std::runtime_error("PlePreludeRange::prefetch_decode_rows: invalid state id");
+        }
+        if (rows <= 0) return;
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        if (rows > st.rows) {
+            throw std::runtime_error("PlePreludeRange::prefetch_decode_rows: more rows than the state holds");
+        }
+        ple_->upload_rows_per_row(rows, token_ids, st.row_history.data(),
+                                  st.row_initialized.data(), stream);
+        pre_uploaded_state_id_ = state_id;
+        pre_uploaded_rows_ = rows;
     }
 
     void advance_replayed_state(int state_id, int delta, int rows) override {
@@ -1163,25 +1462,50 @@ public:
         try {
             if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
                 throw std::runtime_error("PlePreludeRange: invalid state id");
-            if (batch_size != 1 || static_cast<int>(active_tokens_.size()) != seq_len) {
-                throw std::runtime_error("PlePreludeRange::forward: batch_size != 1 or active_tokens mismatch");
+            if (batch_size < 1 || batch_size > ple_->max_decode_rows()) {
+                throw std::runtime_error("PlePreludeRange::forward: batch_size exceeds the row capacity");
+            }
+            if (batch_size == 1 && static_cast<int>(active_tokens_.size()) != seq_len) {
+                throw std::runtime_error("PlePreludeRange::forward: active_tokens mismatch");
             }
             auto& st = *states_[static_cast<std::size_t>(state_id)];
             // Note: in TP=2, mid_buf_ on rank 0 is only written at the end of layer0_ after
             // two bidirectional NVLink AllReduce barriers, so rank 1 has completed pulling step
             // t's mid_buf_ before rank 0 overwrites it on step t+1.
             layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
-            if (batch_size == 1 && seq_len == 1 && pre_uploaded_state_id_ == state_id) {
-                ple_->apply_preuploaded_gpu(mid_buf_.data(), 1, st.conv_state, stream);
-                pre_uploaded_state_id_ = -1;
+            const bool pre_uploaded = pre_uploaded_state_id_ == state_id &&
+                                      pre_uploaded_rows_ == batch_size;
+            if (batch_size == 1 && seq_len == 1 && pre_uploaded) {
+                ple_->apply_preuploaded_gpu(mid_buf_.data(), 1, st.conv_row(0), stream);
+            } else if (batch_size > 1 && pre_uploaded) {
+                // A batched decode covers one token per row; `prefetch_decode_rows` already
+                // gathered the n-gram rows and advanced each row's history.
+                ple_->apply_preuploaded_rows_gpu(
+                    mid_buf_.data(), batch_size, st.conv_row(0), ple_->conv_row_stride(), stream);
+            } else if (batch_size == 1) {
+                ple_->apply(mid_buf_.data(), seq_len, active_tokens_, st.conv_row(0),
+                            st.token_history, st.history_initialized, stream);
+                // Mirror the scalar history into row 0 so a later copy_row out of the prefill
+                // lane carries the same state the sequential path just consumed.
+                st.row_history[0] = static_cast<std::int32_t>(st.token_history[0]);
+                st.row_history[1] = static_cast<std::int32_t>(st.token_history[1]);
+                st.row_initialized[0] = st.history_initialized ? 1u : 0u;
             } else {
-                ple_->apply(mid_buf_.data(), seq_len, active_tokens_, st.conv_state, st.token_history,
-                            st.history_initialized, stream);
+                std::vector<std::int32_t> ids(active_tokens_);
+                ple_->upload_rows_per_row(batch_size, ids.data(), st.row_history.data(),
+                                          st.row_initialized.data(), stream);
+                ple_->apply_preuploaded_rows_gpu(
+                    mid_buf_.data(), batch_size, st.conv_row(0), ple_->conv_row_stride(), stream);
             }
-            if (batch_size * seq_len <= 4 && nvlink_all_reduce_ &&
-                (hc_dim_ % 128) == 0 && batch_size * seq_len * hc_dim_ <= 32768) {
-                nvlink_all_reduce_->broadcast_from_rank0(
-                    0, mid_buf_.data(), batch_size * seq_len * hc_dim_, stream);
+            pre_uploaded_state_id_ = -1;
+            pre_uploaded_rows_ = 0;
+            // A captured step cannot run a host handshake, so it takes the mailbox broadcast
+            // (chunked to the mailbox capacity); an eager step keeps the transport it was
+            // qualified with. Both ranks evaluate the same predicate on their own stream, so
+            // the two graphs still agree on the number of collectives.
+            const int ple_elements = batch_size * seq_len * hc_dim_;
+            if (ple_transport_is_device(nvlink_all_reduce_.get(), hc_dim_, ple_elements, stream)) {
+                ple_broadcast(*nvlink_all_reduce_, 0, mid_buf_.data(), ple_elements, stream);
             } else if (peer_sync_) {
                 const std::size_t bytes =
                     static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(hc_dim_) * sizeof(std::uint16_t);
@@ -1200,9 +1524,19 @@ private:
     struct State {
         int s0 = -1;
         int s1 = -1;
-        cuda::DeviceTensor conv_state;
+        int rows = 1;
+        std::size_t conv_row_elems = 0;  // hc_dim * conv_hist, fixed per module
+        cuda::DeviceTensor conv_state;   // [rows][hc_dim][conv_hist]
         std::array<std::int64_t, 2> token_history{};
         bool history_initialized = false;
+        // Per-row mirrors for a batched decode: row r keeps its own two-token history.
+        std::vector<std::int32_t> row_history;  // [rows][2]
+        std::vector<std::uint8_t> row_initialized;  // [rows], bool-packed vectors are not addressable
+
+        [[nodiscard]] __half* conv_row(int row) {
+            auto* base = static_cast<__half*>(conv_state.data());
+            return base + static_cast<std::size_t>(row) * conv_row_elems;
+        }
     };
 
     std::unique_ptr<ILoopRange> layer0_;
@@ -1212,6 +1546,7 @@ private:
     int hc_dim_ = 0;
     int total_layers_ = 0;
     int pre_uploaded_state_id_ = -1;
+    int pre_uploaded_rows_ = 0;
     std::shared_ptr<PlePeerSync> peer_sync_;
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
     cuda::DeviceBufferPool scratch_pool_;
@@ -1304,10 +1639,11 @@ public:
             throw std::runtime_error("PlePeerPreludeRange: invalid state id");
         auto& st = *states_[static_cast<std::size_t>(state_id)];
         layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
-        if (batch_size * seq_len <= 4 && nvlink_all_reduce_ &&
-            (hc_dim_ % 128) == 0 && batch_size * seq_len * hc_dim_ <= 32768) {
-            nvlink_all_reduce_->broadcast_from_rank0(
-                1, mid_buf_.data(), batch_size * seq_len * hc_dim_, stream);
+        // Same predicate and the same chunk count as rank 0, otherwise a captured pair
+        // disagrees on how many collectives each rank owes and the replay deadlocks.
+        const int ple_elements = batch_size * seq_len * hc_dim_;
+        if (ple_transport_is_device(nvlink_all_reduce_.get(), hc_dim_, ple_elements, stream)) {
+            ple_broadcast(*nvlink_all_reduce_, 1, mid_buf_.data(), ple_elements, stream);
         } else {
             const void* peer_src = nullptr;
             std::size_t bytes = 0;
@@ -1393,12 +1729,15 @@ public:
         const int max_m = cfg_.prefill_chunk;
         multi_sequence_ = cfg_.multi_sequence;
         rows_ = multi_sequence_ ? std::max(1, cfg_.multi_sequence_batch) : 1;
-        if (multi_sequence_ && cfg_.enable_ple && info.has_ple) {
-            // The Engram/PLE prelude is single-row today: its conv state, n-gram history and
-            // gate kernels carry no batch index, so batching it needs its own change. Refuse
-            // rather than silently compute a different model than the single-sequence path.
+        if (multi_sequence_ && cfg_.enable_ple && info.has_ple && !multi_sequence_ple_enabled()) {
+            // The batched prelude keeps one conv history and one n-gram history per row and no
+            // longer needs the single-row restriction to *run*, but it is not yet numerically
+            // equivalent to the mono path (see .agents/progress/night-multiseq/STATUS.md):
+            // two identical prompts in a batch still agree with each other but drift from the
+            // mono reference. Refuse rather than serve a batch that computes a different model.
             throw std::invalid_argument(
-                "qwen4_looped_backend: --multi-sequence requires --no-ple for now (PLE is single-row)");
+                "qwen4_looped_backend: --multi-sequence requires --no-ple until the batched PLE "
+                "matches the single-sequence path (HOMEENGINE_MULTISEQ_PLE=1 forces it)");
         }
         const int head_rows = rows_;
         if (vocab_ <= 0 || (vocab_ % 256) != 0) {
@@ -1718,7 +2057,7 @@ public:
                     auto ple = std::make_unique<Qwen4PleModule>(
                         probe.resolved_dir, store_, head_ranks_[0].gemm.get(), cfg_.devices[0],
                         info.hidden_size, info.hc_count, info.ngram_size, ple_eos_id,
-                        info.rms_norm_eps, max_m);
+                        info.rms_norm_eps, max_m, rows_);
                     auto wrapped = std::make_unique<PlePreludeRange>(
                         std::move(layer0), std::move(rest), std::move(ple),
                         cfg_.devices[0], max_m, hc_dim, rc.max_state_slots, count,
@@ -2111,6 +2450,13 @@ private:
 
     void run_batched_decode_step(std::vector<PendingStep>& batch) {
         const int n = static_cast<int>(batch.size());
+        // Unconditional: a replayed graph has no host-side seam, so a trace can only
+        // attribute kernels to a step width if the range is always emitted, and the width
+        // has to be in the label because a run covers several widths. NVTX3 costs a
+        // global-flag test when no profiler is attached.
+        char nvtx_label[64];
+        std::snprintf(nvtx_label, sizeof(nvtx_label), "multiseq decode step/%d", n);
+        runtime::NvtxRange nvtx_step(nvtx_label);
         ms_trace("batched step", n);
         if (n <= 0) return;
         if (n > rows_) throw std::logic_error("qwen4 multi-sequence: step wider than the batch");
@@ -2159,6 +2505,13 @@ private:
         // graph whose buffers already exist. That eager step is a real step, exactly like
         // the single-sequence path's decode warm-up.
         ms_trace("decode step begin", n);
+        // A replayed graph re-runs kernels but not host code, so the PLE's n-gram gather is
+        // done here for every step, eager or replayed, on the executor stream that the launch
+        // is ordered against. It also advances each row's two-token history, which is what the
+        // capture recorded at capture time and what the eager path would have done itself.
+        if (ple_prelude_) {
+            executor_->prefetch_decode_rows(ms_batch_, ids.data(), n);
+        }
         const bool captured = ms_graphs_.find(n) != ms_graphs_.end();
         const bool warmed = ms_warmed_.find(n) != ms_warmed_.end();
         if (!captured && !warmed) {

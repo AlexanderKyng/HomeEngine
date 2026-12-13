@@ -273,6 +273,15 @@ void LoopedQwen4Executor::copy_row(LoopedSequenceState& dst, int dst_row,
     }
 }
 
+void LoopedQwen4Executor::prefetch_decode_rows(LoopedSequenceState& state,
+                                              const std::int32_t* token_ids,
+                                              int rows,
+                                              cudaStream_t stream) {
+    if (state.prelude_state >= 0) {
+        prelude_->prefetch_decode_rows(state.prelude_state, token_ids, rows, stream);
+    }
+}
+
 void LoopedQwen4Executor::reset_row(LoopedSequenceState& state, int row, cudaStream_t stream) {
     if (state.prelude_state >= 0) prelude_->reset_row(state.prelude_state, row, stream);
     if (state.coda_state >= 0) coda_->reset_row(state.coda_state, row, stream);

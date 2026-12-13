@@ -11,8 +11,8 @@
 //
 // Usage: qwen4_multiseq_check [batch] [steps] [prompt_len_a,prompt_len_b,...]
 //   HOMEENGINE_MULTISEQ_LOGITS_DUMP=1 is set internally; the checkpoint is taken from
-//   QSA_PHASE0_CHECKPOINT (default Qwen4-35B-A3B-EXL3-6.0) and must be served with --no-ple
-//   on both sides, which this harness does by construction.
+//   QSA_PHASE0_CHECKPOINT (default Qwen4-35B-A3B-EXL3-6.0). BENCH_PLE=1 enables the
+//   PLE/Engram prelude on both sides, which is how the batched prelude is qualified.
 
 #include "homeengine/json.hpp"
 #include "homeengine/openai_server.hpp"
@@ -109,7 +109,9 @@ server::Qwen4LoopedBackendConfig base_config(const std::string& checkpoint, int 
     cfg.loop_passes = 1;
     cfg.adapter_path.clear();
     cfg.adapter_json.clear();
-    cfg.enable_ple = false;  // the PLE prelude is single-row; both sides must agree
+    // Both sides must agree, so the PLE prelude is on for both or off for both.
+    cfg.enable_ple = std::getenv("BENCH_PLE") != nullptr &&
+                     std::atoi(std::getenv("BENCH_PLE")) != 0;
     cfg.max_context = max_context;
     cfg.prefill_chunk = 256;
     cfg.multi_sequence = multi;

@@ -93,6 +93,9 @@ public:
                       State& state,
                       bool input_already_replicated = false);
     void advance_replayed_state(State& state, int delta = 1, int rows = 0);
+    // Updates the host state a replayed step cannot reach: the PLE n-gram gather for the
+    // rows this step covers, plus each row's two-token history.
+    void prefetch_decode_rows(State& state, const std::int32_t* token_ids, int rows);
     // Moves/clears one batch row's persistent state on both ranks.
     void copy_row(State& dst, int dst_row, const State& src, int src_row);
     void reset_row(State& state, int row);
