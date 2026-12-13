@@ -180,16 +180,24 @@ int main(int argc, char** argv) {
     const int max_context = 4096;
 
     // Transition mode drives the batch through 1 -> 2 -> 4 -> 2 -> 1 with a resident session
-    // that survives every change of composition. Rows have to be indistinguishable from mono
-    // there, which only makes sense if they all carry the same prompt: the single mono
-    // reference row is the target for all of them.
-    const bool transitions = std::getenv("MULTISEQ_CHECK_TRANSITIONS") != nullptr;
+    // that survives every change of composition.
+    //
+    // `MULTISEQ_CHECK_TRANSITIONS=ragged` keeps the lengths heterogeneous, so each session
+    // decodes at its own position while sharing the step with rows that started elsewhere.
+    // Every session then needs its own mono reference: with distinct prompts there is no
+    // single row that all the others must reproduce. The plain form keeps the historical
+    // equal-length behaviour, where one reference row is the target for all of them.
+    const char* transitions_env = std::getenv("MULTISEQ_CHECK_TRANSITIONS");
+    const bool transitions = transitions_env != nullptr;
+    const bool ragged = transitions && std::strcmp(transitions_env, "ragged") == 0;
     if (transitions) {
         if (batch != 4) {
             std::fprintf(stderr, "MULTISEQ_CHECK_TRANSITIONS needs batch=4, got %d\n", batch);
             return 2;
         }
-        for (auto& len : lengths) len = lengths[0];
+        if (!ragged) {
+            for (auto& len : lengths) len = lengths[0];
+        }
     }
 
     setenv("HOMEENGINE_MULTISEQ_LOGITS_DUMP", "1", 1);
@@ -219,7 +227,8 @@ int main(int argc, char** argv) {
     // Self-consistency mode: every row gets the *same* prompt, so rows differ only in
     // their slot. Identical logits across rows are then a hard requirement, and a per-row
     // kernel bug shows up without any reference run.
-    const bool same_prompt = std::getenv("MULTISEQ_CHECK_SAME_PROMPT") != nullptr || transitions;
+    const bool same_prompt = std::getenv("MULTISEQ_CHECK_SAME_PROMPT") != nullptr ||
+                             (transitions && !ragged);
     // Continuous-batching mode: requests are admitted *while* others decode and retire at
     // different steps, so slots are freed and reused under load. Combined with identical
     // prompts the acceptance test is exact -- greedy decoding of the same prompt in the same
@@ -232,6 +241,17 @@ int main(int argc, char** argv) {
     const int stagger_ms = std::getenv("MULTISEQ_CHECK_STAGGER_MS")
                                ? std::atoi(std::getenv("MULTISEQ_CHECK_STAGGER_MS"))
                                : 150;
+    // Teacher-forced walk: each session is fed the token its own mono run consumed at that
+    // step instead of the token it just drew. Every row then carries exactly the mono
+    // context, so whatever logit difference is left is arithmetic rather than state, and the
+    // greedy cascade -- one near-tie flip steering the whole rest of the stream -- cannot
+    // happen. Without it a single flipped token hides the arithmetic floor behind a
+    // divergence that grows every step.
+    const bool teacher = std::getenv("MULTISEQ_CHECK_TEACHER") != nullptr;
+    if (teacher && !transitions) {
+        std::fprintf(stderr, "MULTISEQ_CHECK_TEACHER requires MULTISEQ_CHECK_TRANSITIONS\n");
+        return 2;
+    }
     if (same_prompt) {
         std::printf("same-prompt self-consistency mode: rows must agree bit for bit\n");
         std::fflush(stdout);
@@ -342,7 +362,8 @@ int main(int argc, char** argv) {
     // width 4 down to width 1, so its stream is the longest exposure to slot changes.
     if (transitions) {
         const int k = std::max(1, (steps - 2) / 3);
-        std::printf("transitions: 5 phases of %d steps, widths 1->2->4->2->1\n", k);
+        std::printf("transitions%s%s: 5 phases of %d steps, widths 1->2->4->2->1\n",
+                    ragged ? "/ragged" : "", teacher ? " (teacher forced)" : "", k);
         std::printf("reference: %zu steps, %zu greedy tokens\n", reference[0].step_logits.size(),
                     reference[0].tokens.size());
         std::fflush(stdout);
@@ -357,7 +378,14 @@ int main(int argc, char** argv) {
         std::vector<std::vector<std::int32_t>> feed(4), produced(4), prompts;
         std::vector<std::vector<float>> prefill(4);
         std::vector<int> own(4, 0);
-        for (int i = 0; i < 4; ++i) prompts.push_back(make_prompt(*backend, lengths[0], 1));
+        // A ragged walk needs one reference per session; the equal-length walk shares row 0.
+        const auto ref_of = [&](int i) -> const PromptRun& {
+            return reference[static_cast<std::size_t>(same_prompt ? 0 : i)];
+        };
+        for (int i = 0; i < 4; ++i) {
+            prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)],
+                                          same_prompt ? 1 : i + 1));
+        }
 
         bool ok = true;
         const auto admit = [&](int i) {
@@ -367,7 +395,7 @@ int main(int argc, char** argv) {
             // The prompt goes through the same single-sequence prefill lane as the reference,
             // so this is a bit-identity check rather than a tolerance one: any difference here
             // means the admission path itself is contaminated.
-            const double mad = max_abs_diff(reference[0].step_logits[0], prefill[i]);
+            const double mad = max_abs_diff(ref_of(i).step_logits[0], prefill[i]);
             std::printf("admit session %d at width %d: prefill maxabs=%.9f %s\n", i,
                         qwen4_multi_sequence_active(*backend), mad,
                         mad == 0.0 ? "IDENTICAL" : "CONTAMINATED");
@@ -389,6 +417,25 @@ int main(int argc, char** argv) {
             std::vector<std::thread> workers;
             workers.reserve(n);
             std::atomic<std::size_t> ready{0};
+            // Reusable barrier over the phase's rows. Without it a row that finishes its k
+            // steps first stops submitting, and a peer still a step behind is then pending on a
+            // batch row that no longer has a runnable prefix: the engine cannot form the step
+            // and the phase never returns. Holding the rows in lockstep also pins the width the
+            // phase claims to measure, instead of letting the batch narrow whenever a row is a
+            // little late.
+            std::atomic<int> arrivals{0};
+            std::atomic<int> generation{0};
+            const auto step_barrier = [&]() {
+                const int gen = generation.load(std::memory_order_acquire);
+                if (arrivals.fetch_add(1, std::memory_order_acq_rel) + 1 == static_cast<int>(n)) {
+                    arrivals.store(0, std::memory_order_release);
+                    generation.fetch_add(1, std::memory_order_release);
+                } else {
+                    while (generation.load(std::memory_order_acquire) == gen) {
+                        std::this_thread::yield();
+                    }
+                }
+            };
             for (std::size_t t = 0; t < n; ++t) {
                 const int i = active[t];
                 workers.emplace_back([&, t, i] {
@@ -398,6 +445,7 @@ int main(int argc, char** argv) {
                     ready.fetch_add(1);
                     while (ready.load() < n) std::this_thread::yield();
                     for (int s = 0; s < k; ++s) {
+                        step_barrier();
                         server::IServingBackend::NextTokenRequest request;
                         request.temperature = 0.0f;
                         server::IServingBackend::NextTokenResult result;
@@ -406,7 +454,16 @@ int main(int argc, char** argv) {
                             return;
                         }
                         produced[i].push_back(result.token_id);
-                        feed[i].assign(1, result.token_id);
+                        if (teacher) {
+                            // Step `s` of this phase consumes the token mono consumed at the
+                            // same step, so the row's context stays equal to the reference's.
+                            const auto& tokens = ref_of(i).tokens;
+                            const std::size_t idx =
+                                static_cast<std::size_t>(own_before[i] + 1 + s);
+                            if (idx < tokens.size()) feed[i].assign(1, tokens[idx]);
+                        } else {
+                            feed[i].assign(1, result.token_id);
+                        }
                     }
                 });
             }
@@ -425,37 +482,57 @@ int main(int argc, char** argv) {
             // Width 1 is the only place a batched step can be required to be bit-identical to
             // mono: one row means one tile shape and no cross-row reduction, so nothing about
             // the arithmetic differs from the single-sequence path. Wider steps carry the
-            // batching floor measured by the BENCH_PLE=0 control, so they are gated on the same
-            // criteria as the steady-state comparison: same argmax and cos >= 0.99.
+            // batching floor, so they are gated on same argmax and cos >= 0.99, and the logprob
+            // shift is reported next to them because that is what a rollout consumes.
             //
             // Row `t` of a step is the `t`-th entry of `active`, because slots are always a
-            // contiguous prefix and the phases admit in ascending order. Phase D is the one
-            // where that reading depends on the slot order left by the compactions, and it is
-            // unambiguous there for a different reason: both survivors were admitted together
-            // and decode the same number of steps, so their reference rows coincide.
+            // contiguous prefix and the phases admit in ascending order.
+            //
+            // Rows that share a step index also share their input token and their context
+            // length only in the equal-length walk, so there they must agree with each other
+            // bit for bit: anything else is a row reading another row's state.
             if (recorded == k) {
-                double worst = 0.0, worst_cos = 1.0;
+                double worst = 0.0, worst_cos = 1.0, worst_kl = 0.0, worst_logp = 0.0;
+                std::vector<std::vector<std::vector<float>>> step_logits(
+                    static_cast<std::size_t>(k));
                 for (std::size_t t = 0; t < n; ++t) {
                     const int i = active[t];
                     for (int s = 0; s < k; ++s) {
                         const auto got = qwen4_multi_sequence_take_step_logits(
                             *backend, before + s, static_cast<int>(t));
+                        step_logits[static_cast<std::size_t>(s)].push_back(got);
                         const std::size_t r = static_cast<std::size_t>(own_before[i] + 1 + s);
-                        if (got.empty() || r >= reference[0].step_logits.size()) {
+                        const auto& ref_run = ref_of(i);
+                        if (got.empty() || r >= ref_run.step_logits.size()) {
                             std::printf("phase %s: session %d step %d has no reference row\n",
                                         name, i, s);
                             ok = false;
                             continue;
                         }
-                        const auto& ref = reference[0].step_logits[r];
+                        const auto& ref = ref_run.step_logits[r];
                         const double mad = max_abs_diff(ref, got);
                         const double cos = cosine(ref, got);
+                        const double kl = kl_divergence(ref, got);
                         const bool same_argmax = argmax(ref) == argmax(got);
+                        const std::vector<double> logp_ref = log_softmax(ref);
+                        const std::vector<double> logp_got = log_softmax(got);
+                        double logp_shift = 0.0;
+                        for (std::size_t v = 0; v < logp_ref.size(); ++v) {
+                            logp_shift = std::max(logp_shift, std::fabs(logp_ref[v] - logp_got[v]));
+                        }
+                        const double logp_token_ref =
+                            logp_ref[static_cast<std::size_t>(argmax(ref))];
+                        const double logp_token_got =
+                            logp_got[static_cast<std::size_t>(argmax(ref))];
                         worst = std::max(worst, mad);
                         worst_cos = std::min(worst_cos, cos);
-                        std::printf("  phase %s row %zu: cos=%.9f maxabs=%.6f argmax=%d/%d %s\n",
-                                    name, t, cos, mad, argmax(ref), argmax(got),
-                                    same_argmax ? "SAME" : "DIFF");
+                        worst_kl = std::max(worst_kl, kl);
+                        worst_logp = std::max(worst_logp, logp_shift);
+                        std::printf(
+                            "  phase %s row %zu step %d: cos=%.9f maxabs=%.6f kl=%.3e "
+                            "argmax=%d/%d logp_token=%.6f/%.6f logp_shift=%.6f %s\n",
+                            name, t, s, cos, mad, kl, argmax(ref), argmax(got), logp_token_ref,
+                            logp_token_got, logp_shift, same_argmax ? "SAME" : "DIFF");
                         if (n == 1) {
                             if (mad != 0.0) ok = false;
                         } else if (!same_argmax || cos < 0.99) {
@@ -463,7 +540,29 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                std::printf("phase %s vs mono: cos=%.9f maxabs=%.9f %s\n", name, worst_cos, worst,
+                int row_pairs = 0;
+                double worst_row = 0.0;
+                if (same_prompt) {
+                    // A ragged walk is the other way round: the rows hold different prompts, so
+                    // cross-row equality does not apply there.
+                    // Only rows that have decoded the same number of steps are comparable: they
+                    // then hold the same prompt, the same context length and the same input
+                    // token, so any difference between them is one row reading another's state.
+                    for (int s = 0; s < k; ++s) {
+                        const auto& rows = step_logits[static_cast<std::size_t>(s)];
+                        for (std::size_t u = 1; u < rows.size(); ++u) {
+                            if (own_before[active[u]] != own_before[active[0]]) continue;
+                            if (rows[u].size() != rows[0].size()) { worst_row = 1e30; break; }
+                            worst_row = std::max(worst_row, max_abs_diff(rows[0], rows[u]));
+                            ++row_pairs;
+                        }
+                    }
+                    std::printf("phase %s row-vs-row: %d pairs maxabs=%.9f %s\n", name, row_pairs,
+                                worst_row, worst_row == 0.0 ? "IDENTICAL" : "CONTAMINATED");
+                    if (worst_row != 0.0) ok = false;
+                }
+                std::printf("phase %s vs mono: cos=%.9f maxabs=%.6f kl=%.3e logp_shift=%.6f %s\n",
+                            name, worst_cos, worst, worst_kl, worst_logp,
                             worst == 0.0 ? "BIT-IDENTICAL"
                                          : (worst_cos >= 0.99 ? "within floor" : "DIVERGES"));
             } else {
@@ -498,21 +597,24 @@ int main(int argc, char** argv) {
         const auto& ref_tokens = reference[0].tokens;
         int compared = 0, matched = 0;
         for (int i = 0; i < 4; ++i) {
+            const auto& own_ref = ref_of(i).tokens;
             for (std::size_t j = 0; j < produced[i].size(); ++j) {
                 ++compared;
-                const bool same =
-                    j + 1 < ref_tokens.size() && produced[i][j] == ref_tokens[j + 1];
+                const bool same = j + 1 < own_ref.size() && produced[i][j] == own_ref[j + 1];
                 if (same) {
                     ++matched;
                 } else {
                     std::printf("session %d step %zu: mono=%d got=%d\n", i, j,
-                                j + 1 < ref_tokens.size() ? ref_tokens[j + 1] : -1,
-                                produced[i][j]);
+                                j + 1 < own_ref.size() ? own_ref[j + 1] : -1, produced[i][j]);
                 }
             }
         }
+        (void)ref_tokens;
         std::printf("transitions greedy_tokens %d/%d identical to mono\n", matched, compared);
-        if (compared == 0 || matched != compared) ok = false;
+        // A teacher-forced walk cannot be judged on its own draws: it is fed the reference
+        // stream, so a token mismatch there would mean the sampler is broken, not the batch.
+        // Its verdict is the per-step logit agreement printed above.
+        if (!teacher && (compared == 0 || matched != compared)) ok = false;
         std::printf("continuous_batching transitions %s\n", ok ? "PASS" : "FAIL");
         std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
         for (int i = 0; i < 4; ++i) {
