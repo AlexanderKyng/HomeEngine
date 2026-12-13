@@ -931,6 +931,113 @@ void launch_bf16_gemv_small_n(int rows,
     }
 }
 
+// Wide F16 projection at decode widths. `run_cublaslt_gemm` asks cuBLASLt on every call, so
+// its tile -- and with it the shape of the reduction over K -- is a function of m. The
+// narrow shapes above escape that, but n <= 256 is not where the PLE spends its time: its
+// key and value projections are n = 8192, k = 2048 and n = 2048, k = 2048, and they run once
+// per decode step at every width. A row decoded alone and the same row inside a batch come
+// out a couple of FP16 ulp apart there.
+//
+// A CUDA-core dot product is not the answer at that size -- the PLE key projection is 32 MiB
+// of weights per step, so the arithmetic only has to stay out of the way -- which means
+// keeping the tensor cores while refusing to let the tile follow m. `mma.m16n8k16` is fixed
+// at 16 rows, so every width runs through the *same* 16-row tile with rows m..15 held at
+// zero: a row meets the same ascending K order and the same 16-element hardware reduction
+// whether it is alone or one of eight. Rows 8..15 are zero at every width this kernel
+// accepts, so two of the four A registers are compile-time zeros and only the 8-row half of
+// the accumulator is ever written out.
+//
+// Padding the tile costs nothing worth naming. At m <= 8 the work is weight-traffic bound --
+// n * k * 2 bytes read exactly once, 34 us for the PLE key projection at 936 GB/s -- while
+// the padded arithmetic is 537 MFLOP against a 71 TFLOPS peak. Each weight reaches its
+// fragment straight from global memory: lane l holds row l / 4 and the K pairs 2 * (l % 4)
+// and 2 * (l % 4) + 8 of a 16x16 A block, and column l / 4 of the same K pairs of an 8x16 B
+// block, so both operands are reached with two 4-byte loads per lane and the 32 lanes cover
+// eight weight rows of 32 bytes. There is no shared-memory stage and no barrier between a
+// load and the mma that consumes it.
+constexpr int kF16DecodeWarps = 4;
+constexpr int kF16DecodeThreads = kF16DecodeWarps * 32;
+constexpr int kF16DecodeColsPerWarp = 8;
+constexpr int kF16DecodeTileCols = kF16DecodeWarps * kF16DecodeColsPerWarp;
+constexpr int kF16DecodeTileK = 16;
+
+__device__ __forceinline__ void mma_m16n8k16_f16_f16(const std::uint32_t a[4],
+                                                     const std::uint32_t b[2],
+                                                     float c[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
+
+template <typename OutT>
+__global__ __launch_bounds__(kF16DecodeThreads)
+void f16_gemm_decode_rows_kernel(const __half* __restrict__ a,
+                                 const __half* __restrict__ w_nk,
+                                 OutT* __restrict__ out,
+                                 int rows,
+                                 int n,
+                                 int k) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int frag = lane >> 2;   // A row, and B column, of this lane
+    const int k_pair = lane & 3;  // which 2-element pair of the 16-wide K block
+
+    // Rows past the batch contribute nothing, so a lane whose row is out of range reads no
+    // activation. The predicate is loop-invariant and folds into the fragment.
+    const bool live = frag < rows;
+    const __half* a_row = a + static_cast<std::size_t>(live ? frag : 0) * k;
+
+    const int col0 =
+        static_cast<int>(blockIdx.x) * kF16DecodeTileCols + warp * kF16DecodeColsPerWarp;
+    // A column past n keeps the last weight row -- a valid address -- and is dropped by the
+    // epilogue. Only the block that straddles n reaches this.
+    const int w_row = min(col0 + frag, n - 1);
+    const __half* w_ptr = w_nk + static_cast<std::size_t>(w_row) * k;
+
+    const int k_off = 2 * k_pair;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 4
+    for (int k0 = 0; k0 < k; k0 += kF16DecodeTileK) {
+        std::uint32_t av[4];
+        av[0] = live ? __ldg(reinterpret_cast<const std::uint32_t*>(a_row + k0 + k_off)) : 0u;
+        av[1] = 0u;
+        av[2] = live ? __ldg(reinterpret_cast<const std::uint32_t*>(a_row + k0 + 8 + k_off)) : 0u;
+        av[3] = 0u;
+        const std::uint32_t bv[2] = {
+            __ldg(reinterpret_cast<const std::uint32_t*>(w_ptr + k0 + k_off)),
+            __ldg(reinterpret_cast<const std::uint32_t*>(w_ptr + k0 + 8 + k_off))};
+        mma_m16n8k16_f16_f16(av, bv, acc);
+    }
+
+    if (!live) return;
+    const int col = col0 + k_off;
+    if (col >= n) return;
+    OutT* dst = out + static_cast<std::size_t>(frag) * n + col;
+    if constexpr (std::is_same_v<OutT, float>) {
+        dst[0] = acc[0];
+        if (col + 1 < n) dst[1] = acc[1];
+    } else {
+        dst[0] = __float2half_rn(acc[0]);
+        if (col + 1 < n) dst[1] = __float2half_rn(acc[1]);
+    }
+}
+
+template <typename OutT>
+void launch_f16_gemm_decode(int rows,
+                            const void* a_f16,
+                            const void* w_nk_f16,
+                            OutT* out,
+                            int n,
+                            int k,
+                            cudaStream_t stream) {
+    const int blocks = (n + kF16DecodeTileCols - 1) / kF16DecodeTileCols;
+    f16_gemm_decode_rows_kernel<OutT><<<blocks, kF16DecodeThreads, 0, stream>>>(
+        static_cast<const __half*>(a_f16), static_cast<const __half*>(w_nk_f16), out, rows, n, k);
+}
+
 // Narrow-batch router gate. Expert selection is a discrete read of the gate logits, so a
 // row that picks a different expert when it rides in a wider batch silently changes the
 // model. cuBLASLt cannot promise otherwise: its tile, and with it the shape of the
@@ -1054,6 +1161,27 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
         throw std::invalid_argument("CublasBf16Gemm dimensions must be positive");
     }
     DeviceGuard guard(device);
+    // Wide F16 projection at decode width: one 16-row tensor-core tile for every m <= 8, so a
+    // row's reduction over K cannot follow the batch. Narrower F16 shapes stay on cuBLASLt --
+    // a 16-row tile over a handful of columns has no card to fill, and the n == 1 gate would
+    // be a single block of a padded tile -- so the promise is bounded to the shapes named in
+    // `ops.hpp` rather than assumed everywhere. Prefill is m > kF16DecodeMaxRows and never
+    // reaches this.
+    if (m <= kF16DecodeMaxRows && n >= kF16DecodeMinCols && (k & 15) == 0 &&
+        a_type == CUDA_R_16F && w_type == CUDA_R_16F) {
+        if (out_type == CUDA_R_16F) {
+            launch_f16_gemm_decode<__half>(m, a_ptr, w_nk_ptr, static_cast<__half*>(out_ptr), n, k,
+                                           stream);
+            cuda_check(cudaGetLastError(), "f16_gemm_decode_rows_kernel(f16)");
+            return;
+        }
+        if (out_type == CUDA_R_32F) {
+            launch_f16_gemm_decode<float>(m, a_ptr, w_nk_ptr, static_cast<float*>(out_ptr), n, k,
+                                          stream);
+            cuda_check(cudaGetLastError(), "f16_gemm_decode_rows_kernel(f32)");
+            return;
+        }
+    }
     // Narrow projection at decode width: one kernel for rows 1..8, so a row is computed by
     // the same tree whether it rides alone or in a batch. Wider launches -- prefill chunks,
     // and anything n > 256 -- keep the general path, where the row has no such promise.

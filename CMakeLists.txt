@@ -604,6 +604,20 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(f16_decode_width_invariance_test tests/f16_decode_width_invariance_test.cu)
+    target_include_directories(f16_decode_width_invariance_test PRIVATE include)
+    target_link_libraries(f16_decode_width_invariance_test PRIVATE
+        homeengine_runtime
+        CUDA::cudart
+        CUDA::cublas
+        CUDA::cublasLt
+    )
+    add_test(NAME f16_decode_width_invariance COMMAND f16_decode_width_invariance_test)
+    set_tests_properties(f16_decode_width_invariance PROPERTIES
+        PASS_REGULAR_EXPRESSION "F16_DECODE_WIDTH_INVARIANCE_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(cpu_exl3_expert_test
         tests/cpu_exl3_expert_test.cpp
     )
