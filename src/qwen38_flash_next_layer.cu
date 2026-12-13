@@ -103,21 +103,31 @@ void gdn_causal_conv1d_silu_kernel(const __nv_bfloat16* __restrict__ mixed_qkv,
     state_ptr[3] = __float2bfloat16(h3);
 }
 
+// Causal conv1d + SiLU + q/k/v split for a single decode token, one CTA row-indexed by
+// `blockIdx.y`. The per-channel arithmetic is the same four-tap dot, the same BF16 rounding
+// before the activation and the same BF16 rounding after it, whatever the batch width: the
+// channel's history comes from that row's own conv slab and the current token from that
+// row's own slice of the packed projection.
 __global__ __launch_bounds__(256)
-void gdn_causal_conv1d_silu_m1_kernel(const __nv_bfloat16* __restrict__ mixed_qkv,
-                                      const __nv_bfloat16* __restrict__ conv_weight,
-                                      __nv_bfloat16* __restrict__ conv_state,
-                                      __nv_bfloat16* __restrict__ out_q,
-                                      __nv_bfloat16* __restrict__ out_k,
-                                      __nv_bfloat16* __restrict__ out_v,
-                                      int conv_dim,
-                                      int key_dim,
-                                      int value_dim) {
+void gdn_causal_conv1d_silu_rows_kernel(const __nv_bfloat16* __restrict__ mixed_qkv,
+                                        const __nv_bfloat16* __restrict__ conv_weight,
+                                        __nv_bfloat16* __restrict__ conv_state,
+                                        __nv_bfloat16* __restrict__ out_q,
+                                        __nv_bfloat16* __restrict__ out_k,
+                                        __nv_bfloat16* __restrict__ out_v,
+                                        int conv_dim,
+                                        int key_dim,
+                                        int value_dim,
+                                        bool has_previous_state) {
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int row = static_cast<int>(blockIdx.y);
     if (c >= conv_dim) return;
 
     const uint2 w_u2 = *reinterpret_cast<const uint2*>(conv_weight + static_cast<std::size_t>(c) * 4);
-    const uint2 s_u2 = *reinterpret_cast<const uint2*>(conv_state + static_cast<std::size_t>(c) * 4);
+    const uint2 s_u2 = has_previous_state
+                           ? *reinterpret_cast<const uint2*>(
+                                 conv_state + (static_cast<std::size_t>(row) * conv_dim + c) * 4)
+                           : make_uint2(0u, 0u);
     const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&w_u2);
     const auto* s2 = reinterpret_cast<const __nv_bfloat162*>(&s_u2);
     const float2 wf0 = __bfloat1622float2(w2[0]);
@@ -128,7 +138,8 @@ void gdn_causal_conv1d_silu_m1_kernel(const __nv_bfloat16* __restrict__ mixed_qk
     const float h0 = sf0.y;
     const float h1 = sf1.x;
     const float h2 = sf1.y;
-    const float h3 = __bfloat162float(mixed_qkv[c]);
+    const float h3 = __bfloat162float(
+        mixed_qkv[static_cast<std::size_t>(row) * conv_dim + c]);
 
     const float conv_acc = wf0.x * h0 + wf0.y * h1 + wf1.x * h2 + wf1.y * h3;
     const float conv_bf = __bfloat162float(__float2bfloat16(conv_acc));
@@ -136,29 +147,36 @@ void gdn_causal_conv1d_silu_m1_kernel(const __nv_bfloat16* __restrict__ mixed_qk
     const __nv_bfloat16 out_val = __float2bfloat16(act);
 
     if (c < key_dim) {
-        out_q[c] = out_val;
+        out_q[static_cast<std::size_t>(row) * key_dim + c] = out_val;
     } else if (c < 2 * key_dim) {
-        out_k[c - key_dim] = out_val;
+        out_k[static_cast<std::size_t>(row) * key_dim + (c - key_dim)] = out_val;
     } else {
-        out_v[c - 2 * key_dim] = out_val;
+        out_v[static_cast<std::size_t>(row) * value_dim + (c - 2 * key_dim)] = out_val;
     }
 
     uint2 out_s_u2;
     auto* os2 = reinterpret_cast<__nv_bfloat162*>(&out_s_u2);
     os2[0] = __floats2bfloat162_rn(h0, h1);
     os2[1] = __floats2bfloat162_rn(h2, h3);
-    *reinterpret_cast<uint2*>(conv_state + static_cast<std::size_t>(c) * 4) = out_s_u2;
+    *reinterpret_cast<uint2*>(conv_state + (static_cast<std::size_t>(row) * conv_dim + c) * 4) =
+        out_s_u2;
 }
 
+// The paired a/b projection at decode width. One CTA per (output column, batch row): 256
+// threads over K with a fixed strided order and a fixed 8-warp fold, so column `col` of row
+// `r` is a function of row `r`'s activation only and of nothing else. `blockIdx.y == 0` runs
+// exactly the arithmetic the single-row GEMV ran, which is what keeps the mono output frozen
+// while every wider launch lands on the same bits.
 __global__ __launch_bounds__(256)
-void bf16_gemv_ab_pair_m1_kernel(const __nv_bfloat16* __restrict__ a,
-                                 const __nv_bfloat16* __restrict__ wb_nk,
-                                 const __nv_bfloat16* __restrict__ wa_nk,
-                                 __nv_bfloat16* __restrict__ out_b,
-                                 __nv_bfloat16* __restrict__ out_a,
-                                 int n,
-                                 int k) {
+void bf16_gemv_ab_pair_rows_kernel(const __nv_bfloat16* __restrict__ a,
+                                   const __nv_bfloat16* __restrict__ wb_nk,
+                                   const __nv_bfloat16* __restrict__ wa_nk,
+                                   __nv_bfloat16* __restrict__ out_b,
+                                   __nv_bfloat16* __restrict__ out_a,
+                                   int n,
+                                   int k) {
     const int blk = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
     const bool is_a = (blk >= n);
     const int col = is_a ? (blk - n) : blk;
     const __nv_bfloat16* w_nk = is_a ? wa_nk : wb_nk;
@@ -166,7 +184,7 @@ void bf16_gemv_ab_pair_m1_kernel(const __nv_bfloat16* __restrict__ a,
 
     const int tid = static_cast<int>(threadIdx.x);
     const int k8 = k >> 3;
-    const auto* a8 = reinterpret_cast<const uint4*>(a);
+    const auto* a8 = reinterpret_cast<const uint4*>(a) + static_cast<std::size_t>(row) * k8;
     const auto* w8 = reinterpret_cast<const uint4*>(w_nk + static_cast<std::size_t>(col) * k);
     float sum = 0.0f;
     for (int i = tid; i < k8; i += 256) {
@@ -198,7 +216,7 @@ void bf16_gemv_ab_pair_m1_kernel(const __nv_bfloat16* __restrict__ a,
             total += __shfl_down_sync(0xffffffffu, total, off);
         }
         if (lane_id == 0) {
-            out[col] = __float2bfloat16_rn(total);
+            out[static_cast<std::size_t>(row) * n + col] = __float2bfloat16_rn(total);
         }
     }
 }
@@ -488,22 +506,36 @@ void gdn_delta_rule_forward_kernel(const __nv_bfloat16* __restrict__ q_bf16,
     }
 }
 
-// BV=8 coalesced decode delta-rule + fused gate math for batch=1, seq=1, head_dim=128.
-// Grid: (16 d-tiles of 8, num_v_heads) -> 256 CTAs on TP2 (3.1 waves on 82 SMs).
+// BV=8 coalesced decode delta-rule + fused gate math for seq_len=1, head_dim=128, one CTA
+// per (d-tile of 8, v_head, batch row).
+//
+// The geometry is the whole point: a row's recurrent update reduces the 128 k-rows of its
+// own [128, 128] state in a fixed order -- 8 rows per (warp, r_warp) lane, then a XOR tree
+// over the 4 lanes of the warp, then the 4 warps summed left to right -- and it reduces
+// nothing that belongs to another row. So the state a row carries out of a width-8 launch is
+// the state it carries out of a width-1 launch, bit for bit. Splitting the same 128 rows over
+// a different number of lanes is exactly what the wide kernel used to do, and that is what
+// moved the mono row by ~1e-7 whenever it shared a launch.
+//
+// Grid at TP2 / batch 1: (16, v_heads) = 256 CTAs for Qwen4-35B-A3B. 8 contiguous d per warp
+// lane group keeps a 32 B sector per access; the phase is bandwidth bound on the state
+// (0.5 FLOP/byte against a 76 FLOP/byte machine balance), so tensor cores cannot enter it:
+// each row owns a different state matrix, and that is a batched matvec, not a GEMM.
 __global__ __launch_bounds__(128)
-void gdn86_delta_rule_bv8_m1_kernel(const __nv_bfloat16* __restrict__ q_bf16,
-                                    const __nv_bfloat16* __restrict__ k_bf16,
-                                    const __nv_bfloat16* __restrict__ v_bf16,
-                                    const __nv_bfloat16* __restrict__ in_b,
-                                    const __nv_bfloat16* __restrict__ in_a,
-                                    const __nv_bfloat16* __restrict__ dt_bias,
-                                    const __nv_bfloat16* __restrict__ a_log,
-                                    float* __restrict__ recurrent_state,
-                                    __nv_bfloat16* __restrict__ out_bf16,
-                                    int num_k_heads,
-                                    int num_v_heads) {
+void gdn86_delta_rule_bv8_rows_kernel(const __nv_bfloat16* __restrict__ q_bf16,
+                                      const __nv_bfloat16* __restrict__ k_bf16,
+                                      const __nv_bfloat16* __restrict__ v_bf16,
+                                      const __nv_bfloat16* __restrict__ in_b,
+                                      const __nv_bfloat16* __restrict__ in_a,
+                                      const __nv_bfloat16* __restrict__ dt_bias,
+                                      const __nv_bfloat16* __restrict__ a_log,
+                                      float* __restrict__ recurrent_state,
+                                      __nv_bfloat16* __restrict__ out_bf16,
+                                      int num_k_heads,
+                                      int num_v_heads) {
     const int d_blk = static_cast<int>(blockIdx.x);  // 0..15
     const int v_head = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
@@ -514,6 +546,10 @@ void gdn86_delta_rule_bv8_m1_kernel(const __nv_bfloat16* __restrict__ q_bf16,
 
     const int repeat_factor = num_v_heads / num_k_heads;
     const int k_head = v_head / repeat_factor;
+    // Row `b`'s own token slot in the packed [tokens, heads] buffers, and the matching
+    // [128, 128] state slab. Both are functions of b alone, which is what makes the row's
+    // arithmetic independent of how many rows share the launch.
+    const std::size_t token_slot = static_cast<std::size_t>(b) * num_v_heads + v_head;
 
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
@@ -525,7 +561,8 @@ void gdn86_delta_rule_bv8_m1_kernel(const __nv_bfloat16* __restrict__ q_bf16,
     __shared__ float sh_out[4][8];
 
     if (warp_id == 0) {
-        const std::size_t qk_base = static_cast<std::size_t>(k_head) * 128 + lane * 4;
+        const std::size_t qk_base =
+            (static_cast<std::size_t>(b) * num_k_heads + k_head) * 128 + lane * 4;
         float q_vals[4];
         float k_vals[4];
         float q2 = 0.0f;
@@ -553,12 +590,12 @@ void gdn86_delta_rule_bv8_m1_kernel(const __nv_bfloat16* __restrict__ q_bf16,
             sh_k[r] = k_vals[c] * inv_k;
         }
         if (lane < 8) {
-            sh_v[lane] = __bfloat162float(v_bf16[static_cast<std::size_t>(v_head) * 128 + d_base + lane]);
+            sh_v[lane] = __bfloat162float(v_bf16[token_slot * 128 + d_base + lane]);
         }
         if (lane == 0) {
-            const float b_f = __bfloat162float(in_b[v_head]);
+            const float b_f = __bfloat162float(in_b[token_slot]);
             sh_beta = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-b_f))));
-            const float a_f = __bfloat162float(in_a[v_head]);
+            const float a_f = __bfloat162float(in_a[token_slot]);
             const float dt_b = __bfloat162float(dt_bias[v_head]);
             const float x = a_f + dt_b;
             const float sp = (x > 20.0f) ? x : log1pf(expf(x));
@@ -568,7 +605,7 @@ void gdn86_delta_rule_bv8_m1_kernel(const __nv_bfloat16* __restrict__ q_bf16,
     __syncthreads();
 
     const float decay_t = sh_decay;
-    float* state_head = recurrent_state + static_cast<std::size_t>(v_head) * (128ULL * 128ULL);
+    float* state_head = recurrent_state + token_slot * (128ULL * 128ULL);
 
     float s[8];
     float kv_part = 0.0f;
@@ -612,7 +649,7 @@ void gdn86_delta_rule_bv8_m1_kernel(const __nv_bfloat16* __restrict__ q_bf16,
     if (warp_id == 0 && r_warp == 0) {
         const float out_tot =
             sh_out[0][d_lane] + sh_out[1][d_lane] + sh_out[2][d_lane] + sh_out[3][d_lane];
-        out_bf16[static_cast<std::size_t>(v_head) * 128 + d] = __float2bfloat16(out_tot);
+        out_bf16[token_slot * 128 + d] = __float2bfloat16(out_tot);
     }
 }
 
@@ -2746,8 +2783,61 @@ void run_qsa_linear_weight_f32(LinearWeight& w,
     };
     cuda::exl3_linear_f32(input.data(), w.exl3_w.ptrs(), lin_s, output.data_as<float>(), m, stream);
 }
-
 }  // namespace
+
+void qwen38_gdn_decode_rows(const GdnDecodeRowsSpec& spec) {
+    if (spec.head_dim != 128) {
+        throw std::invalid_argument("qwen38_gdn_decode_rows requires head_dim == 128");
+    }
+    if (spec.rows <= 0 || spec.rows > kGdnDecodeMaxRows) {
+        throw std::invalid_argument("qwen38_gdn_decode_rows: row count outside [1, kGdnDecodeMaxRows]");
+    }
+    if (spec.num_k_heads <= 0 || spec.num_v_heads <= 0 ||
+        (spec.num_v_heads % spec.num_k_heads) != 0) {
+        throw std::invalid_argument("qwen38_gdn_decode_rows: v_heads must be a multiple of k_heads");
+    }
+    if (spec.hidden <= 0 || (spec.hidden & 7) != 0) {
+        throw std::invalid_argument("qwen38_gdn_decode_rows: hidden must be a positive multiple of 8");
+    }
+    const int key_dim = spec.num_k_heads * spec.head_dim;
+    const int value_dim = spec.num_v_heads * spec.head_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+
+    bf16_gemv_ab_pair_rows_kernel<<<dim3(spec.num_v_heads * 2, spec.rows), 256, 0, spec.stream>>>(
+        static_cast<const __nv_bfloat16*>(spec.branch_in_bf16),
+        static_cast<const __nv_bfloat16*>(spec.in_proj_b_w),
+        static_cast<const __nv_bfloat16*>(spec.in_proj_a_w),
+        static_cast<__nv_bfloat16*>(spec.out_b_bf16),
+        static_cast<__nv_bfloat16*>(spec.out_a_bf16),
+        spec.num_v_heads, spec.hidden);
+    cuda::cuda_check(cudaGetLastError(), "bf16_gemv_ab_pair_rows_kernel");
+
+    gdn_causal_conv1d_silu_rows_kernel<<<dim3((conv_dim + 255) / 256, spec.rows), 256, 0,
+                                        spec.stream>>>(
+        static_cast<const __nv_bfloat16*>(spec.mixed_qkv_bf16),
+        static_cast<const __nv_bfloat16*>(spec.conv1d_w),
+        static_cast<__nv_bfloat16*>(spec.conv_state_bf16),
+        static_cast<__nv_bfloat16*>(spec.q_bf16),
+        static_cast<__nv_bfloat16*>(spec.k_bf16),
+        static_cast<__nv_bfloat16*>(spec.v_bf16),
+        conv_dim, key_dim, value_dim, spec.has_previous_state);
+    cuda::cuda_check(cudaGetLastError(), "gdn_causal_conv1d_silu_rows_kernel");
+
+    gdn86_delta_rule_bv8_rows_kernel<<<dim3(16, spec.num_v_heads, spec.rows), 128, 0,
+                                      spec.stream>>>(
+        static_cast<const __nv_bfloat16*>(spec.q_bf16),
+        static_cast<const __nv_bfloat16*>(spec.k_bf16),
+        static_cast<const __nv_bfloat16*>(spec.v_bf16),
+        static_cast<const __nv_bfloat16*>(spec.out_b_bf16),
+        static_cast<const __nv_bfloat16*>(spec.out_a_bf16),
+        static_cast<const __nv_bfloat16*>(spec.dt_bias_bf16),
+        static_cast<const __nv_bfloat16*>(spec.a_log_bf16),
+        spec.recurrent_state_f32,
+        static_cast<__nv_bfloat16*>(spec.out_bf16),
+        spec.num_k_heads,
+        spec.num_v_heads);
+    cuda::cuda_check(cudaGetLastError(), "gdn86_delta_rule_bv8_rows_kernel");
+}
 
 struct SharedLayerExecutionContext::Impl {
     explicit Impl(const MultiLayerConfig& cfg)
@@ -3591,39 +3681,40 @@ void Qwen38FlashNextLayer0::forward(const void* input_hyper_bf16,
     // 2. Gated DeltaNet block
     run_linear_weight(impl_->in_proj_qkv, hc_s.branch_in, gs.gdn_mixed_qkv, m, lin_scratch, stream);
     run_linear_weight(impl_->in_proj_z, hc_s.branch_in, gs.gdn_z, m, lin_scratch, stream);
-    if (m == 1 && batch_size == 1 && seq_len == 1 &&
+    // A decode step is the one shape where the same row is recomputed under a different
+    // launch width depending only on how many sequences happen to be resident. It therefore
+    // has to take one route for every width. Any branch on `m` here -- a width-1 kernel trio,
+    // or a cuBLASLt tile chosen from M -- reintroduces exactly the reassociation that
+    // `qwen38_gdn_decode_rows` removes.
+    const bool gdn_decode_rows =
+        seq_len == 1 && batch_size <= kGdnDecodeMaxRows &&
         config_.linear_key_head_dim == 128 && config_.linear_value_head_dim == 128 &&
-        (H & 7) == 0) {
-        bf16_gemv_ab_pair_m1_kernel<<<local_v_heads * 2, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(hc_s.branch_in.data()),
-            static_cast<const __nv_bfloat16*>(impl_->in_proj_b_w.data()),
-            static_cast<const __nv_bfloat16*>(impl_->in_proj_a_w.data()),
-            static_cast<__nv_bfloat16*>(gs.gdn_b.data()),
-            static_cast<__nv_bfloat16*>(gs.gdn_a.data()),
-            local_v_heads, H);
-        cuda::cuda_check(cudaGetLastError(), "bf16_gemv_ab_pair_m1_kernel");
-        const int conv_blocks = (conv_dim + 255) / 256;
-        gdn_causal_conv1d_silu_m1_kernel<<<conv_blocks, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(gs.gdn_mixed_qkv.data()),
-            static_cast<const __nv_bfloat16*>(impl_->conv1d_w.data()),
-            static_cast<__nv_bfloat16*>(state.conv_state.data()),
-            static_cast<__nv_bfloat16*>(gs.gdn_q.data()),
-            static_cast<__nv_bfloat16*>(gs.gdn_k.data()),
-            static_cast<__nv_bfloat16*>(gs.gdn_v.data()),
-            conv_dim, key_dim, value_dim);
-        cuda::cuda_check(cudaGetLastError(), "gdn_causal_conv1d_silu_m1_kernel");
-        gdn86_delta_rule_bv8_m1_kernel<<<dim3(16, local_v_heads), 128, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(gs.gdn_q.data()),
-            static_cast<const __nv_bfloat16*>(gs.gdn_k.data()),
-            static_cast<const __nv_bfloat16*>(gs.gdn_v.data()),
-            static_cast<const __nv_bfloat16*>(gs.gdn_b.data()),
-            static_cast<const __nv_bfloat16*>(gs.gdn_a.data()),
-            static_cast<const __nv_bfloat16*>(impl_->dt_bias.data()),
-            static_cast<const __nv_bfloat16*>(impl_->a_log.data()),
-            state.recurrent_state.data_as<float>(),
-            static_cast<__nv_bfloat16*>(gs.gdn_core_out.data()),
-            local_k_heads, local_v_heads);
-        cuda::cuda_check(cudaGetLastError(), "gdn86_delta_rule_bv8_m1_kernel");
+        (H & 7) == 0;
+    if (gdn_decode_rows) {
+        GdnDecodeRowsSpec spec;
+        spec.branch_in_bf16 = hc_s.branch_in.data();
+        spec.in_proj_b_w = impl_->in_proj_b_w.data();
+        spec.in_proj_a_w = impl_->in_proj_a_w.data();
+        spec.out_b_bf16 = gs.gdn_b.data();
+        spec.out_a_bf16 = gs.gdn_a.data();
+        spec.mixed_qkv_bf16 = gs.gdn_mixed_qkv.data();
+        spec.conv1d_w = impl_->conv1d_w.data();
+        spec.conv_state_bf16 = state.conv_state.data();
+        spec.q_bf16 = gs.gdn_q.data();
+        spec.k_bf16 = gs.gdn_k.data();
+        spec.v_bf16 = gs.gdn_v.data();
+        spec.dt_bias_bf16 = impl_->dt_bias.data();
+        spec.a_log_bf16 = impl_->a_log.data();
+        spec.recurrent_state_f32 = state.recurrent_state.data_as<float>();
+        spec.out_bf16 = gs.gdn_core_out.data();
+        spec.rows = batch_size;
+        spec.hidden = H;
+        spec.num_k_heads = local_k_heads;
+        spec.num_v_heads = local_v_heads;
+        spec.head_dim = config_.linear_value_head_dim;
+        spec.has_previous_state = state.has_previous_state;
+        spec.stream = stream;
+        qwen38_gdn_decode_rows(spec);
     } else {
         impl_->bf16_gemm->linear(hc_s.branch_in.data(), impl_->in_proj_b_w.data(), gs.gdn_b.data(),
                                  m, local_v_heads, H, stream);

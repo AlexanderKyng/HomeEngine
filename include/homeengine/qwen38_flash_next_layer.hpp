@@ -123,6 +123,50 @@ struct Layer0Config {
 
 using GdnLayerConfig = Layer0Config;
 
+// Rows a GDN decode step accepts on the width-invariant route. Above it the width is a
+// prefill chunk rather than a decode batch, and the prefill kernels keep their tiles.
+inline constexpr int kGdnDecodeMaxRows = 8;
+
+// The GDN decode step: paired a/b projection, causal conv1d + SiLU, and the delta-rule
+// recurrence with its fused gate math, for one token per batch row.
+//
+// All three stages are row-indexed with a fixed geometry -- a row's 128 state rows and its
+// 2560-element projections are reduced in an order that is a function of the row alone -- so
+// row r of a `rows`-wide launch carries out of the step exactly the output, the recurrent
+// state and the conv history it carries out of a `rows = 1` launch. The layer takes this
+// route for every decode width on purpose: selecting between a widening kernel and a
+// cuBLASLt tile from `rows` is what used to move a row by ~1e-7 when another row joined.
+//
+// Preconditions, checked by the caller: `head_dim == 128`, `1 <= rows <= kGdnDecodeMaxRows`,
+// `num_v_heads % num_k_heads == 0`, `hidden % 8 == 0`, and the buffers laid out as the layer
+// allocates them (a/b and q/k/v/carry [rows, *], conv_state [rows, conv_dim, 4]).
+struct GdnDecodeRowsSpec {
+    const void* branch_in_bf16 = nullptr;   // [rows, hidden]
+    const void* in_proj_b_w = nullptr;      // [num_v_heads, hidden] BF16
+    const void* in_proj_a_w = nullptr;      // [num_v_heads, hidden] BF16
+    void* out_b_bf16 = nullptr;             // [rows, num_v_heads]
+    void* out_a_bf16 = nullptr;             // [rows, num_v_heads]
+    const void* mixed_qkv_bf16 = nullptr;   // [rows, conv_dim] = [rows, 2*key_dim + value_dim]
+    const void* conv1d_w = nullptr;         // [conv_dim, 4] BF16
+    void* conv_state_bf16 = nullptr;        // [rows, conv_dim, 4]
+    void* q_bf16 = nullptr;                 // [rows, key_dim]
+    void* k_bf16 = nullptr;                 // [rows, key_dim]
+    void* v_bf16 = nullptr;                 // [rows, value_dim]
+    const void* dt_bias_bf16 = nullptr;     // [num_v_heads]
+    const void* a_log_bf16 = nullptr;       // [num_v_heads]
+    float* recurrent_state_f32 = nullptr;   // [rows, num_v_heads, 128, 128]
+    void* out_bf16 = nullptr;               // [rows, value_dim]
+    int rows = 0;
+    int hidden = 0;
+    int num_k_heads = 0;
+    int num_v_heads = 0;
+    int head_dim = 0;
+    bool has_previous_state = false;
+    cudaStream_t stream = nullptr;
+};
+
+void qwen38_gdn_decode_rows(const GdnDecodeRowsSpec& spec);
+
 struct GdnLayerState {
     cuda::DeviceTensor conv_state;       // [batch, conv_dim=10240, kernel=4] BF16
     cuda::DeviceTensor recurrent_state;  // [batch, num_v_heads=48, k_dim=128, v_dim=128] FP32

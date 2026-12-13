@@ -618,6 +618,20 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(gdn_decode_width_invariance_test tests/gdn_decode_width_invariance_test.cu)
+    target_include_directories(gdn_decode_width_invariance_test PRIVATE include)
+    target_link_libraries(gdn_decode_width_invariance_test PRIVATE
+        homeengine_runtime
+        CUDA::cudart
+        CUDA::cublas
+        CUDA::cublasLt
+    )
+    add_test(NAME gdn_decode_width_invariance COMMAND gdn_decode_width_invariance_test)
+    set_tests_properties(gdn_decode_width_invariance PROPERTIES
+        PASS_REGULAR_EXPRESSION "GDN_DECODE_WIDTH_INVARIANCE_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(cpu_exl3_expert_test
         tests/cpu_exl3_expert_test.cpp
     )
