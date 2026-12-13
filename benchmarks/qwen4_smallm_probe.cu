@@ -23,7 +23,6 @@
 #include "homeengine/exl3_kernel.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/activation_quantization.hpp"
-#include "homeengine/ops.hpp"
 #include "homeengine/w8a8_gemm.hpp"
 
 #include <cuda_bf16.h>
@@ -34,6 +33,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <random>
 #include <stdexcept>
@@ -169,7 +169,8 @@ int main(int argc, char** argv) {
 
     const Prepared p = make_prepared(n, k);
     constexpr int kWideRows = 4;
-constexpr int kRepeats = 200;
+    constexpr int kMaxRows = 8;
+    constexpr int kRepeats = 200;
 
     std::vector<__nv_bfloat16> in1 = make_input_rows(1, k);
     std::vector<__nv_bfloat16> in4 = make_input_rows(kWideRows, k);
@@ -467,9 +468,11 @@ constexpr int kRepeats = 200;
 
 
     // ---- 6. Dense BF16/F16 cuBLASLt GEMMs --------------------------------------
-    // `run_cublaslt_gemm` re-plans on every call, so its tile — and with it the shape of
-    // the reduction — is a function of m. Three of these shapes also take an explicit
-    // m == 1 shortcut, which is a different kernel entirely.
+    // `run_cublaslt_gemm` re-plans on every call, so for the shapes it serves its tile -- and
+    // with it the shape of the reduction -- is a function of m. The narrow shapes leave it
+    // for a GEMV (n == 1 at every width, n <= 256 up to the width cap), so the PLE F16
+    // projections and the HC up projection below are what is still compared across a
+    // cuBLASLt retune.
     std::printf("\n[6] dense BF16/F16 GEMMs through CublasBf16Gemm: m = 1 vs m = %d\n", kWideRows);
     {
         struct Case { const char* name; int n; int k; bool f16; };
@@ -544,6 +547,112 @@ constexpr int kRepeats = 200;
                 d_o4b.download(o4);
             }
             report(c.name, o1, first_row(o4, c.n));
+        }
+    }
+
+    // ---- 7. The final HC down projection across every decode width ---------------
+    // n = 256, k = 8192 is the dense projection narrow enough to take the m == 1 shortcut
+    // inside `run_cublaslt_gemm` (n <= 256, k % 8 == 0) and the shape a decode batch of 1..8
+    // rows hits on every step. The rows replicate one input, so a row that moves with the
+    // launch width moves because of the launch, not because of the data.
+    std::printf("\n[7] final HC down bf16 n=%d k=%d, %d replicated rows\n", kHcLowrank, kHcDim,
+                kMaxRows);
+    {
+        std::mt19937 rng(51327u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        std::vector<__nv_bfloat16> hrow(static_cast<std::size_t>(kHcDim));
+        for (auto& v : hrow) v = __float2bfloat16_rn(nd(rng));
+        std::vector<__nv_bfloat16> hrows(static_cast<std::size_t>(kMaxRows) * kHcDim);
+        for (int r = 0; r < kMaxRows; ++r) {
+            std::copy(hrow.begin(), hrow.end(),
+                      hrows.begin() + static_cast<std::size_t>(r) * kHcDim);
+        }
+        std::vector<__nv_bfloat16> hw(static_cast<std::size_t>(kHcLowrank) * kHcDim);
+        for (auto& v : hw) v = __float2bfloat16_rn(nd(rng));
+
+        Dev<__nv_bfloat16> d_a(hrows.size()), d_hw(hw.size());
+        Dev<__nv_bfloat16> d_o(static_cast<std::size_t>(kMaxRows) * kHcLowrank);
+        d_a.upload(hrows);
+        d_hw.upload(hw);
+        homeengine::cuda::CublasBf16Gemm gemm(device);
+
+        // Bits, not values: a one-ulp difference is exactly what a reordered reduction
+        // produces, and it has to be counted rather than averaged away.
+        std::vector<std::vector<std::uint16_t>> out_bits(static_cast<std::size_t>(kMaxRows) + 1);
+        for (int width = 1; width <= kMaxRows; ++width) {
+            check(cudaMemsetAsync(d_o.ptr, 0, d_o.count * sizeof(__nv_bfloat16), stream), "zero hc");
+            gemm.linear(d_a.ptr, d_hw.ptr, d_o.ptr, width, kHcLowrank, kHcDim, stream);
+            check(cudaStreamSynchronize(stream), "sync hc down");
+            std::vector<__nv_bfloat16> got(static_cast<std::size_t>(width) * kHcLowrank);
+            check(cudaMemcpy(got.data(), d_o.ptr, got.size() * sizeof(__nv_bfloat16),
+                             cudaMemcpyDeviceToHost),
+                  "read hc down");
+            out_bits[static_cast<std::size_t>(width)].assign(got.size(), 0);
+            std::memcpy(out_bits[static_cast<std::size_t>(width)].data(), got.data(),
+                        got.size() * sizeof(std::uint16_t));
+
+            int differing = 0, worst_ulp = 0, differing_rows = 0;
+            for (int r = 0; r < width; ++r) {
+                int row_differing = 0;
+                for (int c = 0; c < kHcLowrank; ++c) {
+                    const std::size_t idx = static_cast<std::size_t>(r) * kHcLowrank + c;
+                    const std::uint16_t batched = out_bits[static_cast<std::size_t>(width)][idx];
+                    const std::uint16_t alone = out_bits[1][static_cast<std::size_t>(c)];
+                    if (batched == alone) continue;
+                    ++row_differing;
+                    worst_ulp = std::max(worst_ulp, std::abs(static_cast<int>(batched) -
+                                                             static_cast<int>(alone)));
+                }
+                if (row_differing != 0) ++differing_rows;
+                differing += row_differing;
+            }
+            std::printf("  width %d vs width 1: %d/%d outputs, %d/%d rows, worst %d ulp %s\n", width,
+                        differing, width * kHcLowrank, differing_rows, width, worst_ulp,
+                        differing == 0 ? "BIT-IDENTICAL" : "DIFFERS");
+        }
+
+        // Per-call cost, host-side plan included: the current wide path re-plans cuBLASLt on
+        // every launch, and that cost is part of what a step pays.
+        const auto median_us = [&](int width) {
+            const auto enqueue = [&] {
+                gemm.linear(d_a.ptr, d_hw.ptr, d_o.ptr, width, kHcLowrank, kHcDim, stream);
+            };
+            for (int i = 0; i < 8; ++i) enqueue();
+            check(cudaStreamSynchronize(stream), "sync hc warmup");
+            std::vector<float> samples;
+            for (int rep = 0; rep < 7; ++rep) {
+                cudaEvent_t a = nullptr, b = nullptr;
+                check(cudaEventCreate(&a), "ev a");
+                check(cudaEventCreate(&b), "ev b");
+                check(cudaEventRecord(a, stream), "record a");
+                for (int i = 0; i < kRepeats; ++i) enqueue();
+                check(cudaEventRecord(b, stream), "record b");
+                check(cudaEventSynchronize(b), "sync b");
+                float ms = 0.0f;
+                check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+                samples.push_back(ms * 1000.0f / static_cast<float>(kRepeats));
+                cudaEventDestroy(a);
+                cudaEventDestroy(b);
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        std::printf("  kernel time, %d repeats, CUDA events (us/call)\n", kRepeats);
+        for (int width = 1; width <= kMaxRows; ++width) {
+            std::printf("  HC down m=%d                      %8.2f\n", width, median_us(width));
+        }
+
+        // The width-1 output is the contract: a dump captured before a change to the m == 1
+        // shortcut has to reappear byte for byte after it.
+        if (const char* path = std::getenv("SMALLM_PROBE_HC_DOWN_DUMP")) {
+            std::FILE* file = std::fopen(path, "wb");
+            if (file == nullptr) throw std::runtime_error(std::string("open ") + path);
+            for (int width = 1; width <= kMaxRows; ++width) {
+                const auto& row = out_bits[static_cast<std::size_t>(width)];
+                std::fwrite(row.data(), sizeof(std::uint16_t), row.size(), file);
+            }
+            std::fclose(file);
+            std::printf("  widths 1..%d written to %s\n", kMaxRows, path);
         }
     }
 
