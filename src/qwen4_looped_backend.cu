@@ -1806,15 +1806,17 @@ public:
         const int max_m = cfg_.prefill_chunk;
         multi_sequence_ = cfg_.multi_sequence;
         rows_ = multi_sequence_ ? std::max(1, cfg_.multi_sequence_batch) : 1;
-        if (multi_sequence_ && cfg_.enable_ple && info.has_ple && !multi_sequence_ple_enabled()) {
-            // The batched prelude keeps one conv history and one n-gram history per row and no
-            // longer needs the single-row restriction to *run*, but it is not yet numerically
-            // equivalent to the mono path (see .agents/progress/night-multiseq/STATUS.md):
-            // two identical prompts in a batch still agree with each other but drift from the
-            // mono reference. Refuse rather than serve a batch that computes a different model.
+        if (multi_sequence_ && cfg_.enable_ple && info.has_ple && rows_ < 2 &&
+            !multi_sequence_ple_enabled()) {
+            // The batched prelude is qualified at widths >= 2: prefill is bit-identical to the
+            // mono path and a decode step matches it to the m>1 accumulation floor. A one-row
+            // batched step is not qualified -- the two ranks part company before the prelude's
+            // mailbox exchange, so a concurrency-1 batch hangs. Refuse that width rather than
+            // serve or hang on it.
             throw std::invalid_argument(
-                "qwen4_looped_backend: --multi-sequence requires --no-ple until the batched PLE "
-                "matches the single-sequence path (HOMEENGINE_MULTISEQ_PLE=1 forces it)");
+                "qwen4_looped_backend: --multi-sequence with PLE needs a batch of at least two "
+                "rows (--multi-sequence-batch >= 2); a one-row batched step is not qualified "
+                "(HOMEENGINE_MULTISEQ_PLE=1 forces it)");
         }
         const int head_rows = rows_;
         if (vocab_ <= 0 || (vocab_ % 256) != 0) {
