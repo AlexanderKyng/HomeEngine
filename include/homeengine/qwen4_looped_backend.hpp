@@ -51,8 +51,7 @@ struct Qwen4LoopedBackendConfig {
     // Off by default; the single-sequence path is unchanged when it is off.
     bool multi_sequence = false;
     // Batch rows (concurrent sequences) to provision. Every per-layer state slot is sized
-    // for this many rows at `max_context`, so this is what mostly bounds VRAM. PLE/Engram
-    // needs at least 2: the one-row batched step is not qualified.
+    // for this many rows at `max_context`, so this is what mostly bounds VRAM.
     int multi_sequence_batch = 4;
 };
 

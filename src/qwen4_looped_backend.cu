@@ -61,14 +61,6 @@ void cuda_check(cudaError_t status, const char* op) {
 // The decode graph can end on a device argmax instead of a full-vocabulary D2H.
 // HOMEENGINE_GPU_READOUT=0 restores the host readout for A/B work.
 
-// Opt-in switch for the batched PLE prelude. Off by default on purpose: the per-row conv and
-// n-gram state are in place, but a batched row does not yet reproduce the mono path bit for
-// bit, so enabling it silently would change the model a served batch computes.
-bool multi_sequence_ple_enabled() {
-    const char* raw = std::getenv("HOMEENGINE_MULTISEQ_PLE");
-    return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
-}
-
 bool gpu_readout_enabled() {
     const char* raw = std::getenv("HOMEENGINE_GPU_READOUT");
     if (raw == nullptr || *raw == '\0') return true;
@@ -1482,22 +1474,36 @@ public:
                  int batch_size,
                  int seq_len,
                  cudaStream_t stream) override {
+        // Set by whichever branch below hands this step's hyper stream to the peer. A step that
+        // fails before that point must still push, or the peer spins in the NVLink mailbox while
+        // this rank unwinds -- see the catch block.
+        bool peer_released = false;
         try {
             if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
                 throw std::runtime_error("PlePreludeRange: invalid state id");
             if (batch_size < 1 || batch_size > ple_->max_decode_rows()) {
                 throw std::runtime_error("PlePreludeRange::forward: batch_size exceeds the row capacity");
             }
-            if (batch_size == 1 && static_cast<int>(active_tokens_.size()) != seq_len) {
-                throw std::runtime_error("PlePreludeRange::forward: active_tokens mismatch");
+            const bool pre_uploaded = pre_uploaded_state_id_ == state_id &&
+                                      pre_uploaded_rows_ == batch_size;
+            // `active_tokens_` is the sequential lane's token span. Only the branches that hash
+            // it themselves consume it; a pre-uploaded step carries its own tokens from
+            // `prepare_m1_token`/`prefetch_decode_rows`, and demanding a match here rejected the
+            // mono-case of a batched decode (span still holding the prefill chunk, seq_len 1),
+            // which left one rank unwinding while the other waited for a push that never came.
+            if (!pre_uploaded) {
+                const int span = batch_size == 1 ? seq_len : batch_size;
+                if (static_cast<int>(active_tokens_.size()) != span) {
+                    throw std::runtime_error("PlePreludeRange::forward: active_tokens mismatch");
+                }
             }
             auto& st = *states_[static_cast<std::size_t>(state_id)];
             // Note: in TP=2, mid_buf_ on rank 0 is only written at the end of layer0_ after
             // two bidirectional NVLink AllReduce barriers, so rank 1 has completed pulling step
             // t's mid_buf_ before rank 0 overwrites it on step t+1.
+            ple_trace("0", "prelude enter", batch_size * seq_len * hc_dim_, "");
             layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
-            const bool pre_uploaded = pre_uploaded_state_id_ == state_id &&
-                                      pre_uploaded_rows_ == batch_size;
+            ple_trace("0", "layer0 done", batch_size * seq_len * hc_dim_, "");
             if (pre_uploaded) {
                 // One token per row, at every width. `prepare_m1_token` (mono) and
                 // `prefetch_decode_rows` (batched) have already gathered the n-gram rows and
@@ -1531,15 +1537,31 @@ public:
             const int ple_elements = batch_size * seq_len * hc_dim_;
             if (ple_transport_is_device(nvlink_all_reduce_.get(), hc_dim_, ple_elements, stream)) {
                 ple_broadcast(*nvlink_all_reduce_, 0, mid_buf_.data(), ple_elements, stream);
+                peer_released = true;
                 ple_trace("0", "mailbox push", ple_elements, "device");
             } else if (peer_sync_) {
                 const std::size_t bytes = static_cast<std::size_t>(batch_size) *
                                           static_cast<std::size_t>(seq_len) *
                                           static_cast<std::size_t>(hc_dim_) * sizeof(std::uint16_t);
                 peer_sync_->publish_ready(mid_buf_.data(), bytes, stream);
+                peer_released = true;
             }
             rest_->forward(st.s1, mid_buf_.data(), output_hyper_bf16, batch_size, seq_len, stream);
         } catch (...) {
+            // The peer has already been told to wait for this step's hyper stream, and a rank
+            // that waits on the NVLink mailbox cannot be cancelled from the host: it spins in
+            // the pull kernel indefinitely. Release it with a push of the same width so both
+            // ranks fail the step instead of one deadlocking the other. The peer's output for
+            // the step is discarded with the error, so stale contents are harmless here.
+            if (!peer_released) {
+                const int ple_elements = batch_size * seq_len * hc_dim_;
+                if (ple_transport_is_device(nvlink_all_reduce_.get(), hc_dim_, ple_elements, stream)) {
+                    try {
+                        ple_broadcast(*nvlink_all_reduce_, 0, mid_buf_.data(), ple_elements, stream);
+                    } catch (...) {
+                    }
+                }
+            }
             if (peer_sync_) {
                 peer_sync_->abort(std::current_exception());
             }
@@ -1712,6 +1734,7 @@ public:
         if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
             throw std::runtime_error("PlePeerPreludeRange: invalid state id");
         auto& st = *states_[static_cast<std::size_t>(state_id)];
+        ple_trace("1", "prelude enter", batch_size * seq_len * hc_dim_, "");
         layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
         // Same predicate and the same chunk count as rank 0, otherwise a captured pair
         // disagrees on how many collectives each rank owes and the replay deadlocks.
@@ -1806,18 +1829,7 @@ public:
         const int max_m = cfg_.prefill_chunk;
         multi_sequence_ = cfg_.multi_sequence;
         rows_ = multi_sequence_ ? std::max(1, cfg_.multi_sequence_batch) : 1;
-        if (multi_sequence_ && cfg_.enable_ple && info.has_ple && rows_ < 2 &&
-            !multi_sequence_ple_enabled()) {
-            // The batched prelude is qualified at widths >= 2: prefill is bit-identical to the
-            // mono path and a decode step matches it to the m>1 accumulation floor. A one-row
-            // batched step is not qualified -- the two ranks part company before the prelude's
-            // mailbox exchange, so a concurrency-1 batch hangs. Refuse that width rather than
-            // serve or hang on it.
-            throw std::invalid_argument(
-                "qwen4_looped_backend: --multi-sequence with PLE needs a batch of at least two "
-                "rows (--multi-sequence-batch >= 2); a one-row batched step is not qualified "
-                "(HOMEENGINE_MULTISEQ_PLE=1 forces it)");
-        }
+
         const int head_rows = rows_;
         if (vocab_ <= 0 || (vocab_ % 256) != 0) {
             throw std::runtime_error("qwen4_looped_backend: vocab_size must be positive and divisible by 256 for TP=2");
@@ -2438,8 +2450,8 @@ private:
             if (moved != nullptr) moved->slot = slot;
         }
         cuda::DeviceGuard guard(cfg_.devices[0]);
-        executor_->reset_row(ms_batch_, active > 0 ? active - 1 : 0);
-        ms_active_ = active > 0 ? active - 1 : 0;
+        executor_->reset_row(ms_batch_, last);
+        ms_active_ = last;
         ms_done_cv_.notify_all();
     }
 

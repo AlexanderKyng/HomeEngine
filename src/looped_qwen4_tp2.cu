@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
@@ -41,6 +42,17 @@ public:
 private:
     int previous_ = -1;
 };
+
+bool tp2_trace_on() {
+    static const bool enabled = std::getenv("HOMEENGINE_TP2_TRACE") != nullptr;
+    return enabled;
+}
+
+void tp2_trace(int rank, const char* what, int tokens) {
+    if (!tp2_trace_on()) return;
+    std::fprintf(stderr, "[tp2] rank%d %s tokens=%d\n", rank, what, tokens);
+    std::fflush(stderr);
+}
 
 void enable_peer_access(int from, int to) {
     int can = 0;
@@ -294,14 +306,17 @@ struct LoopedQwen4Tp2Executor::Impl {
                     }
                     std::exception_ptr err;
                     try {
+                        const int elems = task.batch_size * task.seq_len * ch.hc_hidden;
+                        tp2_trace(r, "task", elems);
                         if (task.use_nvlink_bcast) {
-                            const int elems = task.batch_size * task.seq_len * ch.hc_hidden;
                             cfg.nvlink_all_reduce->broadcast_from_rank0(
                                 r, const_cast<void*>(task.input_bf16), elems,
                                 streams[static_cast<std::size_t>(r)]);
+                            tp2_trace(r, "input bcast launched", elems);
                         } else if (task.wait_ev_in) {
                             cuda_check(cudaStreamWaitEvent(streams[static_cast<std::size_t>(r)], ev_in, 0),
                                        "wait ev_in");
+                            tp2_trace(r, "ev_in awaited", elems);
                         }
                         exec[static_cast<std::size_t>(r)]->forward(
                             task.input_bf16, task.output_bf16,
