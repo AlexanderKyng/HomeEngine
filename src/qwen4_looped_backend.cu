@@ -2418,13 +2418,17 @@ private:
         const int slot = session.slot;
         if (slot < 0) return;
         session.slot = -1;
-        ms_slots_[static_cast<std::size_t>(slot)] = nullptr;
-        // Keep the active rows contiguous: the last active row moves down into the hole.
-        int last = -1;
-        for (int i = rows_ - 1; i >= 0; --i) {
+        // Highest occupied row with `slot` still counted: that is the row this release leaves
+        // vacant, either because it is the retiring row itself or because it moves down into
+        // the hole. Reading the highest row *after* clearing `slot` reported one row too few
+        // whenever the last row retired, so the active count dropped by two and `reset_row`
+        // zeroed a row that was still decoding.
+        int last = slot;
+        for (int i = rows_ - 1; i > slot; --i) {
             if (ms_slots_[static_cast<std::size_t>(i)] != nullptr) { last = i; break; }
         }
-        const int active = last + 1;
+        ms_slots_[static_cast<std::size_t>(slot)] = nullptr;
+        // Keep the active rows contiguous: the last active row moves down into the hole.
         if (slot < last) {
             cuda::DeviceGuard guard(cfg_.devices[0]);
             executor_->copy_row(ms_batch_, slot, ms_batch_, last);
