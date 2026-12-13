@@ -21,6 +21,7 @@
 
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/exl3_kernel.hpp"
+#include "homeengine/ops.hpp"
 #include "homeengine/activation_quantization.hpp"
 #include "homeengine/ops.hpp"
 #include "homeengine/w8a8_gemm.hpp"
@@ -33,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -167,6 +169,7 @@ int main(int argc, char** argv) {
 
     const Prepared p = make_prepared(n, k);
     constexpr int kWideRows = 4;
+constexpr int kRepeats = 200;
 
     std::vector<__nv_bfloat16> in1 = make_input_rows(1, k);
     std::vector<__nv_bfloat16> in4 = make_input_rows(kWideRows, k);
@@ -408,6 +411,139 @@ int main(int argc, char** argv) {
             d_xm_fused1.download(xm_fused1);
             report("fused m=1 vs generic m=1", xm_gen1, xm_fused1);
             report("generic m=1 vs generic m=4", xm_gen1, first_row(xm_gen4, kHcHidden));
+        }
+    }
+
+
+    // ---- 5. Epilogue cost -------------------------------------------------------
+    // The fixed epilogue drops two conversions per output element, so the small-M
+    // projections should not regress. Repeated CUDA-event samples, warm cache.
+    std::printf("\n[5] kernel time, %d repeats, CUDA events (us/call)\n", kRepeats);
+    {
+        const auto time_it = [&](const std::function<void()>& enqueue) {
+            for (int i = 0; i < 8; ++i) enqueue();
+            check(cudaStreamSynchronize(stream), "sync warmup");
+            std::vector<float> samples;
+            for (int rep = 0; rep < 7; ++rep) {
+                cudaEvent_t a = nullptr, b = nullptr;
+                check(cudaEventCreate(&a), "ev a");
+                check(cudaEventCreate(&b), "ev b");
+                check(cudaEventRecord(a, stream), "record a");
+                for (int i = 0; i < kRepeats; ++i) enqueue();
+                check(cudaEventRecord(b, stream), "record b");
+                check(cudaEventSynchronize(b), "sync b");
+                float ms = 0.0f;
+                check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+                samples.push_back(ms * 1000.0f / static_cast<float>(kRepeats));
+                cudaEventDestroy(a);
+                cudaEventDestroy(b);
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+
+        const double skinny1 = time_it([&] {
+            homeengine::cuda::exl3_w8a8_skinny_linear_m1_bf16(
+                d_in1.ptr, d_suh.ptr, d_svh.ptr, d_w.ptr, d_ws.ptr, d_act_i8.ptr,
+                d_act_scale.ptr, d_out_skinny1.ptr, n, k, stream);
+        });
+        const double rows4 = time_it([&] {
+            homeengine::cuda::exl3_w8a8_skinny_linear_rows_bf16(
+                d_in4.ptr, d_suh.ptr, d_svh.ptr, d_w.ptr, d_ws.ptr, d_act_i8.ptr,
+                d_act_scale.ptr, d_out_skinny4.ptr, kWideRows, n, k, stream);
+        });
+        const double generic4 = time_it([&] {
+            homeengine::cuda::exl3_w8a8_input_transform_quant_i8_bf16(
+                d_in4.ptr, d_suh.ptr, d_act_i8.ptr, d_act_scale.ptr, kWideRows, k, stream);
+            w8a8.matmul_prepared_raw(d_act_i8.ptr, d_w.ptr, d_accum.ptr, kWideRows, n, k, stream);
+            homeengine::cuda::exl3_w8a8_dequant_output_transform_bf16(
+                d_accum.ptr, d_act_scale.ptr, d_ws.ptr, d_svh.ptr, d_out_generic4.ptr, kWideRows, n,
+                stream);
+        });
+        std::printf("  skinny m=1 GEMV                    %8.2f\n", skinny1);
+        std::printf("  skinny rows m=%d                    %8.2f\n", kWideRows, rows4);
+        std::printf("  generic triplet m=%d                %8.2f\n", kWideRows, generic4);
+    }
+
+
+    // ---- 6. Dense BF16/F16 cuBLASLt GEMMs --------------------------------------
+    // `run_cublaslt_gemm` re-plans on every call, so its tile — and with it the shape of
+    // the reduction — is a function of m. Three of these shapes also take an explicit
+    // m == 1 shortcut, which is a different kernel entirely.
+    std::printf("\n[6] dense BF16/F16 GEMMs through CublasBf16Gemm: m = 1 vs m = %d\n", kWideRows);
+    {
+        struct Case { const char* name; int n; int k; bool f16; };
+        const Case cases[] = {
+            {"PLE key_proj   f16 n=8192 k=2048", 8192, 2048, true},
+            {"PLE value_proj f16 n=2048 k=2048", 2048, 2048, true},
+            {"final HC down  bf16 n=256 k=8192", 256, 8192, false},
+            {"final HC up    bf16 n=8192 k=256", 8192, 256, false},
+        };
+        for (const auto& c : cases) {
+            const std::size_t kn = static_cast<std::size_t>(c.k);
+            const std::size_t nn = static_cast<std::size_t>(c.n);
+            std::mt19937 rng(91027u + static_cast<unsigned>(c.n));
+            std::normal_distribution<float> nd(0.0f, 0.05f);
+
+            std::vector<__nv_bfloat16> hrow_bf(static_cast<std::size_t>(c.k));
+            for (auto& v : hrow_bf) v = __float2bfloat16_rn(nd(rng));
+            std::vector<__half> hrow_h(static_cast<std::size_t>(c.k));
+            for (std::size_t i = 0; i < kn; ++i) hrow_h[i] = __float2half_rn(__bfloat162float(hrow_bf[i]));
+
+            // w_nk is [n, k] row-major in both dtypes.
+            std::vector<__nv_bfloat16> w_bf(nn * kn);
+            std::vector<__half> w_h(nn * kn);
+            for (std::size_t i = 0; i < nn * kn; ++i) {
+                const float v = nd(rng);
+                w_bf[i] = __float2bfloat16_rn(v);
+                w_h[i] = __float2half_rn(v);
+            }
+
+            const std::size_t wide_n = static_cast<std::size_t>(kWideRows) * nn;
+            Dev<__nv_bfloat16> d_a1b(kn), d_a4b(kn * kWideRows);
+            Dev<__half> d_a1h(kn), d_a4h(kn * kWideRows);
+            Dev<__nv_bfloat16> d_wb(nn * kn);
+            Dev<__half> d_wh(nn * kn);
+            Dev<__nv_bfloat16> d_o1b(nn), d_o4b(wide_n);
+            Dev<__half> d_o1h(nn), d_o4h(wide_n);
+
+            std::vector<__nv_bfloat16> a4b(kn * kWideRows);
+            std::vector<__half> a4h(kn * kWideRows);
+            for (int r = 0; r < kWideRows; ++r) {
+                std::copy(hrow_bf.begin(), hrow_bf.end(),
+                          a4b.begin() + static_cast<std::size_t>(r) * kn);
+                std::copy(hrow_h.begin(), hrow_h.end(),
+                          a4h.begin() + static_cast<std::size_t>(r) * kn);
+            }
+            d_a1b.upload(hrow_bf);
+            d_a4b.upload(a4b);
+            d_a1h.upload(hrow_h);
+            d_a4h.upload(a4h);
+            d_wb.upload(w_bf);
+            d_wh.upload(w_h);
+
+            std::vector<__nv_bfloat16> o1, o4;
+            if (c.f16) {
+                homeengine::cuda::CublasBf16Gemm gemm(device);
+                gemm.linear_f16(d_a1h.ptr, d_wh.ptr, d_o1h.ptr, 1, c.n, c.k, stream);
+                gemm.linear_f16(d_a4h.ptr, d_wh.ptr, d_o4h.ptr, kWideRows, c.n, c.k, stream);
+                check(cudaStreamSynchronize(stream), "sync f16");
+                std::vector<__half> r1, r4;
+                d_o1h.download(r1);
+                d_o4h.download(r4);
+                o1.resize(nn);
+                o4.resize(wide_n);
+                for (std::size_t i = 0; i < nn; ++i) o1[i] = __float2bfloat16_rn(__half2float(r1[i]));
+                for (std::size_t i = 0; i < wide_n; ++i) o4[i] = __float2bfloat16_rn(__half2float(r4[i]));
+            } else {
+                homeengine::cuda::CublasBf16Gemm gemm(device);
+                gemm.linear(d_a1b.ptr, d_wb.ptr, d_o1b.ptr, 1, c.n, c.k, stream);
+                gemm.linear(d_a4b.ptr, d_wb.ptr, d_o4b.ptr, kWideRows, c.n, c.k, stream);
+                check(cudaStreamSynchronize(stream), "sync bf16");
+                d_o1b.download(o1);
+                d_o4b.download(o4);
+            }
+            report(c.name, o1, first_row(o4, c.n));
         }
     }
 
