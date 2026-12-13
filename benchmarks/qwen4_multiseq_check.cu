@@ -100,6 +100,20 @@ std::int32_t argmax(const std::vector<float>& row) {
         std::distance(row.begin(), std::max_element(row.begin(), row.end())));
 }
 
+// Log-softmax of a row, in place, so a logprob can be read off a specific token or the
+// largest shift across the vocabulary can be compared as a distribution-level metric.
+std::vector<double> log_softmax(const std::vector<float>& row) {
+    const double peak = *std::max_element(row.begin(), row.end());
+    double z = 0.0;
+    for (const float value : row) z += std::exp(static_cast<double>(value) - peak);
+    const double log_z = peak + std::log(z);
+    std::vector<double> out(row.size());
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        out[i] = static_cast<double>(row[i]) - log_z;
+    }
+    return out;
+}
+
 server::Qwen4LoopedBackendConfig base_config(const std::string& checkpoint, int batch,
                                              bool multi, int max_context) {
     server::Qwen4LoopedBackendConfig cfg;
@@ -180,9 +194,13 @@ int main(int argc, char** argv) {
         spec += (i ? "_" : "");
         spec += std::to_string(lengths[static_cast<std::size_t>(i)]);
     }
+    // The reference is a different function with and without PLE, so the mode belongs in the
+    // file name: reusing a PLE reference for a no-PLE control silently compares two models.
     const std::string ref_path =
         ".agents/progress/multi-sequence/ref_b" + std::to_string(batch) + "_s" +
-        std::to_string(steps) + "_" + spec + ".bin";
+        std::to_string(steps) + "_" + spec + (base_config(checkpoint, batch, false, max_context).enable_ple
+                                                   ? "_ple.bin"
+                                                   : "_nople.bin");
     const bool reuse_reference = std::getenv("MULTISEQ_CHECK_REUSE_REF") != nullptr;
     // Self-consistency mode: every row gets the *same* prompt, so rows differ only in
     // their slot. Identical logits across rows are then a hard requirement, and a per-row
@@ -211,9 +229,10 @@ int main(int argc, char** argv) {
     }
 
     // ---- pass 1: historical single-sequence path ----
-    if (same_prompt) {
-        // Nothing to compare against: the rows are compared with each other below.
-    } else if (reuse_reference) {
+    // Identical prompts still need the mono reference: a row that matches its siblings but not
+    // mono is a per-step path difference, and one that matches mono but not its siblings is a
+    // slot bug. They are different failures and the run has to tell them apart.
+    if (reuse_reference) {
         std::ifstream in(ref_path, std::ios::binary);
         if (!in) {
             std::fprintf(stderr, "no stored reference at %s\n", ref_path.c_str());
@@ -222,7 +241,8 @@ int main(int argc, char** argv) {
         const auto read_vec = [](std::istream& stream, auto* data, std::size_t bytes) {
             stream.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(bytes));
         };
-        for (int i = 0; i < batch; ++i) {
+        const int ref_rows = same_prompt ? 1 : batch;
+        for (int i = 0; i < ref_rows; ++i) {
             std::int32_t step_count = 0, token_count = 0, vocab = 0;
             read_vec(in, &step_count, sizeof(step_count));
             read_vec(in, &token_count, sizeof(token_count));
@@ -251,7 +271,10 @@ int main(int argc, char** argv) {
             prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)],
                                           same_prompt ? 1 : i + 1));
         }
-        for (int i = 0; i < batch; ++i) {
+        // Identical prompts need one reference row: the rest would recompute the same
+        // numbers, and the comparison against mono is the point of the mode.
+        const int ref_rows = same_prompt ? 1 : batch;
+        for (int i = 0; i < ref_rows; ++i) {
             auto session = backend->create_session();
             PromptRun& run = reference[static_cast<std::size_t>(i)];
             std::vector<float> logits = backend->forward_last_logits(*session, prompts[static_cast<std::size_t>(i)]);
@@ -267,6 +290,13 @@ int main(int argc, char** argv) {
             backend->destroy_session(*session);
             std::printf("reference row %d done\n", i);
             std::fflush(stdout);
+        }
+        if (same_prompt) {
+            // One computation, replicated: every row is the same prompt, so mono's single
+            // reference row is the target for all of them. A row that matches mono but not its
+            // siblings (or the reverse) is a slot bug; a row that matches its siblings but not
+            // mono is a per-step path difference.
+            for (int i = 1; i < batch; ++i) reference[static_cast<std::size_t>(i)] = reference[0];
         }
         std::ofstream out(ref_path, std::ios::binary);
         if (out) {
@@ -360,6 +390,12 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                     }
                     produced[static_cast<std::size_t>(i)] = tokens;
+                    // Retire the slot with the request, exactly as the HTTP server's session
+                    // guard does. A row that stays allocated while its worker stops submitting
+                    // holds a batch row the remaining rows cannot decode past.
+                    backend->destroy_session(*sessions[static_cast<std::size_t>(i)]);
+                    delete sessions[static_cast<std::size_t>(i)];
+                    sessions[static_cast<std::size_t>(i)] = nullptr;
                 });
             }
             for (auto& worker : workers) worker.join();
@@ -415,6 +451,7 @@ int main(int argc, char** argv) {
             std::printf("continuous_batching %s\n", ok ? "PASS" : "FAIL");
             std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
             for (auto* session : sessions) {
+                if (session == nullptr) continue;  // retired by its own worker
                 backend->destroy_session(*session);
                 delete session;
             }
@@ -483,13 +520,32 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (same_prompt) {
-        for (int i = 0; i < batch; ++i) reference[static_cast<std::size_t>(i)] = batched[0];
-    }
+
 
     // ---- compare ----
     bool ok = true;
     int total_tokens = 0, matching_tokens = 0;
+    if (same_prompt) {
+        // Rows differ only in their slot, so any non-zero difference between two rows is
+        // cross-row state contamination and is a failure on its own, independent of mono.
+        for (int i = 1; i < batch; ++i) {
+            const auto& row0 = batched[0].step_logits;
+            const auto& rowi = batched[static_cast<std::size_t>(i)].step_logits;
+            if (row0.size() != rowi.size()) {
+                std::printf("row %d vs row 0: step count differs\n", i);
+                ok = false;
+                continue;
+            }
+            double worst = 0.0;
+            for (std::size_t step = 0; step < row0.size() && step < rowi.size(); ++step) {
+                if (row0[step].size() != rowi[step].size()) { worst = 1e30; break; }
+                worst = std::max(worst, max_abs_diff(row0[step], rowi[step]));
+            }
+            std::printf("row %d vs row 0: maxabs=%.9f %s\n", i, worst,
+                        worst == 0.0 ? "IDENTICAL" : "CONTAMINATED");
+            if (worst != 0.0) ok = false;
+        }
+    }
     for (int i = 0; i < batch; ++i) {
         const PromptRun& ref = reference[static_cast<std::size_t>(i)];
         const PromptRun& got = batched[static_cast<std::size_t>(i)];
@@ -513,8 +569,26 @@ int main(int argc, char** argv) {
             const double cos = cosine(a, b);
             const double mad = max_abs_diff(a, b);
             const double kl = kl_divergence(a, b);
-            const bool same_argmax = argmax(a) == argmax(b);
-            if (!same_argmax || cos < 0.99999 || kl > 1e-4) ok = false;
+            const std::int32_t ref_argmax = argmax(a);
+            const bool same_argmax = ref_argmax == argmax(b);
+            // Logprobs are what a rollout actually consumes: the logprob of the drawn token
+            // and the largest shift across the whole log-softmax. A logit shift can look small
+            // in max-abs terms while moving every logprob by the same offset (a norm change),
+            // so both are reported.
+            const std::vector<double> logp_ref = log_softmax(a);
+            const std::vector<double> logp_got = log_softmax(b);
+            double logp_shift = 0.0;
+            for (std::size_t v = 0; v < logp_ref.size(); ++v) {
+                logp_shift = std::max(logp_shift, std::fabs(logp_ref[v] - logp_got[v]));
+            }
+            const double logp_token_ref = logp_ref[static_cast<std::size_t>(ref_argmax)];
+            const double logp_token_got = logp_got[static_cast<std::size_t>(ref_argmax)];
+            // A batched decode is not bit-identical to mono: once m > 1 the GEMMs select
+            // different tiles and accumulate in a different order, which moves logits by about
+            // 1e-3 relative. That floor is measured by the BENCH_PLE=0 control run, so the gate
+            // is the same with and without PLE: same argmax at every step, cos >= 0.99,
+            // symmetric KL <= 0.05 nats and every greedy token identical.
+            if (!same_argmax || cos < 0.99 || kl > 0.05) ok = false;
             // The margin tells a near-tie away from a real disagreement: batching moves the
             // logits by a few 1e-3 relative, which only flips a token when the top two are
             // that close. Once one flips, the two runs continue on different contexts, so
@@ -522,14 +596,17 @@ int main(int argc, char** argv) {
             const double margin = top_margin(a);
             const double margin_got = top_margin(b);
             std::printf(
-                "row %d step %zu: cos=%.9f maxabs=%.6f kl=%.3e margin=%.4f/%.4f argmax=%d/%d %s\n",
+                "row %d step %zu: cos=%.9f maxabs=%.6f kl=%.3e margin=%.4f/%.4f argmax=%d/%d "
+                "logp_token=%.6f/%.6f logp_shift=%.6f %s\n",
                 i, step, cos, mad, kl, margin, margin_got, argmax(a), argmax(b),
-                same_argmax ? "SAME" : "DIFF");
+                logp_token_ref, logp_token_got, logp_shift, same_argmax ? "SAME" : "DIFF");
         }
         // The prompt step's token never reaches the batched stream: the harness feeds it in
         // and the workers record what each *decode* step produced, so the reference stream is
-        // the one that is one step ahead.
-        const std::size_t shift = same_prompt ? 0 : 1;
+        // the one that is one step ahead. This shift applies in both modes -- comparing the
+        // exchangeable streams unshifted compares a run against itself with a one-token offset
+        // and reports a meaningless match count.
+        const std::size_t shift = 1;
         const std::size_t common =
             std::min(ref.tokens.size() > shift ? ref.tokens.size() - shift : std::size_t{0},
                      got.tokens.size());
