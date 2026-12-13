@@ -1170,6 +1170,21 @@ private:
 constexpr int kPleBroadcastChunkElements = 32768;
 
 
+// A PLE handshake that desynchronises shows up as one rank spinning in the NVLink mailbox with
+// no error and no progress. The progression of each rank's half of the exchange is therefore
+// traceable, which is the only host-visible evidence of where the pair parted company.
+bool ple_trace_on() {
+    static const bool enabled = std::getenv("HOMEENGINE_PLE_TRACE") != nullptr;
+    return enabled;
+}
+
+void ple_trace(const char* rank, const char* what, int elements, const char* detail) {
+    if (!ple_trace_on()) return;
+    std::fprintf(stderr, "[ple] rank%s %s elements=%d %s\n", rank, what, elements,
+                 detail != nullptr ? detail : "");
+    std::fflush(stderr);
+}
+
 // Which transport the PLE hyper-stream replica uses. A capturing stream forbids host
 // handshakes, so a captured step must use the device mailbox; an eager step keeps whichever
 // form it already used. Both ranks see the same stream state during a paired capture.
@@ -1294,7 +1309,7 @@ public:
 
     void set_active_tokens(const std::int32_t* ids, int count) {
         active_tokens_.assign(ids, ids + count);
-        pre_uploaded_state_id_ = -1;
+        discard_prefetch();
     }
 
     void prepare_m1_token(int state_id, std::int32_t token_id, cudaStream_t upload_stream) {
@@ -1303,8 +1318,17 @@ public:
         }
         auto& st = *states_[static_cast<std::size_t>(state_id)];
         active_tokens_.assign(1, token_id);
-        ple_->upload_rows(1, active_tokens_, st.token_history, st.history_initialized, upload_stream);
+        std::array<std::int64_t, 2> history{};
+        bool initialized = false;
+        st.load_history(0, history, initialized);
+        ple_->upload_rows(1, active_tokens_, history, initialized, upload_stream);
+        st.store_history(0, history, initialized);
         pre_uploaded_state_id_ = state_id;
+        // The width is part of the staging contract: `forward` only consumes the staged rows
+        // when the step it is about to run covers exactly that many. Without this the mono
+        // decode step fell through to `apply()`, which gathers the same token a second time on
+        // a history that had already advanced -- see the note on `forward`.
+        pre_uploaded_rows_ = 1;
     }
 
     [[nodiscard]] int start_layer() const override { return 0; }
@@ -1320,8 +1344,6 @@ public:
             state_pool_, safetensors::DType::F16, {batch_size, ple_->hc_dim(), ple_->conv_hist()});
         cuda_check(cudaSetDevice(device_), "ple create_state setDevice");
         cuda_check(cudaMemset(st->conv_state.data(), 0, st->conv_state.byte_size()), "zero ple conv_state");
-        st->token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
-        st->history_initialized = false;
         st->row_history.assign(static_cast<std::size_t>(batch_size) * 2, ple_->ple_eos_id());
         st->row_initialized.assign(static_cast<std::size_t>(batch_size), 0u);
         for (int i = 0; i < static_cast<int>(states_.size()); ++i) {
@@ -1351,11 +1373,9 @@ public:
         rest_->reset_state(st.s1, stream);
         cuda_check(cudaSetDevice(device_), "ple reset_state setDevice");
         cuda_check(cudaMemsetAsync(st.conv_state.data(), 0, st.conv_state.byte_size(), stream), "reset ple conv_state");
-        st.token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
-        st.history_initialized = false;
         std::fill(st.row_history.begin(), st.row_history.end(), ple_->ple_eos_id());
         std::fill(st.row_initialized.begin(), st.row_initialized.end(), std::uint8_t{0});
-        if (pre_uploaded_state_id_ == state_id) pre_uploaded_state_id_ = -1;
+        discard_prefetch();
     }
 
     // Moves one sequence's conv history and n-gram history between batch rows, so a
@@ -1388,6 +1408,13 @@ public:
         }
         dst.row_initialized[static_cast<std::size_t>(dst_row)] =
             src.row_initialized[static_cast<std::size_t>(src_row)];
+        // The PLE is injected between two layer ranges this prelude owns, so the sequence's
+        // layer state has to move with its PLE state. Forwarding only the PLE half left every
+        // slot holding whichever prompt had been prefilled last, which is invisible with one
+        // sequence and corrupts every row of a batch.
+        layer0_->copy_row(dst.s0, dst_row, src.s0, src_row, stream);
+        rest_->copy_row(dst.s1, dst_row, src.s1, src_row, stream);
+        discard_prefetch();
     }
 
     void reset_row(int state_id, int row, cudaStream_t stream) override {
@@ -1406,13 +1433,9 @@ public:
         st.row_history[static_cast<std::size_t>(row) * 2] = ple_->ple_eos_id();
         st.row_history[static_cast<std::size_t>(row) * 2 + 1] = ple_->ple_eos_id();
         st.row_initialized[static_cast<std::size_t>(row)] = 0u;
-        // Row 0 also carries the scalar history the sequential (prefill) form keeps. Leaving it
-        // behind would seed the next admitted sequence from the previous prompt's tail, which is
-        // exactly the difference that made two identical prompts diverge after admission.
-        if (row == 0) {
-            st.token_history = {ple_->ple_eos_id(), ple_->ple_eos_id()};
-            st.history_initialized = false;
-        }
+        layer0_->reset_row(st.s0, row, stream);
+        rest_->reset_row(st.s1, row, stream);
+        discard_prefetch();
     }
 
     // Host side of a replayed batched decode step: the captured graph carries the PLE kernels
@@ -1475,21 +1498,23 @@ public:
             layer0_->forward(st.s0, input_hyper_bf16, mid_buf_.data(), batch_size, seq_len, stream);
             const bool pre_uploaded = pre_uploaded_state_id_ == state_id &&
                                       pre_uploaded_rows_ == batch_size;
-            if (batch_size == 1 && seq_len == 1 && pre_uploaded) {
-                ple_->apply_preuploaded_gpu(mid_buf_.data(), 1, st.conv_row(0), stream);
-            } else if (batch_size > 1 && pre_uploaded) {
-                // A batched decode covers one token per row; `prefetch_decode_rows` already
-                // gathered the n-gram rows and advanced each row's history.
+            if (pre_uploaded) {
+                // One token per row, at every width. `prepare_m1_token` (mono) and
+                // `prefetch_decode_rows` (batched) have already gathered the n-gram rows and
+                // advanced each row's history, so a mono decode step is the one-row case of the
+                // same call. Gathering again here instead used to hash the token against itself
+                // -- the history already read {previous, token}, so a second hash shifted the
+                // two-token window by one position and the step consumed the wrong Engram rows;
+                // it also re-entered the staging drain, which capture forbids.
                 ple_->apply_preuploaded_rows_gpu(
                     mid_buf_.data(), batch_size, st.conv_row(0), ple_->conv_row_stride(), stream);
             } else if (batch_size == 1) {
+                std::array<std::int64_t, 2> history{};
+                bool initialized = false;
+                st.load_history(0, history, initialized);
                 ple_->apply(mid_buf_.data(), seq_len, active_tokens_, st.conv_row(0),
-                            st.token_history, st.history_initialized, stream);
-                // Mirror the scalar history into row 0 so a later copy_row out of the prefill
-                // lane carries the same state the sequential path just consumed.
-                st.row_history[0] = static_cast<std::int32_t>(st.token_history[0]);
-                st.row_history[1] = static_cast<std::int32_t>(st.token_history[1]);
-                st.row_initialized[0] = st.history_initialized ? 1u : 0u;
+                            history, initialized, stream);
+                st.store_history(0, history, initialized);
             } else {
                 std::vector<std::int32_t> ids(active_tokens_);
                 ple_->upload_rows_per_row(batch_size, ids.data(), st.row_history.data(),
@@ -1497,8 +1522,8 @@ public:
                 ple_->apply_preuploaded_rows_gpu(
                     mid_buf_.data(), batch_size, st.conv_row(0), ple_->conv_row_stride(), stream);
             }
-            pre_uploaded_state_id_ = -1;
-            pre_uploaded_rows_ = 0;
+            discard_prefetch();
+            ple_trace("0", "prelude applied", batch_size * seq_len * hc_dim_, "");
             // A captured step cannot run a host handshake, so it takes the mailbox broadcast
             // (chunked to the mailbox capacity); an eager step keeps the transport it was
             // qualified with. Both ranks evaluate the same predicate on their own stream, so
@@ -1506,9 +1531,11 @@ public:
             const int ple_elements = batch_size * seq_len * hc_dim_;
             if (ple_transport_is_device(nvlink_all_reduce_.get(), hc_dim_, ple_elements, stream)) {
                 ple_broadcast(*nvlink_all_reduce_, 0, mid_buf_.data(), ple_elements, stream);
+                ple_trace("0", "mailbox push", ple_elements, "device");
             } else if (peer_sync_) {
-                const std::size_t bytes =
-                    static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(hc_dim_) * sizeof(std::uint16_t);
+                const std::size_t bytes = static_cast<std::size_t>(batch_size) *
+                                          static_cast<std::size_t>(seq_len) *
+                                          static_cast<std::size_t>(hc_dim_) * sizeof(std::uint16_t);
                 peer_sync_->publish_ready(mid_buf_.data(), bytes, stream);
             }
             rest_->forward(st.s1, mid_buf_.data(), output_hyper_bf16, batch_size, seq_len, stream);
@@ -1527,11 +1554,24 @@ private:
         int rows = 1;
         std::size_t conv_row_elems = 0;  // hc_dim * conv_hist, fixed per module
         cuda::DeviceTensor conv_state;   // [rows][hc_dim][conv_hist]
-        std::array<std::int64_t, 2> token_history{};
-        bool history_initialized = false;
-        // Per-row mirrors for a batched decode: row r keeps its own two-token history.
-        std::vector<std::int32_t> row_history;  // [rows][2]
+        // One two-token n-gram history per batch row, {previous, last}. Row 0 is also the
+        // sequential prefill lane's history: there is exactly one copy of the state per row,
+        // so admission (`copy_row` 0 -> slot) and clearing (`reset_row`) cannot leave a
+        // second mirror behind. A scalar pair alongside these arrays used to drift from them
+        // whenever a prefilled sequence was admitted.
+        std::vector<std::int32_t> row_history;      // [rows][2]
         std::vector<std::uint8_t> row_initialized;  // [rows], bool-packed vectors are not addressable
+
+        void load_history(int row, std::array<std::int64_t, 2>& hist, bool& initialized) const {
+            hist = {row_history[static_cast<std::size_t>(row) * 2],
+                    row_history[static_cast<std::size_t>(row) * 2 + 1]};
+            initialized = row_initialized[static_cast<std::size_t>(row)] != 0u;
+        }
+        void store_history(int row, const std::array<std::int64_t, 2>& hist, bool initialized) {
+            row_history[static_cast<std::size_t>(row) * 2] = static_cast<std::int32_t>(hist[0]);
+            row_history[static_cast<std::size_t>(row) * 2 + 1] = static_cast<std::int32_t>(hist[1]);
+            row_initialized[static_cast<std::size_t>(row)] = initialized ? std::uint8_t{1} : std::uint8_t{0};
+        }
 
         [[nodiscard]] __half* conv_row(int row) {
             auto* base = static_cast<__half*>(conv_state.data());
@@ -1554,6 +1594,14 @@ private:
     cuda::DeviceTensor mid_buf_;
     std::vector<std::int32_t> active_tokens_;
     std::vector<std::unique_ptr<State>> states_;
+
+    // The staged n-gram rows are bound to the (state, row, history) they were gathered for.
+    // Anything that moves or clears a row makes them stale, so drop the staging instead of
+    // letting a later step consume another sequence's Engram rows.
+    void discard_prefetch() {
+        pre_uploaded_state_id_ = -1;
+        pre_uploaded_rows_ = 0;
+    }
 };
 
 // Companion prelude range on rank 1 for TP=2: runs layer 0 in lockstep over NVLink,
@@ -1622,6 +1670,32 @@ public:
         rest_->advance_replayed_state(st.s1, delta, rows);
     }
 
+    // Rank 0's prelude moves and clears its PLE row on admission and retirement, so rank 1 has
+    // to move the matching layer state or the two halves of the same sequence disagree from the
+    // first batched step. Nothing on this side owns a PLE conv/CV, so the copy is layer state.
+    void copy_row(int dst_state, int dst_row, int src_state, int src_row,
+                  cudaStream_t stream) override {
+        if (dst_row < 0 || src_row < 0) return;
+        if (dst_state < 0 || dst_state >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(dst_state)]) return;
+        if (src_state < 0 || src_state >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(src_state)]) return;
+        auto& dst = *states_[static_cast<std::size_t>(dst_state)];
+        auto& src = *states_[static_cast<std::size_t>(src_state)];
+        cuda_check(cudaSetDevice(device_), "ple peer copy_row setDevice");
+        layer0_->copy_row(dst.s0, dst_row, src.s0, src_row, stream);
+        rest_->copy_row(dst.s1, dst_row, src.s1, src_row, stream);
+    }
+
+    void reset_row(int state_id, int row, cudaStream_t stream) override {
+        if (row < 0 || state_id < 0 || state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) return;
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        cuda_check(cudaSetDevice(device_), "ple peer reset_row setDevice");
+        layer0_->reset_row(st.s0, row, stream);
+        rest_->reset_row(st.s1, row, stream);
+    }
+
     [[nodiscard]] std::size_t state_bytes(int state_id) const override {
         if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
             return 0;
@@ -1642,9 +1716,12 @@ public:
         // Same predicate and the same chunk count as rank 0, otherwise a captured pair
         // disagrees on how many collectives each rank owes and the replay deadlocks.
         const int ple_elements = batch_size * seq_len * hc_dim_;
+        ple_trace("1", "layer0 done", ple_elements, "");
         if (ple_transport_is_device(nvlink_all_reduce_.get(), hc_dim_, ple_elements, stream)) {
             ple_broadcast(*nvlink_all_reduce_, 1, mid_buf_.data(), ple_elements, stream);
+            ple_trace("1", "mailbox pull", ple_elements, "device");
         } else {
+            ple_trace("1", "host pull", ple_elements, "peer_sync");
             const void* peer_src = nullptr;
             std::size_t bytes = 0;
             peer_sync_->wait_ready(++expected_seq_, &peer_src, &bytes);
@@ -2412,26 +2489,61 @@ private:
         return result.token_id >= 0;
     }
 
+    // Row `r` of a step addresses row `r` of the persistent state: the QSA cursor, the KV slab,
+    // the GDN recurrence and the PLE conv/history are all indexed by batch row. A step may
+    // therefore only cover rows 0..n-1 of the batch, in that order. Submissions arrive in
+    // arbitrary order, so the pending list is sorted by slot and only the run that starts at
+    // row 0 is taken; anything past a gap goes back to the front of the list for the next step.
+    // Without this a token belonging to one sequence advanced another sequence's state, which
+    // is invisible when every prompt is identical and ruins a heterogeneous batch.
+    //
+    // If row 0 has not submitted there is nothing to run: the leader waits for the next
+    // submission instead of spinning. It cannot deadlock, because a session whose row is not
+    // pending is either outside the backend and will submit, or already waiting on this step.
+    std::size_t take_runnable_prefix_locked() {
+        std::stable_sort(ms_pending_.begin(), ms_pending_.end(),
+                         [](const PendingStep& a, const PendingStep& b) {
+                             return a.session->slot < b.session->slot;
+                         });
+        std::size_t take = 0;
+        while (take < ms_pending_.size() &&
+               ms_pending_[take].session->slot == static_cast<int>(take)) {
+            ++take;
+        }
+        return take;
+    }
+
     void drain_decode_steps() {
         for (;;) {
             std::vector<PendingStep> batch;
             {
                 std::unique_lock<std::mutex> lk(ms_mu_);
-                if (ms_pending_.empty()) {
-                    ms_stepping_ = false;
-                    return;
+                for (;;) {
+                    if (ms_pending_.empty()) {
+                        ms_stepping_ = false;
+                        return;
+                    }
+                    // Give the other active sequences a moment to submit, otherwise the leader
+                    // would run a batch of one on every step and nothing would ever be shared.
+                    // The window is only opened when a wider batch is actually possible.
+                    if (static_cast<int>(ms_pending_.size()) < ms_active_ && ms_batch_window_us_ > 0) {
+                        const auto deadline = std::chrono::steady_clock::now() +
+                                              std::chrono::microseconds(ms_batch_window_us_);
+                        ms_done_cv_.wait_until(lk, deadline, [&] {
+                            return static_cast<int>(ms_pending_.size()) >= ms_active_;
+                        });
+                    }
+                    const std::size_t take = take_runnable_prefix_locked();
+                    if (take == 0) {
+                        ms_done_cv_.wait(lk);
+                        continue;
+                    }
+                    batch.assign(ms_pending_.begin(),
+                                 ms_pending_.begin() + static_cast<std::ptrdiff_t>(take));
+                    ms_pending_.erase(ms_pending_.begin(),
+                                      ms_pending_.begin() + static_cast<std::ptrdiff_t>(take));
+                    break;
                 }
-                // Give the other active sequences a moment to submit, otherwise the leader
-                // would run a batch of one on every step and nothing would ever be shared.
-                // The window is only opened when a wider batch is actually possible.
-                if (static_cast<int>(ms_pending_.size()) < ms_active_ && ms_batch_window_us_ > 0) {
-                    const auto deadline = std::chrono::steady_clock::now() +
-                                          std::chrono::microseconds(ms_batch_window_us_);
-                    ms_done_cv_.wait_until(lk, deadline, [&] {
-                        return static_cast<int>(ms_pending_.size()) >= ms_active_;
-                    });
-                }
-                batch.swap(ms_pending_);
             }
             {
                 std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
