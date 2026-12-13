@@ -177,7 +177,12 @@ int main(int argc, char** argv) {
     }
     lengths.resize(static_cast<std::size_t>(batch));
     for (auto& len : lengths) len = std::max(8, len);
-    const int max_context = 4096;
+    // Capacity only. Prompts stay far below it, so narrowing it changes what the engine
+    // provisions, never the numbers, which is what lets this run on a card that another job
+    // is sharing: a four-row state at 4096 costs ~18 GiB and will not fit next to one.
+    const int max_context = std::getenv("MULTISEQ_CHECK_MAX_CONTEXT")
+                                ? std::max(256, std::atoi(std::getenv("MULTISEQ_CHECK_MAX_CONTEXT")))
+                                : 4096;
 
     // Transition mode drives the batch through 1 -> 2 -> 4 -> 2 -> 1 with a resident session
     // that survives every change of composition.
