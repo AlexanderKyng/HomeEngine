@@ -6466,15 +6466,21 @@ void exl3_w8a8_skinny_dp4a_svh_m1_kernel(const std::int8_t* __restrict__ act_i8,
         acc[it] += __shfl_xor_sync(0xffffffffu, acc[it], 1);
     }
 
+    // The dequantized tile must reach the H128 transform in FP32, exactly as
+    // `exl3_i32_to_had128_bf16_epilogue_kernel` does for every wider batch. Rounding it to
+    // BF16 here moves each of the 128 operands by up to 2^-9 relative and the transform then
+    // sums those errors, so a mono decode step would not be bit-comparable with the same row
+    // riding in a wider batch -- which is what made the small-M path the only width-dependent
+    // arithmetic left in the decode trunk.
     auto apply_had_svh_store = [&](int4 raw4) {
         const std::size_t col_base = static_cast<std::size_t>(nb) * 128 + static_cast<std::size_t>(lane) * 4;
         const float sa = *act_scales_f32;
         const float4 ws = *reinterpret_cast<const float4*>(w_scales_f32 + col_base);
         const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
-        float v0 = exl3_round_bf16(static_cast<float>(raw4.x) * sa * ws.x);
-        float v1 = exl3_round_bf16(static_cast<float>(raw4.y) * sa * ws.y);
-        float v2 = exl3_round_bf16(static_cast<float>(raw4.z) * sa * ws.z);
-        float v3 = exl3_round_bf16(static_cast<float>(raw4.w) * sa * ws.w);
+        float v0 = __fmul_rn(static_cast<float>(raw4.x) * sa, ws.x);
+        float v1 = __fmul_rn(static_cast<float>(raw4.y) * sa, ws.y);
+        float v2 = __fmul_rn(static_cast<float>(raw4.z) * sa, ws.z);
+        float v3 = __fmul_rn(static_cast<float>(raw4.w) * sa, ws.w);
         had128_warp_4elem(v0, v1, v2, v3, lane);
         const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
         uint2 out_u2;
@@ -6627,14 +6633,16 @@ void exl3_w8a8_skinny_dp4a_svh_rows_kernel(const std::int8_t* __restrict__ act_i
 
     const std::size_t col_base = static_cast<std::size_t>(nb) * 128 +
                                  static_cast<std::size_t>(lane) * 4;
+    // Same invariant as the m == 1 epilogue above: FP32 into the transform, one BF16
+    // rounding at the end, so the row variant is bit-identical to the generic W8A8 path.
     auto apply_had_svh_store = [&](int r, int4 raw4) {
         const float sa = act_scales_f32[r];
         const float4 ws = *reinterpret_cast<const float4*>(w_scales_f32 + col_base);
         const uint2 sv_u2 = *reinterpret_cast<const uint2*>(svh_f16 + col_base);
-        float v0 = exl3_round_bf16(static_cast<float>(raw4.x) * sa * ws.x);
-        float v1 = exl3_round_bf16(static_cast<float>(raw4.y) * sa * ws.y);
-        float v2 = exl3_round_bf16(static_cast<float>(raw4.z) * sa * ws.z);
-        float v3 = exl3_round_bf16(static_cast<float>(raw4.w) * sa * ws.w);
+        float v0 = __fmul_rn(static_cast<float>(raw4.x) * sa, ws.x);
+        float v1 = __fmul_rn(static_cast<float>(raw4.y) * sa, ws.y);
+        float v2 = __fmul_rn(static_cast<float>(raw4.z) * sa, ws.z);
+        float v3 = __fmul_rn(static_cast<float>(raw4.w) * sa, ws.w);
         had128_warp_4elem(v0, v1, v2, v3, lane);
         const auto* sv = reinterpret_cast<const __half*>(&sv_u2);
         uint2 out_u2;
