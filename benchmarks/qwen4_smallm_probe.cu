@@ -656,6 +656,66 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 8. PLE F16 projections: cost at every decode width ---------------------
+    // The width-invariant F16 tile trades a fixed 16-row tensor-core geometry for a
+    // cuBLASLt plan that follows M. Both are measured here on the same rows, so the cost of
+    // refusing to let the tile follow the batch is a number instead of an opinion. Rows
+    // replicate one input: every width then does the same arithmetic on the same data.
+    std::printf("\n[8] PLE F16 projections, %d repeats, CUDA events (us/call)\n", kRepeats);
+    {
+        struct F16Case { const char* name; int n; int k; };
+        const F16Case cases[] = {
+            {"PLE key_proj   n=8192 k=2048", 8192, 2048},
+            {"PLE value_proj n=2048 k=2048", 2048, 2048},
+        };
+        const auto time_it = [&](const std::function<void()>& enqueue) {
+            for (int i = 0; i < 8; ++i) enqueue();
+            check(cudaStreamSynchronize(stream), "sync warmup");
+            std::vector<float> samples;
+            for (int rep = 0; rep < 7; ++rep) {
+                cudaEvent_t a = nullptr, b = nullptr;
+                check(cudaEventCreate(&a), "ev a");
+                check(cudaEventCreate(&b), "ev b");
+                check(cudaEventRecord(a, stream), "record a");
+                for (int i = 0; i < kRepeats; ++i) enqueue();
+                check(cudaEventRecord(b, stream), "record b");
+                check(cudaEventSynchronize(b), "sync b");
+                float ms = 0.0f;
+                check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+                samples.push_back(ms * 1000.0f / static_cast<float>(kRepeats));
+                cudaEventDestroy(a);
+                cudaEventDestroy(b);
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+
+        std::mt19937 rng(48271u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        for (const auto& c : cases) {
+            const std::size_t kn = static_cast<std::size_t>(c.k);
+            const std::size_t nn = static_cast<std::size_t>(c.n);
+            std::vector<__half> row(kn), w(nn * kn);
+            for (auto& v : row) v = __float2half_rn(nd(rng));
+            for (auto& v : w) v = __float2half_rn(nd(rng));
+            std::vector<__half> a(kn * kMaxRows);
+            for (int r = 0; r < kMaxRows; ++r) {
+                std::copy(row.begin(), row.end(), a.begin() + static_cast<std::size_t>(r) * kn);
+            }
+            Dev<__half> d_a(kn * kMaxRows), d_w(nn * kn), d_o(nn * kMaxRows);
+            d_a.upload(a);
+            d_w.upload(w);
+            homeengine::cuda::CublasBf16Gemm gemm(device);
+            std::printf("  %s\n", c.name);
+            for (int width = 1; width <= kMaxRows; ++width) {
+                const double us = time_it([&] {
+                    gemm.linear_f16(d_a.ptr, d_w.ptr, d_o.ptr, width, c.n, c.k, stream);
+                });
+                std::printf("    m=%d                            %8.2f\n", width, us);
+            }
+        }
+    }
+
     check(cudaStreamDestroy(stream), "streamDestroy");
     std::printf("\n");
     return 0;
