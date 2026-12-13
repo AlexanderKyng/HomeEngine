@@ -837,13 +837,20 @@ void bf16_gemv_small_n_m1_kernel(const __nv_bfloat16* __restrict__ a,
 // Narrow-batch router gate. Expert selection is a discrete read of the gate logits, so a
 // row that picks a different expert when it rides in a wider batch silently changes the
 // model. cuBLASLt cannot promise otherwise: its tile, and with it the shape of the
-// reduction, is chosen from M. Here one warp owns one expert and keeps one accumulator per
-// row, so what a row's logit is made of -- its own (lane, k) pairs, then a 32-lane tree --
-// is fixed by the source and not by the launch.
+// reduction, is chosen from M.
+//
+// A block owns a pair of experts and splits each expert's K across four warps, so what a
+// row's logit is made of -- the chunk each (warp, lane) keeps, the 32-lane tree, then the
+// fixed walk over that expert's four warp partials -- is decided by the source and never
+// by the row count. Splitting K rather than the rows keeps the launch wide enough to
+// matter, and pairing the experts halves how often the activation rows are re-read.
 constexpr int kRouterGateWarpsPerBlock = 8;
+constexpr int kRouterGateThreads = 32 * kRouterGateWarpsPerBlock;
+constexpr int kRouterGateExpertsPerBlock = 2;
+constexpr int kRouterGateWarpsPerExpert = kRouterGateWarpsPerBlock / kRouterGateExpertsPerBlock;
 
 template <typename OutT>
-__global__ __launch_bounds__(32 * kRouterGateWarpsPerBlock)
+__global__ __launch_bounds__(kRouterGateThreads)
 void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
                              const __nv_bfloat16* __restrict__ w_nk,
                              OutT* __restrict__ out,
@@ -851,17 +858,21 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
                              int n,
                              int k) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int expert = static_cast<int>(blockIdx.x) * kRouterGateWarpsPerBlock +
-                       (static_cast<int>(threadIdx.x) >> 5);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int expert = static_cast<int>(blockIdx.x) * kRouterGateExpertsPerBlock +
+                       warp / kRouterGateWarpsPerExpert;
+    const int slice = warp % kRouterGateWarpsPerExpert;
     if (expert >= n) return;
 
+    __shared__ float partial[kRouterGateMaxRows][kRouterGateWarpsPerBlock];
     float sum[kRouterGateMaxRows];
     #pragma unroll
     for (int r = 0; r < kRouterGateMaxRows; ++r) sum[r] = 0.0f;
 
     const __nv_bfloat16* w_row = w_nk + static_cast<std::size_t>(expert) * k;
     const int chunks = k >> 3;
-    for (int chunk = lane; chunk < chunks; chunk += 32) {
+    for (int chunk = slice + kRouterGateWarpsPerExpert * lane; chunk < chunks;
+         chunk += kRouterGateWarpsPerExpert * 32) {
         const uint4 w_raw = __ldg(reinterpret_cast<const uint4*>(w_row) + chunk);
         const auto* w_pair = reinterpret_cast<const __nv_bfloat162*>(&w_raw);
         #pragma unroll
@@ -881,8 +892,9 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
             sum[r] = acc;
         }
     }
-    // A K that is not a multiple of 8 keeps the same lane stride, one element at a time.
-    for (int idx = (chunks << 3) + lane; idx < k; idx += 32) {
+    // A K that is not a multiple of 8 keeps the same stride, one element at a time.
+    for (int idx = (chunks << 3) + slice + kRouterGateWarpsPerExpert * lane; idx < k;
+         idx += kRouterGateWarpsPerExpert * 32) {
         const float wf = __bfloat162float(w_row[idx]);
         #pragma unroll
         for (int r = 0; r < kRouterGateMaxRows; ++r) {
@@ -894,16 +906,24 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
     #pragma unroll
     for (int r = 0; r < kRouterGateMaxRows; ++r) {
         if (r >= rows) break;
-        float total = sum[r];
         for (int off = 16; off > 0; off >>= 1) {
-            total += __shfl_down_sync(0xffffffffu, total, off);
+            sum[r] += __shfl_down_sync(0xffffffffu, sum[r], off);
         }
-        if (lane == 0) {
-            if constexpr (std::is_same_v<OutT, float>) {
-                out[static_cast<std::size_t>(r) * n + expert] = total;
-            } else {
-                out[static_cast<std::size_t>(r) * n + expert] = __float2bfloat16_rn(total);
-            }
+        if (lane == 0) partial[r][warp] = sum[r];
+    }
+    __syncthreads();
+
+    // One lane per expert-and-row walks that expert's warp partials in a fixed order, so
+    // the last adds of a row are the same two rows wide or eight.
+    if (slice == 0 && lane < rows) {
+        const int r = lane;
+        float total = partial[r][warp];
+        #pragma unroll
+        for (int w = 1; w < kRouterGateWarpsPerExpert; ++w) total += partial[r][warp + w];
+        if constexpr (std::is_same_v<OutT, float>) {
+            out[static_cast<std::size_t>(r) * n + expert] = total;
+        } else {
+            out[static_cast<std::size_t>(r) * n + expert] = __float2bfloat16_rn(total);
         }
     }
 }
@@ -1783,8 +1803,8 @@ void moe_router_gate_bf16(const void* a_bf16,
     if (m <= 0 || m > kRouterGateMaxRows || n <= 0 || k <= 0) {
         throw std::invalid_argument("moe_router_gate_bf16: invalid m, n or k");
     }
-    const int blocks = (n + kRouterGateWarpsPerBlock - 1) / kRouterGateWarpsPerBlock;
-    router_gate_bf16_kernel<<<blocks, 32 * kRouterGateWarpsPerBlock, 0, stream>>>(
+    const int blocks = (n + kRouterGateExpertsPerBlock - 1) / kRouterGateExpertsPerBlock;
+    router_gate_bf16_kernel<<<blocks, kRouterGateThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(a_bf16),
         static_cast<const __nv_bfloat16*>(w_nk_bf16),
         static_cast<__nv_bfloat16*>(out_bf16), m, n, k);
@@ -1801,8 +1821,8 @@ void moe_router_gate_f32(const void* a_bf16,
     if (m <= 0 || m > kRouterGateMaxRows || n <= 0 || k <= 0) {
         throw std::invalid_argument("moe_router_gate_f32: invalid m, n or k");
     }
-    const int blocks = (n + kRouterGateWarpsPerBlock - 1) / kRouterGateWarpsPerBlock;
-    router_gate_bf16_kernel<<<blocks, 32 * kRouterGateWarpsPerBlock, 0, stream>>>(
+    const int blocks = (n + kRouterGateExpertsPerBlock - 1) / kRouterGateExpertsPerBlock;
+    router_gate_bf16_kernel<<<blocks, kRouterGateThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(a_bf16),
         static_cast<const __nv_bfloat16*>(w_nk_bf16), out_f32, m, n, k);
     cuda_check(cudaGetLastError(), "router_gate_bf16_kernel(f32)");
