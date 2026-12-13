@@ -135,6 +135,13 @@ target_include_directories(qwen4_smallm_probe PRIVATE include)
 target_link_libraries(qwen4_smallm_probe PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
 set_target_properties(qwen4_smallm_probe PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(gdn_decode_rows_bench
+    benchmarks/gdn_decode_rows_bench.cu
+)
+target_include_directories(gdn_decode_rows_bench PRIVATE include)
+target_link_libraries(gdn_decode_rows_bench PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas CUDA::cublasLt)
+set_target_properties(gdn_decode_rows_bench PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(qwen4_multiseq_check
     benchmarks/qwen4_multiseq_check.cu
 )
