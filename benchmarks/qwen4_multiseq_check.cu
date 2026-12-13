@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -178,6 +179,19 @@ int main(int argc, char** argv) {
     for (auto& len : lengths) len = std::max(8, len);
     const int max_context = 4096;
 
+    // Transition mode drives the batch through 1 -> 2 -> 4 -> 2 -> 1 with a resident session
+    // that survives every change of composition. Rows have to be indistinguishable from mono
+    // there, which only makes sense if they all carry the same prompt: the single mono
+    // reference row is the target for all of them.
+    const bool transitions = std::getenv("MULTISEQ_CHECK_TRANSITIONS") != nullptr;
+    if (transitions) {
+        if (batch != 4) {
+            std::fprintf(stderr, "MULTISEQ_CHECK_TRANSITIONS needs batch=4, got %d\n", batch);
+            return 2;
+        }
+        for (auto& len : lengths) len = lengths[0];
+    }
+
     setenv("HOMEENGINE_MULTISEQ_LOGITS_DUMP", "1", 1);
     // A batched decode cannot split the BF16 prefix by row, so it attends from the INT8
     // cache everywhere. The reference must do the same or the comparison would conflate
@@ -205,7 +219,7 @@ int main(int argc, char** argv) {
     // Self-consistency mode: every row gets the *same* prompt, so rows differ only in
     // their slot. Identical logits across rows are then a hard requirement, and a per-row
     // kernel bug shows up without any reference run.
-    const bool same_prompt = std::getenv("MULTISEQ_CHECK_SAME_PROMPT") != nullptr;
+    const bool same_prompt = std::getenv("MULTISEQ_CHECK_SAME_PROMPT") != nullptr || transitions;
     // Continuous-batching mode: requests are admitted *while* others decode and retire at
     // different steps, so slots are freed and reused under load. Combined with identical
     // prompts the acceptance test is exact -- greedy decoding of the same prompt in the same
@@ -319,6 +333,192 @@ int main(int argc, char** argv) {
             }
             std::printf("reference stored to %s\n", ref_path.c_str());
         }
+    }
+
+    // ---- pass 1b: composition walk 1 -> 2 -> 4 -> 2 -> 1 ----
+    // Every phase runs exactly k decode steps with a fixed active set, then joins before the
+    // next admission or retirement. Sessions are admitted while others decode, retired under
+    // load, and the survivors are compacted into the freed slots. One session is resident from
+    // width 4 down to width 1, so its stream is the longest exposure to slot changes.
+    if (transitions) {
+        const int k = std::max(1, (steps - 2) / 3);
+        std::printf("transitions: 5 phases of %d steps, widths 1->2->4->2->1\n", k);
+        std::printf("reference: %zu steps, %zu greedy tokens\n", reference[0].step_logits.size(),
+                    reference[0].tokens.size());
+        std::fflush(stdout);
+        auto backend =
+            server::create_qwen4_looped_backend(base_config(checkpoint, batch, true, max_context));
+        if (!qwen4_multi_sequence_enabled(*backend)) {
+            std::fprintf(stderr, "multi-sequence backend not enabled\n");
+            return 2;
+        }
+        using Session = server::IServingBackend::Session;
+        std::vector<Session*> live(4, nullptr);
+        std::vector<std::vector<std::int32_t>> feed(4), produced(4), prompts;
+        std::vector<std::vector<float>> prefill(4);
+        std::vector<int> own(4, 0);
+        for (int i = 0; i < 4; ++i) prompts.push_back(make_prompt(*backend, lengths[0], 1));
+
+        bool ok = true;
+        const auto admit = [&](int i) {
+            live[i] = backend->create_session().release();
+            prefill[i] = backend->forward_last_logits(*live[i], prompts[i]);
+            feed[i].assign(1, argmax(prefill[i]));
+            // The prompt goes through the same single-sequence prefill lane as the reference,
+            // so this is a bit-identity check rather than a tolerance one: any difference here
+            // means the admission path itself is contaminated.
+            const double mad = max_abs_diff(reference[0].step_logits[0], prefill[i]);
+            std::printf("admit session %d at width %d: prefill maxabs=%.9f %s\n", i,
+                        qwen4_multi_sequence_active(*backend), mad,
+                        mad == 0.0 ? "IDENTICAL" : "CONTAMINATED");
+            if (mad != 0.0) ok = false;
+        };
+        const auto retire = [&](int i) {
+            backend->destroy_session(*live[i]);
+            delete live[i];
+            live[i] = nullptr;
+        };
+        const auto run_phase = [&](const char* name, const std::vector<int>& active) {
+            const std::size_t n = active.size();
+            const std::vector<int> own_before = own;
+            const int before = qwen4_multi_sequence_step_logits_count(*backend);
+            std::printf("phase %s: width=%zu active_rows=%d\n", name, n,
+                        qwen4_multi_sequence_active(*backend));
+            std::fflush(stdout);
+            std::vector<int> failed(n, 0);
+            std::vector<std::thread> workers;
+            workers.reserve(n);
+            std::atomic<std::size_t> ready{0};
+            for (std::size_t t = 0; t < n; ++t) {
+                const int i = active[t];
+                workers.emplace_back([&, t, i] {
+                    // Every row of the phase is inside the call before any of them can finish a
+                    // step, otherwise the leader would run the early arrivals as a narrower
+                    // batch and the phase would not measure the intended width.
+                    ready.fetch_add(1);
+                    while (ready.load() < n) std::this_thread::yield();
+                    for (int s = 0; s < k; ++s) {
+                        server::IServingBackend::NextTokenRequest request;
+                        request.temperature = 0.0f;
+                        server::IServingBackend::NextTokenResult result;
+                        if (!backend->forward_next_token_ex(*live[i], feed[i], request, result)) {
+                            failed[t] = s + 1;
+                            return;
+                        }
+                        produced[i].push_back(result.token_id);
+                        feed[i].assign(1, result.token_id);
+                    }
+                });
+            }
+            for (auto& worker : workers) worker.join();
+            for (int i : active) own[i] += k;
+            for (std::size_t t = 0; t < n; ++t) {
+                if (failed[t] != 0) {
+                    std::fprintf(stderr, "phase %s: session %d failed at step %d\n", name, active[t],
+                                 failed[t] - 1);
+                    ok = false;
+                }
+            }
+            const int recorded = qwen4_multi_sequence_step_logits_count(*backend) - before;
+            std::printf("phase %s done: active_rows=%d steps_recorded=%d expected=%d\n", name,
+                        qwen4_multi_sequence_active(*backend), recorded, k);
+            // Width 1 is the only place a batched step can be required to be bit-identical to
+            // mono: one row means one tile shape and no cross-row reduction, so nothing about
+            // the arithmetic differs from the single-sequence path. Wider steps carry the
+            // batching floor measured by the BENCH_PLE=0 control, so they are gated on the same
+            // criteria as the steady-state comparison: same argmax and cos >= 0.99.
+            //
+            // Row `t` of a step is the `t`-th entry of `active`, because slots are always a
+            // contiguous prefix and the phases admit in ascending order. Phase D is the one
+            // where that reading depends on the slot order left by the compactions, and it is
+            // unambiguous there for a different reason: both survivors were admitted together
+            // and decode the same number of steps, so their reference rows coincide.
+            if (recorded == k) {
+                double worst = 0.0, worst_cos = 1.0;
+                for (std::size_t t = 0; t < n; ++t) {
+                    const int i = active[t];
+                    for (int s = 0; s < k; ++s) {
+                        const auto got = qwen4_multi_sequence_take_step_logits(
+                            *backend, before + s, static_cast<int>(t));
+                        const std::size_t r = static_cast<std::size_t>(own_before[i] + 1 + s);
+                        if (got.empty() || r >= reference[0].step_logits.size()) {
+                            std::printf("phase %s: session %d step %d has no reference row\n",
+                                        name, i, s);
+                            ok = false;
+                            continue;
+                        }
+                        const auto& ref = reference[0].step_logits[r];
+                        const double mad = max_abs_diff(ref, got);
+                        const double cos = cosine(ref, got);
+                        const bool same_argmax = argmax(ref) == argmax(got);
+                        worst = std::max(worst, mad);
+                        worst_cos = std::min(worst_cos, cos);
+                        std::printf("  phase %s row %zu: cos=%.9f maxabs=%.6f argmax=%d/%d %s\n",
+                                    name, t, cos, mad, argmax(ref), argmax(got),
+                                    same_argmax ? "SAME" : "DIFF");
+                        if (n == 1) {
+                            if (mad != 0.0) ok = false;
+                        } else if (!same_argmax || cos < 0.99) {
+                            ok = false;
+                        }
+                    }
+                }
+                std::printf("phase %s vs mono: cos=%.9f maxabs=%.9f %s\n", name, worst_cos, worst,
+                            worst == 0.0 ? "BIT-IDENTICAL"
+                                         : (worst_cos >= 0.99 ? "within floor" : "DIVERGES"));
+            } else {
+                std::printf("phase %s: %d recorded steps, comparison skipped\n", name, recorded);
+            }
+            std::fflush(stdout);
+        };
+
+        admit(0);
+        run_phase("A", {0});
+        admit(1);
+        run_phase("B", {0, 1});
+        admit(2);
+        admit(3);
+        run_phase("C", {0, 1, 2, 3});
+        retire(0);
+        retire(1);
+        run_phase("D", {2, 3});
+        retire(2);
+        run_phase("E", {3});
+
+        const int expect[4] = {3 * k, 2 * k, 2 * k, 3 * k};
+        for (int i = 0; i < 4; ++i) {
+            std::printf("session %d: %zu decode steps (expected %d) tokens", i, produced[i].size(),
+                        expect[i]);
+            for (std::size_t j = 0; j < produced[i].size(); ++j) {
+                std::printf("%s%d", j ? "," : " ", produced[i][j]);
+            }
+            std::printf("\n");
+            if (static_cast<int>(produced[i].size()) != expect[i]) ok = false;
+        }
+        const auto& ref_tokens = reference[0].tokens;
+        int compared = 0, matched = 0;
+        for (int i = 0; i < 4; ++i) {
+            for (std::size_t j = 0; j < produced[i].size(); ++j) {
+                ++compared;
+                const bool same =
+                    j + 1 < ref_tokens.size() && produced[i][j] == ref_tokens[j + 1];
+                if (same) {
+                    ++matched;
+                } else {
+                    std::printf("session %d step %zu: mono=%d got=%d\n", i, j,
+                                j + 1 < ref_tokens.size() ? ref_tokens[j + 1] : -1,
+                                produced[i][j]);
+                }
+            }
+        }
+        std::printf("transitions greedy_tokens %d/%d identical to mono\n", matched, compared);
+        if (compared == 0 || matched != compared) ok = false;
+        std::printf("continuous_batching transitions %s\n", ok ? "PASS" : "FAIL");
+        std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
+        for (int i = 0; i < 4; ++i) {
+            if (live[i] != nullptr) retire(i);
+        }
+        return ok ? 0 : 1;
     }
 
     std::vector<PromptRun> batched(static_cast<std::size_t>(batch));
