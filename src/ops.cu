@@ -834,6 +834,80 @@ void bf16_gemv_small_n_m1_kernel(const __nv_bfloat16* __restrict__ a,
     }
 }
 
+// Narrow-batch router gate. Expert selection is a discrete read of the gate logits, so a
+// row that picks a different expert when it rides in a wider batch silently changes the
+// model. cuBLASLt cannot promise otherwise: its tile, and with it the shape of the
+// reduction, is chosen from M. Here one warp owns one expert and keeps one accumulator per
+// row, so what a row's logit is made of -- its own (lane, k) pairs, then a 32-lane tree --
+// is fixed by the source and not by the launch.
+constexpr int kRouterGateWarpsPerBlock = 8;
+
+template <typename OutT>
+__global__ __launch_bounds__(32 * kRouterGateWarpsPerBlock)
+void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
+                             const __nv_bfloat16* __restrict__ w_nk,
+                             OutT* __restrict__ out,
+                             int rows,
+                             int n,
+                             int k) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int expert = static_cast<int>(blockIdx.x) * kRouterGateWarpsPerBlock +
+                       (static_cast<int>(threadIdx.x) >> 5);
+    if (expert >= n) return;
+
+    float sum[kRouterGateMaxRows];
+    #pragma unroll
+    for (int r = 0; r < kRouterGateMaxRows; ++r) sum[r] = 0.0f;
+
+    const __nv_bfloat16* w_row = w_nk + static_cast<std::size_t>(expert) * k;
+    const int chunks = k >> 3;
+    for (int chunk = lane; chunk < chunks; chunk += 32) {
+        const uint4 w_raw = __ldg(reinterpret_cast<const uint4*>(w_row) + chunk);
+        const auto* w_pair = reinterpret_cast<const __nv_bfloat162*>(&w_raw);
+        #pragma unroll
+        for (int r = 0; r < kRouterGateMaxRows; ++r) {
+            if (r >= rows) break;
+            const uint4 a_raw =
+                reinterpret_cast<const uint4*>(a + static_cast<std::size_t>(r) * k)[chunk];
+            const auto* a_pair = reinterpret_cast<const __nv_bfloat162*>(&a_raw);
+            float acc = sum[r];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 af = __bfloat1622float2(a_pair[j]);
+                const float2 wf = __bfloat1622float2(w_pair[j]);
+                acc = fmaf(af.x, wf.x, acc);
+                acc = fmaf(af.y, wf.y, acc);
+            }
+            sum[r] = acc;
+        }
+    }
+    // A K that is not a multiple of 8 keeps the same lane stride, one element at a time.
+    for (int idx = (chunks << 3) + lane; idx < k; idx += 32) {
+        const float wf = __bfloat162float(w_row[idx]);
+        #pragma unroll
+        for (int r = 0; r < kRouterGateMaxRows; ++r) {
+            if (r >= rows) break;
+            sum[r] = fmaf(__bfloat162float(a[static_cast<std::size_t>(r) * k + idx]), wf, sum[r]);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < kRouterGateMaxRows; ++r) {
+        if (r >= rows) break;
+        float total = sum[r];
+        for (int off = 16; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, off);
+        }
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, float>) {
+                out[static_cast<std::size_t>(r) * n + expert] = total;
+            } else {
+                out[static_cast<std::size_t>(r) * n + expert] = __float2bfloat16_rn(total);
+            }
+        }
+    }
+}
+
 void run_cublaslt_gemm(cublasLtHandle_t handle,
                        void* workspace,
                        std::size_t workspace_size,
@@ -1697,6 +1771,41 @@ void apply_padding_mask_bf16(void* hidden_bf16,
     apply_padding_mask_bf16_kernel<<<grid, block, 0, stream>>>(
         static_cast<__nv_bfloat16*>(hidden_bf16), mask, total_tokens, hidden_size);
     cuda_check(cudaGetLastError(), "apply_padding_mask_bf16_kernel");
+}
+
+void moe_router_gate_bf16(const void* a_bf16,
+                          const void* w_nk_bf16,
+                          void* out_bf16,
+                          int m,
+                          int n,
+                          int k,
+                          cudaStream_t stream) {
+    if (m <= 0 || m > kRouterGateMaxRows || n <= 0 || k <= 0) {
+        throw std::invalid_argument("moe_router_gate_bf16: invalid m, n or k");
+    }
+    const int blocks = (n + kRouterGateWarpsPerBlock - 1) / kRouterGateWarpsPerBlock;
+    router_gate_bf16_kernel<<<blocks, 32 * kRouterGateWarpsPerBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a_bf16),
+        static_cast<const __nv_bfloat16*>(w_nk_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16), m, n, k);
+    cuda_check(cudaGetLastError(), "router_gate_bf16_kernel(bf16)");
+}
+
+void moe_router_gate_f32(const void* a_bf16,
+                         const void* w_nk_bf16,
+                         float* out_f32,
+                         int m,
+                         int n,
+                         int k,
+                         cudaStream_t stream) {
+    if (m <= 0 || m > kRouterGateMaxRows || n <= 0 || k <= 0) {
+        throw std::invalid_argument("moe_router_gate_f32: invalid m, n or k");
+    }
+    const int blocks = (n + kRouterGateWarpsPerBlock - 1) / kRouterGateWarpsPerBlock;
+    router_gate_bf16_kernel<<<blocks, 32 * kRouterGateWarpsPerBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a_bf16),
+        static_cast<const __nv_bfloat16*>(w_nk_bf16), out_f32, m, n, k);
+    cuda_check(cudaGetLastError(), "router_gate_bf16_kernel(f32)");
 }
 
 void moe_router_topk_softmax_bf16(const void* router_logits_bf16,

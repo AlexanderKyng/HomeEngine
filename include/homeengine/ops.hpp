@@ -234,6 +234,31 @@ void apply_padding_mask_bf16(void* hidden_bf16,
                              int hidden_size,
                              cudaStream_t stream);
 
+// Width-invariant MoE router gate projection: out[m, n] = sum_k a[m, k] * w[n, k], with
+// BF16 operands and FP32 accumulation. A row's logits are bit-identical whether the launch
+// carries that row alone or up to kRouterGateMaxRows rows, which the cuBLASLt path cannot
+// promise because its tile follows M. Rows past the cap (prefill chunks) stay on the
+// general projection.
+inline constexpr int kRouterGateMaxRows = 8;
+
+// Logits as BF16, matching the arm that routes a BF16 gate linear.
+void moe_router_gate_bf16(const void* a_bf16,
+                          const void* w_nk_bf16,
+                          void* out_bf16,
+                          int m,
+                          int n,
+                          int k,
+                          cudaStream_t stream);
+
+// Logits kept in FP32, matching the arm that routes an FP32 gate linear.
+void moe_router_gate_f32(const void* a_bf16,
+                         const void* w_nk_bf16,
+                         float* out_f32,
+                         int m,
+                         int n,
+                         int k,
+                         cudaStream_t stream);
+
 // MoE Top-K Softmax Router matching Qwen4ExpTextTopKRouter:
 // FP32 softmax -> Top-K -> normalize -> cast to BF16 (and matching FP32 values).
 void moe_router_topk_softmax_bf16(const void* router_logits_bf16,

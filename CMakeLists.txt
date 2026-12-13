@@ -569,6 +569,20 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(moe_router_width_invariance_test tests/moe_router_width_invariance_test.cu)
+    target_include_directories(moe_router_width_invariance_test PRIVATE include)
+    target_link_libraries(moe_router_width_invariance_test PRIVATE
+        homeengine_runtime
+        CUDA::cudart
+        CUDA::cublas
+        CUDA::cublasLt
+    )
+    add_test(NAME moe_router_width_invariance COMMAND moe_router_width_invariance_test)
+    set_tests_properties(moe_router_width_invariance PROPERTIES
+        PASS_REGULAR_EXPRESSION "MOE_ROUTER_WIDTH_INVARIANCE_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(cpu_exl3_expert_test
         tests/cpu_exl3_expert_test.cpp
     )

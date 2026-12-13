@@ -1648,8 +1648,16 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
                     void* output_hyper_bf16 = nullptr,
                     int hc_count = 0) {
     if (!mw.is_exl3) {
-        bf16_gemm.linear(hc_s.branch_in.data(), mw.moe_gate_w.data(), moe_s.router_logits.data(),
-                         m, num_experts, hidden_size, stream);
+        // Narrow batches take the width-invariant gate: the expert a row picks must not
+        // depend on how many rows share its launch.
+        if (m <= cuda::kRouterGateMaxRows) {
+            cuda::moe_router_gate_bf16(hc_s.branch_in.data(), mw.moe_gate_w.data(),
+                                       moe_s.router_logits.data(), m, num_experts, hidden_size,
+                                       stream);
+        } else {
+            bf16_gemm.linear(hc_s.branch_in.data(), mw.moe_gate_w.data(), moe_s.router_logits.data(),
+                             m, num_experts, hidden_size, stream);
+        }
 
         cuda::moe_router_topk_softmax_bf16(
             moe_s.router_logits.data(),
@@ -1693,9 +1701,15 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         return;
     }
 
-    bf16_gemm.linear_to_f32(hc_s.branch_in.data(), mw.moe_gate_w.data(),
-                            moe_s.router_logits_f32.data_as<float>(),
-                            m, num_experts, hidden_size, stream);
+    if (m <= cuda::kRouterGateMaxRows) {
+        cuda::moe_router_gate_f32(hc_s.branch_in.data(), mw.moe_gate_w.data(),
+                                  moe_s.router_logits_f32.data_as<float>(), m, num_experts,
+                                  hidden_size, stream);
+    } else {
+        bf16_gemm.linear_to_f32(hc_s.branch_in.data(), mw.moe_gate_w.data(),
+                                moe_s.router_logits_f32.data_as<float>(),
+                                m, num_experts, hidden_size, stream);
+    }
     if (captures && captures->router_logits_f32) {
         cuda::cuda_check(cudaMemcpyAsync(captures->router_logits_f32, moe_s.router_logits_f32.data(),
             static_cast<std::size_t>(m) * num_experts * sizeof(float),
