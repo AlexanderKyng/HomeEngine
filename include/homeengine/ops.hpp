@@ -11,6 +11,13 @@ namespace homeengine::cuda {
 
 // Persistent cuBLASLt BF16 linear operator (C[M,N] = A[M,K] @ W[N,K]^T)
 // with FP32 accumulation and a bounded device workspace.
+//
+// Narrow operands (n <= 256, k a multiple of 8) at decode width do not go through cuBLASLt:
+// its tile follows M, so a row's reduction order -- and its last bits -- change with the
+// batch. `linear` runs those shapes through a row-invariant GEMV for m <=
+// kSmallNGemvMaxRows, one accumulator per row and the same tree at every width.
+inline constexpr int kSmallNGemvMaxRows = 8;
+
 class CublasBf16Gemm {
 public:
     explicit CublasBf16Gemm(int device = 0, std::size_t workspace_bytes = 32ull * 1024 * 1024);

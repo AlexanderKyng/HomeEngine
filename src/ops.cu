@@ -784,53 +784,150 @@ void bf16_gemv_n1_kernel(const __nv_bfloat16* __restrict__ a,
     }
 }
 
-template <typename OutT>
-__global__ __launch_bounds__(256)
-void bf16_gemv_small_n_m1_kernel(const __nv_bfloat16* __restrict__ a,
-                                 const __nv_bfloat16* __restrict__ w_nk,
-                                 OutT* __restrict__ out,
-                                 int n,
-                                 int k) {
-    const int col = static_cast<int>(blockIdx.x);
-    if (col >= n) return;
+// Narrow dense projection at decode widths. `run_cublaslt_gemm` sent m == 1 through a
+// bespoke GEMV and every wider batch through cuBLASLt, whose tile -- and therefore the
+// shape of the K reduction -- follows M. The HC down projection is n = 256, k = 8192, so a
+// row decoded alone and the same row inside a batch came out one to a few BF16 ulp apart,
+// and nothing downstream can tell that from a real difference.
+//
+// The reduction shape is the single-row GEMV's, unchanged: a thread walks the chunks at a
+// 256-thread stride in ascending order, the 32 lanes fold their partial sums, warp 0
+// replays the same walk over the eight warp sums. Rows and Cols are template parameters
+// rather than runtime bounds, so Rows == 1 && Cols == 1 compiles to what the m == 1 kernel
+// compiled to -- the qualified single-sequence numerics cannot move -- while the wider
+// instantiations stay fully unrolled with no predicated row or column.
+//
+// A block owns Cols columns and Rows rows. Each thread keeps one accumulator per
+// (row, column) and reuses the activation chunk it just loaded across all the columns,
+// which is what keeps a wide launch from re-reading the activation once per column: at
+// n = 256, k = 8192, m = 8 the activation is 128 KiB and a block per column would move
+// 32 MiB through L2. Weights are read once either way, one chunk per column per step.
+//
+// BF16 operands, FP32 accumulation, one BF16 rounding at the end: no intermediate rounded
+// product is produced or consumed.
+constexpr int kSmallNGemvThreads = 256;
+// Two columns is the point where the activation re-read stops costing more than the
+// occupancy it buys back: it halves the activation traffic (n / 2 reads instead of n) and
+// still leaves 128 blocks for a 256-column projection. Four columns measured the same or
+// worse at every width and spilled registers at width 6.
+constexpr int kSmallNGemvCols = 2;
+
+template <typename OutT, int Rows, int Cols>
+__global__ __launch_bounds__(kSmallNGemvThreads)
+void bf16_gemv_small_n_rows_kernel(const __nv_bfloat16* __restrict__ a,
+                                   const __nv_bfloat16* __restrict__ w_nk,
+                                   OutT* __restrict__ out,
+                                   int n,
+                                   int k) {
     const int tid = static_cast<int>(threadIdx.x);
     const int k8 = k >> 3;
+    const int col0 = static_cast<int>(blockIdx.x) * Cols;
+    // A uint4 carries eight BF16 values, so a row is exactly k8 chunks wide and rows sit
+    // k8 chunks apart in the flat view. The caller guarantees k % 8 == 0.
     const auto* a8 = reinterpret_cast<const uint4*>(a);
-    const auto* w8 = reinterpret_cast<const uint4*>(w_nk + static_cast<std::size_t>(col) * k);
-    float sum = 0.0f;
-    for (int i = tid; i < k8; i += 256) {
-        const uint4 av = a8[i];
-        const uint4 wv = __ldg(&w8[i]);
-        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
-        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const uint4* w8[Cols];
+    bool owns[Cols];
+    #pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+        // A column past n keeps column 0's weights, which is a valid address, and drops its
+        // result. Only the block that straddles n reaches this.
+        owns[c] = col0 + c < n;
+        const int slot = owns[c] ? col0 + c : 0;
+        w8[c] = reinterpret_cast<const uint4*>(w_nk + static_cast<std::size_t>(slot) * k);
+    }
+
+    float sum[Rows * Cols];
+    #pragma unroll
+    for (int e = 0; e < Rows * Cols; ++e) sum[e] = 0.0f;
+    for (int i = tid; i < k8; i += kSmallNGemvThreads) {
+        // One weight chunk per column per step, reused by every row: the weights are the
+        // large operand (n * k * 2 bytes) and re-reading them per row would put the batch
+        // width into the weight traffic as well.
+        uint4 wv[Cols];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 af = __bfloat1622float2(a2[j]);
-            const float2 wf = __bfloat1622float2(w2[j]);
-            sum = fmaf(af.x, wf.x, sum);
-            sum = fmaf(af.y, wf.y, sum);
-        }
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_down_sync(0xffffffffu, sum, off);
-    }
-    __shared__ float warp_sums[8];
-    const int warp_id = tid >> 5;
-    const int lane_id = tid & 31;
-    if (lane_id == 0) warp_sums[warp_id] = sum;
-    __syncthreads();
-    if (warp_id == 0) {
-        float total = (lane_id < 8) ? warp_sums[lane_id] : 0.0f;
-        for (int off = 4; off > 0; off >>= 1) {
-            total += __shfl_down_sync(0xffffffffu, total, off);
-        }
-        if (lane_id == 0) {
-            if constexpr (std::is_same_v<OutT, float>) {
-                out[col] = total;
-            } else {
-                out[col] = __float2bfloat16_rn(total);
+        for (int c = 0; c < Cols; ++c) wv[c] = __ldg(&w8[c][i]);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const uint4 av = a8[static_cast<std::size_t>(r) * k8 + i];
+            const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+            #pragma unroll
+            for (int c = 0; c < Cols; ++c) {
+                const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv[c]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 af = __bfloat1622float2(a2[j]);
+                    const float2 wf = __bfloat1622float2(w2[j]);
+                    sum[r * Cols + c] = fmaf(af.x, wf.x, sum[r * Cols + c]);
+                    sum[r * Cols + c] = fmaf(af.y, wf.y, sum[r * Cols + c]);
+                }
             }
         }
+    }
+
+    #pragma unroll
+    for (int e = 0; e < Rows * Cols; ++e) {
+        for (int off = 16; off > 0; off >>= 1) {
+            sum[e] += __shfl_down_sync(0xffffffffu, sum[e], off);
+        }
+    }
+    __shared__ float warp_sums[Rows * Cols][8];
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    if (lane_id == 0) {
+        #pragma unroll
+        for (int e = 0; e < Rows * Cols; ++e) warp_sums[e][warp_id] = sum[e];
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            #pragma unroll
+            for (int c = 0; c < Cols; ++c) {
+                float total = (lane_id < 8) ? warp_sums[r * Cols + c][lane_id] : 0.0f;
+                for (int off = 4; off > 0; off >>= 1) {
+                    total += __shfl_down_sync(0xffffffffu, total, off);
+                }
+                if (lane_id == 0 && owns[c]) {
+                    if constexpr (std::is_same_v<OutT, float>) {
+                        out[static_cast<std::size_t>(r) * n + col0 + c] = total;
+                    } else {
+                        out[static_cast<std::size_t>(r) * n + col0 + c] =
+                            __float2bfloat16_rn(total);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Instantiate the exact shape instead of passing rows and columns at runtime, so the
+// compiler sees constant trip counts and a width outside the cap is a compile-time dead end
+// rather than a silently predicated row.
+template <typename OutT, int Rows>
+void launch_bf16_gemv_small_n(int rows,
+                              const __nv_bfloat16* a,
+                              const __nv_bfloat16* w_nk,
+                              OutT* out,
+                              int n,
+                              int k,
+                              cudaStream_t stream) {
+    if (rows == Rows) {
+        // One row has nothing to amortise -- it is one activation row read once per column --
+        // so it keeps the block-per-column launch and the exact tree of the m == 1 kernel.
+        if constexpr (Rows == 1) {
+            bf16_gemv_small_n_rows_kernel<OutT, Rows, 1><<<n, kSmallNGemvThreads, 0, stream>>>(
+                a, w_nk, out, n, k);
+        } else {
+            const int blocks = (n + kSmallNGemvCols - 1) / kSmallNGemvCols;
+            bf16_gemv_small_n_rows_kernel<OutT, Rows, kSmallNGemvCols>
+                <<<blocks, kSmallNGemvThreads, 0, stream>>>(a, w_nk, out, n, k);
+        }
+        return;
+    }
+    if constexpr (Rows > 1) {
+        launch_bf16_gemv_small_n<OutT, Rows - 1>(rows, a, w_nk, out, n, k, stream);
+    } else {
+        throw std::invalid_argument("bf16 narrow dense GEMV: row count above the width cap");
     }
 }
 
@@ -957,23 +1054,25 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
         throw std::invalid_argument("CublasBf16Gemm dimensions must be positive");
     }
     DeviceGuard guard(device);
-    if (m == 1 && n <= 256 && (k & 7) == 0 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
+    // Narrow projection at decode width: one kernel for rows 1..8, so a row is computed by
+    // the same tree whether it rides alone or in a batch. Wider launches -- prefill chunks,
+    // and anything n > 256 -- keep the general path, where the row has no such promise.
+    if (m <= kSmallNGemvMaxRows && n <= 256 && (k & 7) == 0 && a_type == CUDA_R_16BF &&
+        w_type == CUDA_R_16BF) {
         if (out_type == CUDA_R_16BF) {
-            bf16_gemv_small_n_m1_kernel<__nv_bfloat16><<<n, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(a_ptr),
+            launch_bf16_gemv_small_n<__nv_bfloat16, kSmallNGemvMaxRows>(
+                m, static_cast<const __nv_bfloat16*>(a_ptr),
                 static_cast<const __nv_bfloat16*>(w_nk_ptr),
-                static_cast<__nv_bfloat16*>(out_ptr),
-                n, k);
-            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_m1_kernel(bf16)");
+                static_cast<__nv_bfloat16*>(out_ptr), n, k, stream);
+            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_rows_kernel(bf16)");
             return;
         }
         if (out_type == CUDA_R_32F) {
-            bf16_gemv_small_n_m1_kernel<float><<<n, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(a_ptr),
-                static_cast<const __nv_bfloat16*>(w_nk_ptr),
-                static_cast<float*>(out_ptr),
-                n, k);
-            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_m1_kernel(f32)");
+            launch_bf16_gemv_small_n<float, kSmallNGemvMaxRows>(
+                m, static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr), static_cast<float*>(out_ptr), n, k,
+                stream);
+            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_rows_kernel(f32)");
             return;
         }
     }
