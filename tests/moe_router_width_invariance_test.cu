@@ -213,30 +213,37 @@ int main() {
                 "expert selection is identical at every width");
     }
 
-    // Informational: the general projection that used to serve this call. Its logits move
-    // with M because cuBLASLt retunes per M; the numbers below are why the router does not
-    // use it any more, and are deliberately not asserted.
+    // Informational for widths >= 2, but a hard requirement at width 1: the single-row path
+    // used to be the bespoke GEMV of `linear_to_f32`, and the new kernel keeps its tree, so
+    // no already-qualified single-sequence result may move. Widths >= 2 change because
+    // cuBLASLt retunes per M, which is the defect this kernel exists to remove.
     homeengine::cuda::CublasBf16Gemm gemm(0, 32ull * 1024 * 1024);
-    std::vector<float> legacy_distinct;
+    std::vector<float> legacy_one(kExperts);
     for (int width = 1; width <= kRouterGateMaxRows; ++width) {
+        check(cudaMemset(dev_out, 0, rows * kExperts * sizeof(float)), "zero");
+        if (width == 1) {
+            bool identical = true;
+            for (int r = 0; r < kRouterGateMaxRows; ++r) {
+                gemm.linear_to_f32(
+                    static_cast<const char*>(dev_a) + static_cast<std::size_t>(r) * kHidden * sizeof(std::uint16_t),
+                    dev_w, dev_out, 1, kExperts, kHidden, nullptr);
+                check(cudaDeviceSynchronize(), "sync");
+                check(cudaMemcpy(legacy_one.data(), dev_out, kExperts * sizeof(float),
+                                 cudaMemcpyDeviceToHost), "copy legacy one");
+                for (int e = 0; e < kExperts; ++e) {
+                    if (legacy_one[e] != alone[static_cast<std::size_t>(r) * kExperts + e]) identical = false;
+                }
+            }
+            std::printf("width 1 reproduces the single-row GEMV: %s\n", identical ? "bit-identical" : "DIFFERS");
+            require(identical, "a width-1 launch keeps the single-row numerics");
+            continue;
+        }
         check(cudaMemset(dev_out, 0, rows * kExperts * sizeof(float)), "zero");
         gemm.linear_to_f32(dev_a, dev_w, dev_out, width, kExperts, kHidden, nullptr);
         check(cudaDeviceSynchronize(), "sync");
         std::vector<float> legacy(static_cast<std::size_t>(width) * kExperts);
         check(cudaMemcpy(legacy.data(), dev_out, legacy.size() * sizeof(float),
                          cudaMemcpyDeviceToHost), "copy legacy");
-        if (width == 1) {
-            legacy_distinct = legacy;
-            std::printf("legacy cuBLASLt gate, width 1: worst |dlogit| vs float64 %.3e\n",
-                        [&] {
-                            double worst = 0.0;
-                            for (int e = 0; e < kExperts; ++e) {
-                                worst = std::max(worst, std::fabs(static_cast<double>(legacy[e]) - reference[e]));
-                            }
-                            return worst;
-                        }());
-            continue;
-        }
         double worst = 0.0;
         int differing_rows = 0;
         for (int r = 0; r < width; ++r) {

@@ -839,15 +839,15 @@ void bf16_gemv_small_n_m1_kernel(const __nv_bfloat16* __restrict__ a,
 // model. cuBLASLt cannot promise otherwise: its tile, and with it the shape of the
 // reduction, is chosen from M.
 //
-// A block owns a pair of experts and splits each expert's K across four warps, so what a
-// row's logit is made of -- the chunk each (warp, lane) keeps, the 32-lane tree, then the
-// fixed walk over that expert's four warp partials -- is decided by the source and never
-// by the row count. Splitting K rather than the rows keeps the launch wide enough to
-// matter, and pairing the experts halves how often the activation rows are re-read.
-constexpr int kRouterGateWarpsPerBlock = 8;
-constexpr int kRouterGateThreads = 32 * kRouterGateWarpsPerBlock;
+// This keeps the tree the single-row GEMV already used -- a quarter of a chunk per thread
+// at a 256-thread stride, the 32-lane tree, then the same walk over the eight warp sums --
+// and runs it once per row. A row alone and the same row inside a batch therefore compute
+// the same adds in the same order, and a batch of width 1 still produces exactly what the
+// single-sequence path produced before this kernel existed. Two experts share a block so
+// the activation rows are not re-read once per expert.
+constexpr int kRouterGateThreadsPerExpert = 256;
 constexpr int kRouterGateExpertsPerBlock = 2;
-constexpr int kRouterGateWarpsPerExpert = kRouterGateWarpsPerBlock / kRouterGateExpertsPerBlock;
+constexpr int kRouterGateThreads = kRouterGateThreadsPerExpert * kRouterGateExpertsPerBlock;
 
 template <typename OutT>
 __global__ __launch_bounds__(kRouterGateThreads)
@@ -857,35 +857,38 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
                              int rows,
                              int n,
                              int k) {
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int expert = static_cast<int>(blockIdx.x) * kRouterGateExpertsPerBlock +
-                       warp / kRouterGateWarpsPerExpert;
-    const int slice = warp % kRouterGateWarpsPerExpert;
-    if (expert >= n) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int group = tid / kRouterGateThreadsPerExpert;
+    const int expert = static_cast<int>(blockIdx.x) * kRouterGateExpertsPerBlock + group;
+    // An odd expert count leaves the last block's second half without work. It must still
+    // reach the barrier, so the loads are guarded rather than returned on.
+    const bool active = expert < n;
+    const int local = tid - group * kRouterGateThreadsPerExpert;
+    const int warp = local >> 5;
+    const int lane = local & 31;
 
-    __shared__ float partial[kRouterGateMaxRows][kRouterGateWarpsPerBlock];
+    __shared__ float warp_sums[kRouterGateExpertsPerBlock][kRouterGateMaxRows][8];
     float sum[kRouterGateMaxRows];
     #pragma unroll
     for (int r = 0; r < kRouterGateMaxRows; ++r) sum[r] = 0.0f;
 
-    const __nv_bfloat16* w_row = w_nk + static_cast<std::size_t>(expert) * k;
-    const int chunks = k >> 3;
-    for (int chunk = slice + kRouterGateWarpsPerExpert * lane; chunk < chunks;
-         chunk += kRouterGateWarpsPerExpert * 32) {
-        const uint4 w_raw = __ldg(reinterpret_cast<const uint4*>(w_row) + chunk);
-        const auto* w_pair = reinterpret_cast<const __nv_bfloat162*>(&w_raw);
+    const int k8 = k >> 3;
+    const int slot = active ? expert : 0;  // keeps the pointer in range for the idle half
+    const auto* w8 = reinterpret_cast<const uint4*>(w_nk + static_cast<std::size_t>(slot) * k);
+    for (int i = local; active && i < k8; i += kRouterGateThreadsPerExpert) {
+        const uint4 wv = __ldg(&w8[i]);
+        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
         #pragma unroll
         for (int r = 0; r < kRouterGateMaxRows; ++r) {
             if (r >= rows) break;
-            const uint4 a_raw =
-                reinterpret_cast<const uint4*>(a + static_cast<std::size_t>(r) * k)[chunk];
-            const auto* a_pair = reinterpret_cast<const __nv_bfloat162*>(&a_raw);
+            const uint4 av =
+                reinterpret_cast<const uint4*>(a + static_cast<std::size_t>(r) * k)[i];
+            const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
             float acc = sum[r];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float2 af = __bfloat1622float2(a_pair[j]);
-                const float2 wf = __bfloat1622float2(w_pair[j]);
+                const float2 af = __bfloat1622float2(a2[j]);
+                const float2 wf = __bfloat1622float2(w2[j]);
                 acc = fmaf(af.x, wf.x, acc);
                 acc = fmaf(af.y, wf.y, acc);
             }
@@ -893,9 +896,8 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
         }
     }
     // A K that is not a multiple of 8 keeps the same stride, one element at a time.
-    for (int idx = (chunks << 3) + slice + kRouterGateWarpsPerExpert * lane; idx < k;
-         idx += kRouterGateWarpsPerExpert * 32) {
-        const float wf = __bfloat162float(w_row[idx]);
+    for (int idx = (k8 << 3) + local; active && idx < k; idx += kRouterGateThreadsPerExpert) {
+        const float wf = __bfloat162float(w_nk[static_cast<std::size_t>(slot) * k + idx]);
         #pragma unroll
         for (int r = 0; r < kRouterGateMaxRows; ++r) {
             if (r >= rows) break;
@@ -909,21 +911,30 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
         for (int off = 16; off > 0; off >>= 1) {
             sum[r] += __shfl_down_sync(0xffffffffu, sum[r], off);
         }
-        if (lane == 0) partial[r][warp] = sum[r];
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < kRouterGateMaxRows; ++r) warp_sums[group][r][warp] = sum[r];
     }
     __syncthreads();
 
-    // One lane per expert-and-row walks that expert's warp partials in a fixed order, so
-    // the last adds of a row are the same two rows wide or eight.
-    if (slice == 0 && lane < rows) {
-        const int r = lane;
-        float total = partial[r][warp];
+    // The single-row GEMV folded its eight warp sums through the first eight lanes; doing
+    // the same per row keeps the last three adds of a row identical either way.
+    if (warp == 0) {
         #pragma unroll
-        for (int w = 1; w < kRouterGateWarpsPerExpert; ++w) total += partial[r][warp + w];
-        if constexpr (std::is_same_v<OutT, float>) {
-            out[static_cast<std::size_t>(r) * n + expert] = total;
-        } else {
-            out[static_cast<std::size_t>(r) * n + expert] = __float2bfloat16_rn(total);
+        for (int r = 0; r < kRouterGateMaxRows; ++r) {
+            if (r >= rows) break;
+            float total = (lane < 8) ? warp_sums[group][r][lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                total += __shfl_down_sync(0xffffffffu, total, off);
+            }
+            if (lane == 0 && active) {
+                if constexpr (std::is_same_v<OutT, float>) {
+                    out[static_cast<std::size_t>(r) * n + expert] = total;
+                } else {
+                    out[static_cast<std::size_t>(r) * n + expert] = __float2bfloat16_rn(total);
+                }
+            }
         }
     }
 }
