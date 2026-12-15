@@ -4858,14 +4858,14 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         !state.indexer_k_cache) {
         throw std::invalid_argument("forward: QsaLayerState does not match config or is unallocated");
     }
-    if (native_k8v8 && (valid_mask_u8 != nullptr || !state.all_valid_history)) {
+    if (native_k8v8 && (valid_mask_u8 != nullptr || !state.all_rows_valid())) {
         throw std::invalid_argument("native QSA K8V8 does not support padded sequences");
     }
     // Multi-sequence batches keep every row's KV contiguous from slot 0 of its own cache
     // row, so rows differ in length but none has a hole. That is what the per-row cursor
     // addresses; a hole would still need the masked path.
     const bool per_row = state.multi_sequence();
-    if (per_row && (valid_mask_u8 != nullptr || position_ids_3bt != nullptr || !state.all_valid_history)) {
+    if (per_row && (valid_mask_u8 != nullptr || position_ids_3bt != nullptr || !state.all_rows_valid())) {
         throw std::invalid_argument(
             "multi-sequence QSA requires contiguous per-row caches and no step mask");
     }
@@ -4893,15 +4893,25 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     const int local_q_heads = config_.attn.num_attention_heads / tp_size;
     const int local_kv_heads = config_.attn.num_key_value_heads / tp_size;
     const bool use_d_past_decode =
-        (batch_size == 1 && seq_len == 1 && state.all_valid_history && state.block_keys &&
+        (batch_size == 1 && seq_len == 1 && state.all_rows_valid() && state.block_keys &&
          valid_mask_u8 == nullptr && position_ids_3bt == nullptr && state.d_past_len);
     // The per-row cursor is authoritative in a multi-sequence batch, for prefill chunks as
     // well as decode steps, so the uniform host past_len never reaches a kernel there.
     const int* d_past_ptr = per_row ? state.d_past_len.data_as<int>()
                                     : (use_d_past_decode ? state.d_past_len.data_as<int>() : nullptr);
-    if (use_d_past_decode && !state.d_past_len_synced) {
+    // A row that already carries its own cursor must never be reseeded from a length that
+    // belongs to another row. past_len is the longest row in the batch, so the whole-state
+    // form would write a neighbour's length into row 0 and then advance from it.
+    if (per_row) {
+        for (int row = 0; row < batch_size; ++row) {
+            if (state.row_cursor_synced[static_cast<std::size_t>(row)] != 0) continue;
+            launch_qsa_set_row_past_len(state.d_past_len.data_as<int>(), row,
+                                        state.row_seq_len[static_cast<std::size_t>(row)], stream);
+            state.row_cursor_synced[static_cast<std::size_t>(row)] = 1;
+        }
+    } else if (use_d_past_decode && state.row_cursor_synced[0] == 0) {
         launch_qsa_set_past_len(state.d_past_len.data_as<int>(), past_len, stream);
-        state.d_past_len_synced = true;
+        state.row_cursor_synced[0] = 1;
     }
 
     // 2. Precompute M-RoPE cos/sin and update valid position mask for [past_len .. total_kv_len - 1].
@@ -4929,7 +4939,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         d_past_ptr);
 
     if (valid_mask_u8 != nullptr) {
-        state.all_valid_history = false;
+        std::fill(state.row_all_valid.begin(), state.row_all_valid.end(), 0);
     }
 
     // 3. Linear projections for Main GQA Attention and QSA Indexer.
@@ -4963,7 +4973,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         stream,
         d_past_ptr);
 
-    const bool unpadded_fast_path = state.all_valid_history && state.block_keys;
+    const bool unpadded_fast_path = state.all_rows_valid() && state.block_keys;
     if (!unpadded_fast_path) {
         launch_qsa_compact_valid_positions(
             state.valid_mask.data_as<std::uint8_t>(),
@@ -5000,7 +5010,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             batch_size,
             seq_len);
     } else {
-        const int start_block = unpadded_fast_path ? state.pooled_blocks_count : 0;
+        const int start_block = unpadded_fast_path ? state.row_pooled_blocks[0] : 0;
         launch_qsa_pool_blocks(
             state.indexer_k_cache.data(),
             impl_->idx_k_norm_w.data(),
@@ -5021,7 +5031,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             start_block);
     }
     if (unpadded_fast_path && !per_row) {
-        state.pooled_blocks_count = total_kv_len / config_.attn.indexer_block_size;
+        state.row_pooled_blocks[0] = total_kv_len / config_.attn.indexer_block_size;
     }
 
     launch_qsa_score_select_blocks(
@@ -5192,16 +5202,18 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         // Every row in a step carries seq_len new tokens, so the rows advance together
         // even though they started at different lengths.
         launch_qsa_advance_past_len(state.d_past_len.data_as<int>(), seq_len, stream, batch_size);
-        for (int row = 0; row < batch_size; ++row) state.row_seq_len[static_cast<std::size_t>(row)] += seq_len;
+        for (int row = 0; row < batch_size; ++row) {
+            state.row_seq_len[static_cast<std::size_t>(row)] += seq_len;
+            state.row_cursor_synced[static_cast<std::size_t>(row)] = 1;
+        }
         state.current_seq_len = *std::max_element(state.row_seq_len.begin(), state.row_seq_len.end());
-        state.d_past_len_synced = true;
     } else {
         state.current_seq_len = total_kv_len;
         if (use_d_past_decode) {
             launch_qsa_advance_past_len(state.d_past_len.data_as<int>(), 1, stream);
         } else if (state.d_past_len) {
             launch_qsa_set_past_len(state.d_past_len.data_as<int>(), total_kv_len, stream);
-            state.d_past_len_synced = true;
+            state.row_cursor_synced[0] = 1;
         }
     }
 
@@ -5371,9 +5383,16 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
     }
     // The row brings its own device cursor and its own pooled indexer blocks, so the
     // destination must not reseed either of them from a host past length of zero.
-    d.d_past_len_synced = s.d_past_len_synced;
-    d.pooled_blocks_count = s.pooled_blocks_count;
-    d.all_valid_history = s.all_valid_history;
+    // All three describe one row's own slab, so they cross row for row. Writing them onto the
+    // whole destination state would describe every resident row with the newcomer's values.
+    if (static_cast<std::size_t>(dst_row) < d.row_all_valid.size()) {
+        const std::size_t src_idx = static_cast<std::size_t>(src_row) < s.row_all_valid.size()
+                                        ? static_cast<std::size_t>(src_row)
+                                        : 0;
+        d.row_all_valid[static_cast<std::size_t>(dst_row)] = s.row_all_valid[src_idx];
+        d.row_cursor_synced[static_cast<std::size_t>(dst_row)] = s.row_cursor_synced[src_idx];
+        d.row_pooled_blocks[static_cast<std::size_t>(dst_row)] = s.row_pooled_blocks[src_idx];
+    }
     const cuda::DeviceTensor* sources[] = {&s.k_cache,       &s.v_cache,      &s.k8_cache,
                                            &s.k8_scales,     &s.v8_cache,     &s.v8_scales,
                                            &s.k_bf16_prefix, &s.v_bf16_prefix, &s.indexer_k_cache,
@@ -5414,9 +5433,11 @@ void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream)
     // A zeroed row has no history, so the host-side bookkeeping that describes the old one
     // has to be dropped too: a stale pooled block count would skip the blocks the next
     // occupant writes, and a stale "cursor already seeded" flag would decode from zero.
-    q.pooled_blocks_count = 0;
-    q.all_valid_history = true;
-    q.d_past_len_synced = false;
+    if (static_cast<std::size_t>(row) < q.row_pooled_blocks.size()) {
+        q.row_pooled_blocks[static_cast<std::size_t>(row)] = 0;
+        q.row_all_valid[static_cast<std::size_t>(row)] = 1;
+        q.row_cursor_synced[static_cast<std::size_t>(row)] = 0;
+    }
     cuda::DeviceTensor* targets[] = {&q.k_cache,       &q.v_cache,      &q.k8_cache,
                                      &q.k8_scales,     &q.v8_cache,     &q.v8_scales,
                                      &q.k_bf16_prefix, &q.v_bf16_prefix, &q.indexer_k_cache,
@@ -5729,11 +5750,12 @@ void Qwen38FlashNextMultiLayer::advance_replayed_qsa_state(MultiLayerState& stat
                 const int limit = rows > 0 ? std::min(rows, qsa.batch_size) : qsa.batch_size;
                 for (int row = 0; row < limit; ++row) {
                     qsa.row_seq_len[static_cast<std::size_t>(row)] += delta;
+                    qsa.row_cursor_synced[static_cast<std::size_t>(row)] = 1;
                 }
                 qsa.current_seq_len = *std::max_element(qsa.row_seq_len.begin(), qsa.row_seq_len.end());
             } else {
                 qsa.current_seq_len += delta;
-                qsa.pooled_blocks_count = qsa.current_seq_len / config_.attn.indexer_block_size;
+                qsa.row_pooled_blocks[0] = qsa.current_seq_len / config_.attn.indexer_block_size;
             }
         }
     }

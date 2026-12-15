@@ -112,9 +112,23 @@ struct QsaLayerState {
     // Per-row host mirror, sized batch_size when batch_size > 1 and empty otherwise so
     // the single-sequence path allocates nothing and reads nothing.
     std::vector<int> row_seq_len;
-    int pooled_blocks_count = 0;
-    bool all_valid_history = true;
-    bool d_past_len_synced = false;
+    // Host bookkeeping that describes one row's own cache slab, one entry per allocated row.
+    // These were single scalars shared by the whole batch, so admitting, retiring or reseeding
+    // one row rewrote what every other row was believed to be, and a batch step then planned
+    // against a neighbour's value. The single-sequence path uses entry 0 and keeps its
+    // previous semantics.
+    std::vector<std::uint8_t> row_all_valid;      // 1 = the row has no masked position
+    std::vector<std::uint8_t> row_cursor_synced;  // 1 = the row's device cursor matches its length
+    std::vector<int> row_pooled_blocks;           // indexer blocks already pooled for the row
+
+    // True when no allocated row carries a masked position. The unpadded fast path and the
+    // native K8V8 precondition need every row valid, not one row's flag.
+    [[nodiscard]] bool all_rows_valid() const noexcept {
+        for (const auto value : row_all_valid) {
+            if (value == 0) return false;
+        }
+        return true;
+    }
 
     // Multi-sequence mode: rows advance independently, so the host keeps no single
     // authoritative length and the kernels read the device cursor per row.

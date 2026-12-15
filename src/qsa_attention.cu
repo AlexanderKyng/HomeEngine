@@ -2086,6 +2086,9 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
     }
     batch_size = batch;
     max_seq_len = max_seq;
+    row_all_valid.assign(static_cast<std::size_t>(batch), 1);
+    row_cursor_synced.assign(static_cast<std::size_t>(batch), 0);
+    row_pooled_blocks.assign(static_cast<std::size_t>(batch), 0);
     const bool native_k8v8 = qsa_kv_k8v8_enabled();
     if (native_k8v8 && qsa_k8v8_enabled()) {
         throw std::invalid_argument("native QSA K8V8 and legacy simulation cannot be enabled together");
@@ -2179,9 +2182,9 @@ void QsaLayerState::reset(cudaStream_t stream) {
     if (k_bf16_prefix) zero_buf(k_bf16_prefix, "reset qsa k_bf16_prefix");
     if (v_bf16_prefix) zero_buf(v_bf16_prefix, "reset qsa v_bf16_prefix");
     current_seq_len = 0;
-    pooled_blocks_count = 0;
-    all_valid_history = true;
-    d_past_len_synced = true;
+    std::fill(row_pooled_blocks.begin(), row_pooled_blocks.end(), 0);
+    std::fill(row_all_valid.begin(), row_all_valid.end(), 1);
+    std::fill(row_cursor_synced.begin(), row_cursor_synced.end(), 1);
 }
 
 void compute_rope_inv_freq_and_scale(int rotary_dim,
