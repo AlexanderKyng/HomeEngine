@@ -269,6 +269,7 @@ add_library(homeengine_runtime STATIC
     src/training_actor.cpp
     src/lora_adapter.cpp
     src/lora_apply.cu
+    src/lora_forward.cu
     src/mock_backend.cpp
     src/chat_worker.cpp
     src/gpu_readout_sampler.cu
@@ -1049,6 +1050,26 @@ if(BUILD_TESTING)
     set_tests_properties(lora_adapter_and_apply PROPERTIES
         PASS_REGULAR_EXPRESSION "LORA_TEST_STATUS: PASS"
         TIMEOUT 300
+    )
+
+    add_executable(lora_forward_test
+        tests/lora_forward_test.cu
+        src/lora_forward.cu
+        src/lora_adapter.cpp
+        src/lora_apply.cu
+        src/ops.cu
+        src/tensor.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+        src/safetensors.cpp
+        src/json.cpp
+    )
+    target_include_directories(lora_forward_test PRIVATE include)
+    target_link_libraries(lora_forward_test PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    add_test(NAME lora_forward_contribution COMMAND lora_forward_test)
+    set_tests_properties(lora_forward_contribution PROPERTIES
+        PASS_REGULAR_EXPRESSION "LORA_FORWARD_TEST: PASS"
+        TIMEOUT 600
     )
 
     add_executable(openai_server_test
