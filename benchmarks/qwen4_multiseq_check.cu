@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
         int phase_steps = k;
         if (steady) {
             std::printf("transitions/steady%s: one phase at width %d for %d steps\n",
-                        teacher ? " (teacher forced)" : "", batch, std::max(1, steps - 1));
+                        teacher ? " (teacher forced)" : "", batch, 3 * k);
         } else {
             std::printf("transitions%s%s: 5 phases of %d steps, widths 1->2->4->2->1\n",
                         ragged ? "/ragged" : "", teacher ? " (teacher forced)" : "", k);
@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
             }
             const int recorded = qwen4_multi_sequence_step_logits_count(*backend) - before;
             std::printf("phase %s done: active_rows=%d steps_recorded=%d expected=%d\n", name,
-                        qwen4_multi_sequence_active(*backend), recorded, k);
+                        qwen4_multi_sequence_active(*backend), recorded, phase_steps);
             // Width 1 is the only place a batched step can be required to be bit-identical to
             // mono: one row means one tile shape and no cross-row reduction, so nothing about
             // the arithmetic differs from the single-sequence path. Wider steps carry the
@@ -522,13 +522,13 @@ int main(int argc, char** argv) {
             // Rows that share a step index also share their input token and their context
             // length only in the equal-length walk, so there they must agree with each other
             // bit for bit: anything else is a row reading another row's state.
-            if (recorded == k) {
+            if (recorded == phase_steps) {
                 double worst = 0.0, worst_cos = 1.0, worst_kl = 0.0, worst_logp = 0.0;
                 std::vector<std::vector<std::vector<float>>> step_logits(
-                    static_cast<std::size_t>(k));
+                    static_cast<std::size_t>(phase_steps));
                 for (std::size_t t = 0; t < n; ++t) {
                     const int i = active[t];
-                    for (int s = 0; s < k; ++s) {
+                    for (int s = 0; s < phase_steps; ++s) {
                         const auto got = qwen4_multi_sequence_take_step_logits(
                             *backend, before + s, static_cast<int>(t));
                         step_logits[static_cast<std::size_t>(s)].push_back(got);
@@ -579,7 +579,7 @@ int main(int argc, char** argv) {
                     // Only rows that have decoded the same number of steps are comparable: they
                     // then hold the same prompt, the same context length and the same input
                     // token, so any difference between them is one row reading another's state.
-                    for (int s = 0; s < k; ++s) {
+                    for (int s = 0; s < phase_steps; ++s) {
                         const auto& rows = step_logits[static_cast<std::size_t>(s)];
                         for (std::size_t u = 1; u < rows.size(); ++u) {
                             if (own_before[active[u]] != own_before[active[0]]) continue;
@@ -607,7 +607,7 @@ int main(int argc, char** argv) {
             // Every row resident from the first step to the last: no admission, no retirement,
             // no width change. A divergence here cannot be a transition defect.
             for (int i = 0; i < batch; ++i) admit(i);
-            phase_steps = std::max(1, steps - 1);
+            phase_steps = 3 * k;
             std::vector<int> all(static_cast<std::size_t>(batch));
             for (int i = 0; i < batch; ++i) all[static_cast<std::size_t>(i)] = i;
             run_phase("S", all);
