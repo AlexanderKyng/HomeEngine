@@ -2642,8 +2642,13 @@ private:
         if (ple_prelude_) {
             executor_->prefetch_decode_rows(ms_batch_, ids.data(), n);
         }
-        const bool captured = ms_graphs_.find(n) != ms_graphs_.end();
-        const bool warmed = ms_warmed_.find(n) != ms_warmed_.end();
+        // The captured graph is the production route; the eager step is the reference it has
+        // to reproduce. Pinning the engine to the eager path is what makes the two
+        // comparable on one build at one width, which is the only way to tell a replay
+        // defect from an eager one.
+        const bool eager_only = ms_graph_disabled();
+        const bool captured = !eager_only && ms_graphs_.find(n) != ms_graphs_.end();
+        const bool warmed = !eager_only && ms_warmed_.find(n) != ms_warmed_.end();
         if (!captured && !warmed) {
             run_eager_batched_step(n, stream, stream1);
             ms_warmed_.insert(n);
@@ -2687,6 +2692,20 @@ private:
     static bool ms_debug() {
         static const bool enabled = std::getenv("HOMEENGINE_MULTISEQ_DEBUG") != nullptr;
         return enabled;
+    }
+    // HOMEENGINE_MULTISEQ_NO_GRAPH=1 keeps the batched decode on the eager path at every
+    // width. Nothing in production sets it: it exists so a qualification run can compare
+    // what a replay produces against the same step computed without a capture.
+    static bool ms_graph_disabled() {
+        static const bool disabled = std::getenv("HOMEENGINE_MULTISEQ_NO_GRAPH") != nullptr;
+        return disabled;
+    }
+    // The same control for the single-sequence decode. The two routes capture their own
+    // graphs, so a divergence between a batched step and a mono step can come from either
+    // side; this is what rules the mono side in or out.
+    static bool mono_graph_disabled() {
+        static const bool disabled = std::getenv("HOMEENGINE_MONO_NO_GRAPH") != nullptr;
+        return disabled;
     }
     static void ms_trace(const char* what, int n = -1) {
         if (!ms_debug()) return;
@@ -3056,7 +3075,7 @@ private:
                 qs.decode_warmup_done = false;
             }
             if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
-            if (!qs.decode_warmup_done) {
+            if (mono_graph_disabled() || !qs.decode_warmup_done) {
                 launch_sharded_embed_rank(0, 1, stream);
                 launch_sharded_embed_rank(1, 1, stream1);
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice warmup repeat");
