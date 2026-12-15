@@ -13,9 +13,12 @@
 //   HOMEENGINE_MULTISEQ_LOGITS_DUMP=1 is set internally; the checkpoint is taken from
 //   QSA_PHASE0_CHECKPOINT (default Qwen4-35B-A3B-EXL3-6.0). BENCH_PLE=1 enables the
 //   PLE/Engram prelude on both sides, which is how the batched prelude is qualified.
+//   HOMEENGINE_QSA_K8V8_NO_PREFIX=0 keeps the single-sequence BF16 K/V prefix; by default
+//   the comparison disables it on both arms, because a batched arm cannot run it.
 
 #include "homeengine/json.hpp"
 #include "homeengine/openai_server.hpp"
+#include "homeengine/qsa_k8v8.hpp"
 #include "homeengine/qwen4_looped_backend.hpp"
 
 #include <cuda_runtime.h>
@@ -154,6 +157,19 @@ std::vector<std::int32_t> make_prompt(server::IServingBackend& backend, int leng
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Below kPrefixBf16Cap the single-sequence path attends to a BF16 K/V prefix while a
+    // batched path cannot split prefix from suffix per row, so it reads the INT8 cache for
+    // every position. The two arms then differ in arithmetic from the prefill onward and no
+    // amount of state correctness can make their logits agree, which is how a route
+    // difference gets misread as a state bug. Align the arms unless the caller explicitly
+    // asked to keep the prefix.
+    if (std::getenv("HOMEENGINE_QSA_K8V8_NO_PREFIX") == nullptr) {
+        setenv("HOMEENGINE_QSA_K8V8_NO_PREFIX", "1", 1);
+        std::printf("prefix route disabled on both arms (queries below the %d-token cap use "
+                    "INT8); set HOMEENGINE_QSA_K8V8_NO_PREFIX=0 to keep it\n",
+                    homeengine::runtime::kPrefixBf16Cap);
+    }
+
     const int batch = argc > 1 ? std::max(1, std::atoi(argv[1])) : 2;
     const int steps = argc > 2 ? std::max(1, std::atoi(argv[2])) : 8;
     std::string checkpoint;
