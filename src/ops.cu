@@ -1269,20 +1269,14 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
             return;
         }
     }
-    // n == 1 past the width cap, both dtypes: one block per row and the same tree as above,
-    // so a gate logit is a function of its own row at any launch width.
-    if (n == 1 && ((a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) ||
-                   (a_type == CUDA_R_16F && w_type == CUDA_R_16F))) {
-        const bool as_f16 = a_type == CUDA_R_16F;
+    // n == 1 past the width cap stays BF16, on the route it was qualified on: one block per
+    // row, the same tree, so a gate logit is a function of its own row at any launch width.
+    // An F16 arm here would only ever fire past the cap -- below it `n < kF16DecodeMinCols`
+    // has already taken the shape -- and the gate it would cover is reached by no checkpoint
+    // that supplies F16 weights, so it would move prefill numerics for nothing.
+    if (n == 1 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
         trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "dense_gemv_n1");
-        if (as_f16 && out_type == CUDA_R_16F) {
-            dense_gemv_n1_kernel<__half, __half><<<m, 256, 0, stream>>>(
-                static_cast<const __half*>(a_ptr), static_cast<const __half*>(w_nk_ptr),
-                static_cast<__half*>(out_ptr), k);
-            cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(f16)");
-            return;
-        }
-        if (!as_f16 && out_type == CUDA_R_16BF) {
+        if (out_type == CUDA_R_16BF) {
             dense_gemv_n1_kernel<__nv_bfloat16, __nv_bfloat16><<<m, 256, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(a_ptr),
                 static_cast<const __nv_bfloat16*>(w_nk_ptr),
@@ -1291,18 +1285,10 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
             return;
         }
         if (out_type == CUDA_R_32F) {
-            if (as_f16) {
-                dense_gemv_n1_kernel<__half, float><<<m, 256, 0, stream>>>(
-                    static_cast<const __half*>(a_ptr), static_cast<const __half*>(w_nk_ptr),
-                    static_cast<float*>(out_ptr), k);
-                cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(f16->f32)");
-            } else {
-                dense_gemv_n1_kernel<__nv_bfloat16, float><<<m, 256, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(a_ptr),
-                    static_cast<const __nv_bfloat16*>(w_nk_ptr), static_cast<float*>(out_ptr),
-                    k);
-                cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(bf16->f32)");
-            }
+            dense_gemv_n1_kernel<__nv_bfloat16, float><<<m, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr), static_cast<float*>(out_ptr), k);
+            cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(bf16->f32)");
             return;
         }
     }
