@@ -283,11 +283,13 @@ int main() {
                 "at least 98% of the outputs are the correctly rounded float16 sum");
     }
 
-    // ---- 3. Below the tile floor the promise stops ---------------------------------
-    // A 16-row tile over 512 columns has no card to fill, so those shapes keep cuBLASLt.
-    // Reported, not asserted as invariant: what is asserted is only that the fallback still
-    // lands within one FP16 ulp of the exact sum at the scale of each output.
-    std::printf("\n[3] n below kF16DecodeMinCols keeps cuBLASLt\n");
+    // ---- 3. Below the tile floor the narrow GEMV takes over ------------------------
+    // A 16-row tile over 512 columns has no card to fill, so those columns go to the
+    // row-invariant narrow GEMV instead. The row must therefore still be bit-identical to
+    // its own single-row launch: the two F16 routes meet at kF16DecodeMinCols without a gap.
+    // `f16_narrow_width_invariance` covers the shapes below this one; n = 512 is checked
+    // here because it is the case this test used to report as the end of the promise.
+    std::printf("\n[3] n below kF16DecodeMinCols takes the narrow GEMV and stays invariant\n");
     {
         constexpr int kN = 512;
         constexpr int kK = 2048;
@@ -325,7 +327,8 @@ int main() {
         std::printf("  n=%d k=%d: width 4 vs single rows %d/%d differ; single row %d/%d "
                     "correctly rounded, worst drift %.4f x half-ulp of row scale\n",
                     kN, kK, d.differing, 4 * kN, ref.exact, kN, ref.worst_scaled_half_ulp);
-        require(ref.worst_scaled_half_ulp <= 1.0, "the fallback still tracks the float64 sum");
+        require(d.differing == 0, "the narrow GEMV is bit-identical across the width");
+        require(ref.worst_scaled_half_ulp <= 1.0, "the narrow GEMV still tracks the float64 sum");
     }
 
     // ---- 4. A K the tile cannot cover keeps cuBLASLt -------------------------------

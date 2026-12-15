@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -736,29 +738,57 @@ void f16_to_bf16_kernel(const __half* __restrict__ in, __nv_bfloat16* __restrict
     out[idx] = __float2bfloat16_rn(__half2float(in[idx]));
 }
 
+// Two operand dtypes reach the narrow dense projections -- F16 weights in some
+// checkpoints, BF16 in others -- and they must share one reduction shape, so the kernels
+// below are written once over the operand type. Unpacking and rounding are the only places
+// the dtypes differ: F16 and BF16 are both two bytes wide, so the uint4 chunking, the
+// 256-thread stride and the tree are dtype-free.
+template <typename OperandT> struct PackedPair;
+template <> struct PackedPair<__nv_bfloat16> { using type = __nv_bfloat162; };
+template <> struct PackedPair<__half> { using type = __half2; };
+template <typename OperandT> using PackedPairT = typename PackedPair<OperandT>::type;
+
+__device__ __forceinline__ float2 unpack_pair(__nv_bfloat162 v) { return __bfloat1622float2(v); }
+__device__ __forceinline__ float2 unpack_pair(__half2 v) { return __half22float2(v); }
+__device__ __forceinline__ float to_float(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float to_float(__half v) { return __half2float(v); }
+
+// One rounding, into the destination dtype, of an FP32 accumulator. Nothing rounded is fed
+// back into the sum, so the only loss is the output format's.
 template <typename OutT>
+__device__ __forceinline__ OutT round_to(float v) {
+    if constexpr (std::is_same_v<OutT, float>) {
+        return v;
+    } else if constexpr (std::is_same_v<OutT, __half>) {
+        return __float2half_rn(v);
+    } else {
+        return __float2bfloat16_rn(v);
+    }
+}
+
+template <typename OperandT, typename OutT>
 __global__ __launch_bounds__(256)
-void bf16_gemv_n1_kernel(const __nv_bfloat16* __restrict__ a,
-                         const __nv_bfloat16* __restrict__ w,
-                         OutT* __restrict__ out,
-                         int k) {
+void dense_gemv_n1_kernel(const OperandT* __restrict__ a,
+                          const OperandT* __restrict__ w,
+                          OutT* __restrict__ out,
+                          int k) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const __nv_bfloat16* row_ptr = a + static_cast<std::size_t>(row) * k;
+    const OperandT* row_ptr = a + static_cast<std::size_t>(row) * k;
     float sum = 0.0f;
     if ((k & 1) == 0) {
         const int k2 = k >> 1;
-        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(row_ptr);
-        const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(w);
+        const auto* a2 = reinterpret_cast<const PackedPairT<OperandT>*>(row_ptr);
+        const auto* w2 = reinterpret_cast<const PackedPairT<OperandT>*>(w);
         for (int i = tid; i < k2; i += 256) {
-            const float2 af = __bfloat1622float2(a2[i]);
-            const float2 wf = __bfloat1622float2(w2[i]);
+            const float2 af = unpack_pair(a2[i]);
+            const float2 wf = unpack_pair(w2[i]);
             sum = fmaf(af.x, wf.x, sum);
             sum = fmaf(af.y, wf.y, sum);
         }
     } else {
         for (int i = tid; i < k; i += 256) {
-            sum = fmaf(__bfloat162float(row_ptr[i]), __bfloat162float(w[i]), sum);
+            sum = fmaf(to_float(row_ptr[i]), to_float(w[i]), sum);
         }
     }
     for (int off = 16; off > 0; off >>= 1) {
@@ -774,13 +804,7 @@ void bf16_gemv_n1_kernel(const __nv_bfloat16* __restrict__ a,
         for (int off = 4; off > 0; off >>= 1) {
             total += __shfl_down_sync(0xffffffffu, total, off);
         }
-        if (lane_id == 0) {
-            if constexpr (std::is_same_v<OutT, float>) {
-                out[row] = total;
-            } else {
-                out[row] = __float2bfloat16_rn(total);
-            }
-        }
+        if (lane_id == 0) out[row] = round_to<OutT>(total);
     }
 }
 
@@ -812,18 +836,18 @@ constexpr int kSmallNGemvThreads = 256;
 // worse at every width and spilled registers at width 6.
 constexpr int kSmallNGemvCols = 2;
 
-template <typename OutT, int Rows, int Cols>
+template <typename OperandT, typename OutT, int Rows, int Cols>
 __global__ __launch_bounds__(kSmallNGemvThreads)
-void bf16_gemv_small_n_rows_kernel(const __nv_bfloat16* __restrict__ a,
-                                   const __nv_bfloat16* __restrict__ w_nk,
-                                   OutT* __restrict__ out,
-                                   int n,
-                                   int k) {
+void dense_gemv_small_n_rows_kernel(const OperandT* __restrict__ a,
+                                    const OperandT* __restrict__ w_nk,
+                                    OutT* __restrict__ out,
+                                    int n,
+                                    int k) {
     const int tid = static_cast<int>(threadIdx.x);
     const int k8 = k >> 3;
     const int col0 = static_cast<int>(blockIdx.x) * Cols;
-    // A uint4 carries eight BF16 values, so a row is exactly k8 chunks wide and rows sit
-    // k8 chunks apart in the flat view. The caller guarantees k % 8 == 0.
+    // A uint4 carries eight two-byte operands, so a row is exactly k8 chunks wide and rows
+    // sit k8 chunks apart in the flat view. The caller guarantees k % 8 == 0.
     const auto* a8 = reinterpret_cast<const uint4*>(a);
     const uint4* w8[Cols];
     bool owns[Cols];
@@ -849,14 +873,14 @@ void bf16_gemv_small_n_rows_kernel(const __nv_bfloat16* __restrict__ a,
         #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             const uint4 av = a8[static_cast<std::size_t>(r) * k8 + i];
-            const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+            const auto* a2 = reinterpret_cast<const PackedPairT<OperandT>*>(&av);
             #pragma unroll
             for (int c = 0; c < Cols; ++c) {
-                const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv[c]);
+                const auto* w2 = reinterpret_cast<const PackedPairT<OperandT>*>(&wv[c]);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float2 af = __bfloat1622float2(a2[j]);
-                    const float2 wf = __bfloat1622float2(w2[j]);
+                    const float2 af = unpack_pair(a2[j]);
+                    const float2 wf = unpack_pair(w2[j]);
                     sum[r * Cols + c] = fmaf(af.x, wf.x, sum[r * Cols + c]);
                     sum[r * Cols + c] = fmaf(af.y, wf.y, sum[r * Cols + c]);
                 }
@@ -888,12 +912,7 @@ void bf16_gemv_small_n_rows_kernel(const __nv_bfloat16* __restrict__ a,
                     total += __shfl_down_sync(0xffffffffu, total, off);
                 }
                 if (lane_id == 0 && owns[c]) {
-                    if constexpr (std::is_same_v<OutT, float>) {
-                        out[static_cast<std::size_t>(r) * n + col0 + c] = total;
-                    } else {
-                        out[static_cast<std::size_t>(r) * n + col0 + c] =
-                            __float2bfloat16_rn(total);
-                    }
+                    out[static_cast<std::size_t>(r) * n + col0 + c] = round_to<OutT>(total);
                 }
             }
         }
@@ -903,31 +922,31 @@ void bf16_gemv_small_n_rows_kernel(const __nv_bfloat16* __restrict__ a,
 // Instantiate the exact shape instead of passing rows and columns at runtime, so the
 // compiler sees constant trip counts and a width outside the cap is a compile-time dead end
 // rather than a silently predicated row.
-template <typename OutT, int Rows>
-void launch_bf16_gemv_small_n(int rows,
-                              const __nv_bfloat16* a,
-                              const __nv_bfloat16* w_nk,
-                              OutT* out,
-                              int n,
-                              int k,
-                              cudaStream_t stream) {
+template <typename OperandT, typename OutT, int Rows>
+void launch_dense_gemv_small_n(int rows,
+                               const OperandT* a,
+                               const OperandT* w_nk,
+                               OutT* out,
+                               int n,
+                               int k,
+                               cudaStream_t stream) {
     if (rows == Rows) {
         // One row has nothing to amortise -- it is one activation row read once per column --
         // so it keeps the block-per-column launch and the exact tree of the m == 1 kernel.
         if constexpr (Rows == 1) {
-            bf16_gemv_small_n_rows_kernel<OutT, Rows, 1><<<n, kSmallNGemvThreads, 0, stream>>>(
-                a, w_nk, out, n, k);
+            dense_gemv_small_n_rows_kernel<OperandT, OutT, Rows, 1>
+                <<<n, kSmallNGemvThreads, 0, stream>>>(a, w_nk, out, n, k);
         } else {
             const int blocks = (n + kSmallNGemvCols - 1) / kSmallNGemvCols;
-            bf16_gemv_small_n_rows_kernel<OutT, Rows, kSmallNGemvCols>
+            dense_gemv_small_n_rows_kernel<OperandT, OutT, Rows, kSmallNGemvCols>
                 <<<blocks, kSmallNGemvThreads, 0, stream>>>(a, w_nk, out, n, k);
         }
         return;
     }
     if constexpr (Rows > 1) {
-        launch_bf16_gemv_small_n<OutT, Rows - 1>(rows, a, w_nk, out, n, k, stream);
+        launch_dense_gemv_small_n<OperandT, OutT, Rows - 1>(rows, a, w_nk, out, n, k, stream);
     } else {
-        throw std::invalid_argument("bf16 narrow dense GEMV: row count above the width cap");
+        throw std::invalid_argument("narrow dense GEMV: row count above the width cap");
     }
 }
 
@@ -1143,6 +1162,28 @@ void router_gate_bf16_kernel(const __nv_bfloat16* __restrict__ a,
     }
 }
 
+// Records which route each dense launch actually takes. Which bespoke kernel -- or cuBLASLt
+// -- serves a shape is decided from (m, n, k) and the operand dtypes, so a width-invariance
+// claim is only as good as the set of shapes the claim covers; this makes that set readable
+// off a real run instead of inferred from the call sites. Off unless the environment asks
+// for it: set HOMEENGINE_TRACE_DENSE_DISPATCH to anything.
+void trace_dense_dispatch(int m, int n, int k, cudaDataType_t a, cudaDataType_t w,
+                          cudaDataType_t out, const char* route) {
+    static const bool enabled = std::getenv("HOMEENGINE_TRACE_DENSE_DISPATCH") != nullptr;
+    if (!enabled) return;
+    std::ostringstream oss;
+    oss << "n=" << n << " k=" << k << " a=" << static_cast<int>(a) << " w="
+        << static_cast<int>(w) << " out=" << static_cast<int>(out) << " route=" << route;
+    static std::mutex mu;
+    static std::map<std::string, int> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    const std::string key = "m=" + std::to_string(m) + " " + oss.str();
+    if (seen[key]++ == 0) {
+        std::fprintf(stderr, "[dense] %s\n", key.c_str());
+        std::fflush(stderr);
+    }
+}
+
 void run_cublaslt_gemm(cublasLtHandle_t handle,
                        void* workspace,
                        std::size_t workspace_size,
@@ -1169,6 +1210,7 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
     // reaches this.
     if (m <= kF16DecodeMaxRows && n >= kF16DecodeMinCols && (k & 15) == 0 &&
         a_type == CUDA_R_16F && w_type == CUDA_R_16F) {
+        trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "f16_decode_rows");
         if (out_type == CUDA_R_16F) {
             launch_f16_gemm_decode<__half>(m, a_ptr, w_nk_ptr, static_cast<__half*>(out_ptr), n, k,
                                            stream);
@@ -1183,48 +1225,89 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
         }
     }
     // Narrow projection at decode width: one kernel for rows 1..8, so a row is computed by
-    // the same tree whether it rides alone or in a batch. Wider launches -- prefill chunks,
-    // and anything n > 256 -- keep the general path, where the row has no such promise.
-    if (m <= kSmallNGemvMaxRows && n <= 256 && (k & 7) == 0 && a_type == CUDA_R_16BF &&
-        w_type == CUDA_R_16BF) {
-        if (out_type == CUDA_R_16BF) {
-            launch_bf16_gemv_small_n<__nv_bfloat16, kSmallNGemvMaxRows>(
-                m, static_cast<const __nv_bfloat16*>(a_ptr),
-                static_cast<const __nv_bfloat16*>(w_nk_ptr),
-                static_cast<__nv_bfloat16*>(out_ptr), n, k, stream);
-            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_rows_kernel(bf16)");
+    // the same tree whether it rides alone or in a batch. Both operand dtypes take it, and
+    // for F16 the bound is every column below the tile floor, so the two F16 routes meet
+    // exactly and no decode width is left on a reduction shape that follows M: n < 1024
+    // lands here, n >= 1024 lands on the fixed tile above. BF16 keeps the n <= 256 bound it
+    // was qualified with. Wider launches -- prefill chunks -- keep the general path, where
+    // the row has no such promise.
+    if (m <= kF16DecodeMaxRows && n < kF16DecodeMinCols && (k & 7) == 0 &&
+        a_type == CUDA_R_16F && w_type == CUDA_R_16F) {
+        trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "dense_gemv_narrow_f16");
+        if (out_type == CUDA_R_16F) {
+            launch_dense_gemv_small_n<__half, __half, kF16DecodeMaxRows>(
+                m, static_cast<const __half*>(a_ptr), static_cast<const __half*>(w_nk_ptr),
+                static_cast<__half*>(out_ptr), n, k, stream);
+            cuda_check(cudaGetLastError(), "dense_gemv_small_n_rows_kernel(f16)");
             return;
         }
         if (out_type == CUDA_R_32F) {
-            launch_bf16_gemv_small_n<float, kSmallNGemvMaxRows>(
-                m, static_cast<const __nv_bfloat16*>(a_ptr),
-                static_cast<const __nv_bfloat16*>(w_nk_ptr), static_cast<float*>(out_ptr), n, k,
-                stream);
-            cuda_check(cudaGetLastError(), "bf16_gemv_small_n_rows_kernel(f32)");
+            launch_dense_gemv_small_n<__half, float, kF16DecodeMaxRows>(
+                m, static_cast<const __half*>(a_ptr), static_cast<const __half*>(w_nk_ptr),
+                static_cast<float*>(out_ptr), n, k, stream);
+            cuda_check(cudaGetLastError(), "dense_gemv_small_n_rows_kernel(f16->f32)");
             return;
         }
     }
-    if (n == 1 && a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) {
+    if (m <= kSmallNGemvMaxRows && n <= 256 && (k & 7) == 0 && a_type == CUDA_R_16BF &&
+        w_type == CUDA_R_16BF) {
+        trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "dense_gemv_narrow_bf16");
         if (out_type == CUDA_R_16BF) {
-            bf16_gemv_n1_kernel<__nv_bfloat16><<<m, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(a_ptr),
+            launch_dense_gemv_small_n<__nv_bfloat16, __nv_bfloat16, kSmallNGemvMaxRows>(
+                m, static_cast<const __nv_bfloat16*>(a_ptr),
                 static_cast<const __nv_bfloat16*>(w_nk_ptr),
-                static_cast<__nv_bfloat16*>(out_ptr),
-                k);
-            cuda_check(cudaGetLastError(), "bf16_gemv_n1_kernel(bf16)");
+                static_cast<__nv_bfloat16*>(out_ptr), n, k, stream);
+            cuda_check(cudaGetLastError(), "dense_gemv_small_n_rows_kernel(bf16)");
             return;
         }
         if (out_type == CUDA_R_32F) {
-            bf16_gemv_n1_kernel<float><<<m, 256, 0, stream>>>(
+            launch_dense_gemv_small_n<__nv_bfloat16, float, kSmallNGemvMaxRows>(
+                m, static_cast<const __nv_bfloat16*>(a_ptr),
+                static_cast<const __nv_bfloat16*>(w_nk_ptr), static_cast<float*>(out_ptr), n, k,
+                stream);
+            cuda_check(cudaGetLastError(), "dense_gemv_small_n_rows_kernel(bf16->f32)");
+            return;
+        }
+    }
+    // n == 1 past the width cap, both dtypes: one block per row and the same tree as above,
+    // so a gate logit is a function of its own row at any launch width.
+    if (n == 1 && ((a_type == CUDA_R_16BF && w_type == CUDA_R_16BF) ||
+                   (a_type == CUDA_R_16F && w_type == CUDA_R_16F))) {
+        const bool as_f16 = a_type == CUDA_R_16F;
+        trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "dense_gemv_n1");
+        if (as_f16 && out_type == CUDA_R_16F) {
+            dense_gemv_n1_kernel<__half, __half><<<m, 256, 0, stream>>>(
+                static_cast<const __half*>(a_ptr), static_cast<const __half*>(w_nk_ptr),
+                static_cast<__half*>(out_ptr), k);
+            cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(f16)");
+            return;
+        }
+        if (!as_f16 && out_type == CUDA_R_16BF) {
+            dense_gemv_n1_kernel<__nv_bfloat16, __nv_bfloat16><<<m, 256, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(a_ptr),
                 static_cast<const __nv_bfloat16*>(w_nk_ptr),
-                static_cast<float*>(out_ptr),
-                k);
-            cuda_check(cudaGetLastError(), "bf16_gemv_n1_kernel(f32)");
+                static_cast<__nv_bfloat16*>(out_ptr), k);
+            cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(bf16)");
+            return;
+        }
+        if (out_type == CUDA_R_32F) {
+            if (as_f16) {
+                dense_gemv_n1_kernel<__half, float><<<m, 256, 0, stream>>>(
+                    static_cast<const __half*>(a_ptr), static_cast<const __half*>(w_nk_ptr),
+                    static_cast<float*>(out_ptr), k);
+                cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(f16->f32)");
+            } else {
+                dense_gemv_n1_kernel<__nv_bfloat16, float><<<m, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(a_ptr),
+                    static_cast<const __nv_bfloat16*>(w_nk_ptr), static_cast<float*>(out_ptr),
+                    k);
+                cuda_check(cudaGetLastError(), "dense_gemv_n1_kernel(bf16->f32)");
+            }
             return;
         }
     }
 
+    trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "cublaslt");
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t w_desc = nullptr;
     cublasLtMatrixLayout_t a_desc = nullptr;

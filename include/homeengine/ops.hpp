@@ -18,14 +18,19 @@ namespace homeengine::cuda {
 // kSmallNGemvMaxRows, one accumulator per row and the same tree at every width.
 inline constexpr int kSmallNGemvMaxRows = 8;
 
-// F16 projections at decode width take the same route for every m <= kF16DecodeMaxRows: one
-// fixed 16-row tensor-core tile with the rows past the batch zeroed, so the reduction over K
-// cannot follow M and a row computes the same bits alone or inside a batch. The bound is the
-// mma's own 16-row extent folded onto the widest batch this engine decodes, and
-// kF16DecodeMinCols is the width below which the fixed tile has no card to fill -- the n = 1
-// gate and the low-rank mixers are a single block of it -- so those shapes keep cuBLASLt and
-// the promise above does not hold for them. Prefill (m > kF16DecodeMaxRows) also keeps
-// cuBLASLt.
+// F16 projections at decode width never see a reduction shape that follows M, because the
+// two routes meet exactly at kF16DecodeMinCols and both are width-free.
+//
+// At or above it, one fixed 16-row tensor-core tile runs with the rows past the batch
+// zeroed, so the reduction over K cannot follow M and a row computes the same bits alone or
+// inside a batch. The row bound is the mma's own 16-row extent folded onto the widest batch
+// this engine decodes.
+//
+// Below it, a 16-row tile has no card to fill -- the n = 1 gate and the low-rank mixers are
+// a single block of it -- so those columns take the row-invariant narrow GEMV instead
+// (constant-kSmallNGemvMaxRows), which is the same tree at every width and covers the
+// columns the tile cannot. No F16 decode shape is left on cuBLASLt; prefill
+// (m > kF16DecodeMaxRows) still is, and there the row has no such promise.
 inline constexpr int kF16DecodeMaxRows = 8;
 inline constexpr int kF16DecodeMinCols = 1024;
 
