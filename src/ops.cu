@@ -1924,7 +1924,6 @@ void hc_fused_down_up_mix_int8_m1_kernel(const signed char* __restrict__ norm_ac
 
     const float max_val = __uint_as_float(__ldcg(&counters[kHcFuseMaxU32Idx]));
     const float low_scale = (max_val > 0.0f) ? (max_val / 127.0f) : 1.0f;
-    const float inv_low_scale = 1.0f / low_scale;
 
     __shared__ int4 sh_low_i8[16];
     if (tid < 64) {
@@ -1932,8 +1931,15 @@ void hc_fused_down_up_mix_int8_m1_kernel(const signed char* __restrict__ norm_ac
         const auto* lb2 = reinterpret_cast<const __nv_bfloat162*>(&l2);
         const float2 f0 = __bfloat1622float2(lb2[0]);
         const float2 f1 = __bfloat1622float2(lb2[1]);
+        // Divide by the scale, exactly as `quantize_rows_kernel` does. Multiplying by its
+        // reciprocal is a different rounding, and it disagrees on the ties a BF16
+        // intermediate makes common: at half the row maximum (3.25 against 6.5, which layer
+        // 22 of Qwen4-35B-A3B reaches on its third decode step) the division gives 63.4999962
+        // and the reciprocal gives exactly 63.5, one code apart. This kernel has to be
+        // bit-compatible with the wide route, or a row changes value when another sequence
+        // joins the batch.
         auto q1 = [&](float v) -> std::uint32_t {
-            const int q = max(-127, min(127, __float2int_rn(v * inv_low_scale)));
+            const int q = max(-127, min(127, __float2int_rn(v / low_scale)));
             return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
         };
         const std::uint32_t packed =
@@ -1983,8 +1989,9 @@ void hc_fused_down_up_mix_int8_m1_kernel(const signed char* __restrict__ norm_ac
     __syncthreads();
 
     if (warp_id == 0) {
-        const float mixed =
-            (sh_mix[0][lane] + sh_mix[1][lane] + sh_mix[2][lane] + sh_mix[3][lane]) * 0.25f;
+        const float mixed = (sh_mix[0][lane] + sh_mix[1][lane] + sh_mix[2][lane] +
+                             sh_mix[3][lane]) /
+                            static_cast<float>(hc_count);
         x_mixed_bf16[col_base + lane] = __float2bfloat16_rn(mixed);
     }
 }
