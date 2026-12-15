@@ -215,6 +215,12 @@ int main(int argc, char** argv) {
     // `steady` runs one phase at the full width for the whole duration, so it separates a
     // defect that needs a width change from one that is present at any width.
     const bool steady = transitions && std::strcmp(transitions_env, "steady") == 0;
+    // `toolcall` admits the full batch, then has one pair of sequences stop submitting for
+    // whole phases -- a request waiting on a tool result, or a client that stopped reading --
+    // while the other pair keeps decoding. The idle pair owns the rows the decoding pair needs,
+    // so waiting for it is what the old scheduler did and what a step can never do: the rows a
+    // step addresses have to hold work.
+    const bool toolcall = transitions && std::strcmp(transitions_env, "toolcall") == 0;
     if (transitions) {
         if (batch != 4) {
             std::fprintf(stderr, "MULTISEQ_CHECK_TRANSITIONS needs batch=4, got %d\n", batch);
@@ -275,6 +281,13 @@ int main(int argc, char** argv) {
     const bool teacher = std::getenv("MULTISEQ_CHECK_TEACHER") != nullptr;
     if (teacher && !transitions) {
         std::fprintf(stderr, "MULTISEQ_CHECK_TEACHER requires MULTISEQ_CHECK_TRANSITIONS\n");
+        return 2;
+    }
+    if (toolcall && !teacher) {
+        // A session that sits out a phase is behind the reference by exactly the steps it
+        // missed, so its own step index is the only thing that says which token it should be
+        // fed next. Without the reference stream that index means nothing.
+        std::fprintf(stderr, "toolcall walk requires MULTISEQ_CHECK_TEACHER\n");
         return 2;
     }
     if (same_prompt) {
@@ -405,16 +418,21 @@ int main(int argc, char** argv) {
             return 2;
         }
         using Session = server::IServingBackend::Session;
-        std::vector<Session*> live(4, nullptr);
-        std::vector<std::vector<std::int32_t>> feed(4), produced(4), prompts;
-        std::vector<std::vector<float>> prefill(4);
-        std::vector<int> own(4, 0);
+        // The tool-call walk retires one sequence and admits a newcomer into the row it frees,
+        // so it needs one session more than the batch holds; every other walk needs `batch`.
+        const int planned = toolcall ? batch + 1 : batch;
+        const std::size_t slots = static_cast<std::size_t>(planned);
+        std::vector<Session*> live(slots, nullptr);
+        std::vector<std::vector<std::int32_t>> feed(slots), produced(slots), prompts;
+        std::vector<std::vector<float>> prefill(slots);
+        std::vector<int> own(slots, 0);
         // A ragged walk needs one reference per session; the equal-length walk shares row 0.
         const auto ref_of = [&](int i) -> const PromptRun& {
             return reference[static_cast<std::size_t>(same_prompt ? 0 : i)];
         };
-        for (int i = 0; i < 4; ++i) {
-            prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)],
+        for (int i = 0; i < planned; ++i) {
+            prompts.push_back(make_prompt(*backend,
+                                          lengths[static_cast<std::size_t>(std::min(i, batch - 1))],
                                           same_prompt ? 1 : i + 1));
         }
 
@@ -579,13 +597,18 @@ int main(int argc, char** argv) {
                     // Only rows that have decoded the same number of steps are comparable: they
                     // then hold the same prompt, the same context length and the same input
                     // token, so any difference between them is one row reading another's state.
+                    // Every such pair is checked, not only the pairs that agree with the first
+                    // active row: a walk that parks one pair for a phase leaves two independent
+                    // groups inside the same step.
                     for (int s = 0; s < phase_steps; ++s) {
                         const auto& rows = step_logits[static_cast<std::size_t>(s)];
-                        for (std::size_t u = 1; u < rows.size(); ++u) {
-                            if (own_before[active[u]] != own_before[active[0]]) continue;
-                            if (rows[u].size() != rows[0].size()) { worst_row = 1e30; break; }
-                            worst_row = std::max(worst_row, max_abs_diff(rows[0], rows[u]));
-                            ++row_pairs;
+                        for (std::size_t u = 0; u < rows.size(); ++u) {
+                            for (std::size_t v = u + 1; v < rows.size(); ++v) {
+                                if (own_before[active[u]] != own_before[active[v]]) continue;
+                                if (rows[u].size() != rows[v].size()) { worst_row = 1e30; break; }
+                                worst_row = std::max(worst_row, max_abs_diff(rows[u], rows[v]));
+                                ++row_pairs;
+                            }
                         }
                     }
                     std::printf("phase %s row-vs-row: %d pairs maxabs=%.9f %s\n", name, row_pairs,
@@ -602,7 +625,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         };
 
-        std::array<int, 4> expect{};
+        std::vector<int> expect(slots, 0);
         if (steady) {
             // Every row resident from the first step to the last: no admission, no retirement,
             // no width change. A divergence here cannot be a transition defect.
@@ -611,7 +634,32 @@ int main(int argc, char** argv) {
             std::vector<int> all(static_cast<std::size_t>(batch));
             for (int i = 0; i < batch; ++i) all[static_cast<std::size_t>(i)] = i;
             run_phase("S", all);
-            expect = {phase_steps, phase_steps, phase_steps, phase_steps};
+            for (auto& count : expect) count = phase_steps;
+        } else if (toolcall) {
+            // Full batch first, then one pair stops submitting for a whole phase -- a request
+            // waiting on a tool result -- while the other pair decodes, and then the roles
+            // swap. Each pair holds rows the other needs, so a phase boundary forces the
+            // scheduler to move rows; the pair that sat out has to come back on its own state,
+            // at its own context length, and still draw the reference token. Session 1 then
+            // retires under load and a newcomer is admitted into the row it frees, which is
+            // where a row that kept a predecessor's state would show up.
+            std::printf("toolcall walk: %d sessions over %d rows, %d phases of %d steps\n",
+                        planned, qwen4_multi_sequence_rows(*backend), 4, phase_steps);
+            for (int i = 0; i < batch; ++i) admit(i);
+            run_phase("W", {0, 1, 2, 3});
+            run_phase("P1", {2, 3});
+            run_phase("P2", {0, 1});
+            retire(1);
+            admit(4);
+            run_phase("R", {0, 2, 3, 4});
+            // Every phase runs exactly `k` steps, so a session accumulates one phase per phase
+            // it sat in: the parked pairs and the retiring sequence all come back at their own
+            // context length.
+            expect[0] = 3 * k;
+            expect[1] = 2 * k;
+            expect[2] = 3 * k;
+            expect[3] = 3 * k;
+            expect[4] = k;
         } else {
             admit(0);
             run_phase("A", {0});
@@ -625,9 +673,12 @@ int main(int argc, char** argv) {
             run_phase("D", {2, 3});
             retire(2);
             run_phase("E", {3});
-            expect = {3 * k, 2 * k, 2 * k, 3 * k};
+            expect[0] = 3 * k;
+            expect[1] = 2 * k;
+            expect[2] = 2 * k;
+            expect[3] = 3 * k;
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < planned; ++i) {
             std::printf("session %d: %zu decode steps (expected %d) tokens", i, produced[i].size(),
                         expect[static_cast<std::size_t>(i)]);
             for (std::size_t j = 0; j < produced[i].size(); ++j) {
@@ -639,7 +690,7 @@ int main(int argc, char** argv) {
         }
         const auto& ref_tokens = reference[0].tokens;
         int compared = 0, matched = 0;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < planned; ++i) {
             const auto& own_ref = ref_of(i).tokens;
             for (std::size_t j = 0; j < produced[i].size(); ++j) {
                 ++compared;
@@ -658,9 +709,18 @@ int main(int argc, char** argv) {
         // stream, so a token mismatch there would mean the sampler is broken, not the batch.
         // Its verdict is the per-step logit agreement printed above.
         if (!teacher && (compared == 0 || matched != compared)) ok = false;
+        const int parks = qwen4_multi_sequence_parks(*backend);
+        const long long park_us = qwen4_multi_sequence_park_micros(*backend);
+        std::printf("scheduler: parks=%d park_time_us=%lld active_rows=%d\n", parks, park_us,
+                    qwen4_multi_sequence_active(*backend));
+        if (toolcall && parks == 0) {
+            std::printf("toolcall walk: no row was ever parked, so the walk did not exercise "
+                        "the scheduler\n");
+            ok = false;
+        }
         std::printf("continuous_batching transitions %s\n", ok ? "PASS" : "FAIL");
         std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < planned; ++i) {
             if (live[i] != nullptr) retire(i);
         }
         return ok ? 0 : 1;
