@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -211,6 +212,9 @@ int main(int argc, char** argv) {
     const char* transitions_env = std::getenv("MULTISEQ_CHECK_TRANSITIONS");
     const bool transitions = transitions_env != nullptr;
     const bool ragged = transitions && std::strcmp(transitions_env, "ragged") == 0;
+    // `steady` runs one phase at the full width for the whole duration, so it separates a
+    // defect that needs a width change from one that is present at any width.
+    const bool steady = transitions && std::strcmp(transitions_env, "steady") == 0;
     if (transitions) {
         if (batch != 4) {
             std::fprintf(stderr, "MULTISEQ_CHECK_TRANSITIONS needs batch=4, got %d\n", batch);
@@ -383,8 +387,14 @@ int main(int argc, char** argv) {
     // width 4 down to width 1, so its stream is the longest exposure to slot changes.
     if (transitions) {
         const int k = std::max(1, (steps - 2) / 3);
-        std::printf("transitions%s%s: 5 phases of %d steps, widths 1->2->4->2->1\n",
-                    ragged ? "/ragged" : "", teacher ? " (teacher forced)" : "", k);
+        int phase_steps = k;
+        if (steady) {
+            std::printf("transitions/steady%s: one phase at width %d for %d steps\n",
+                        teacher ? " (teacher forced)" : "", batch, std::max(1, steps - 1));
+        } else {
+            std::printf("transitions%s%s: 5 phases of %d steps, widths 1->2->4->2->1\n",
+                        ragged ? "/ragged" : "", teacher ? " (teacher forced)" : "", k);
+        }
         std::printf("reference: %zu steps, %zu greedy tokens\n", reference[0].step_logits.size(),
                     reference[0].tokens.size());
         std::fflush(stdout);
@@ -465,7 +475,7 @@ int main(int argc, char** argv) {
                     // batch and the phase would not measure the intended width.
                     ready.fetch_add(1);
                     while (ready.load() < n) std::this_thread::yield();
-                    for (int s = 0; s < k; ++s) {
+                    for (int s = 0; s < phase_steps; ++s) {
                         step_barrier();
                         server::IServingBackend::NextTokenRequest request;
                         request.temperature = 0.0f;
@@ -489,7 +499,7 @@ int main(int argc, char** argv) {
                 });
             }
             for (auto& worker : workers) worker.join();
-            for (int i : active) own[i] += k;
+            for (int i : active) own[i] += phase_steps;
             for (std::size_t t = 0; t < n; ++t) {
                 if (failed[t] != 0) {
                     std::fprintf(stderr, "phase %s: session %d failed at step %d\n", name, active[t],
@@ -592,28 +602,40 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         };
 
-        admit(0);
-        run_phase("A", {0});
-        admit(1);
-        run_phase("B", {0, 1});
-        admit(2);
-        admit(3);
-        run_phase("C", {0, 1, 2, 3});
-        retire(0);
-        retire(1);
-        run_phase("D", {2, 3});
-        retire(2);
-        run_phase("E", {3});
-
-        const int expect[4] = {3 * k, 2 * k, 2 * k, 3 * k};
+        std::array<int, 4> expect{};
+        if (steady) {
+            // Every row resident from the first step to the last: no admission, no retirement,
+            // no width change. A divergence here cannot be a transition defect.
+            for (int i = 0; i < batch; ++i) admit(i);
+            phase_steps = std::max(1, steps - 1);
+            std::vector<int> all(static_cast<std::size_t>(batch));
+            for (int i = 0; i < batch; ++i) all[static_cast<std::size_t>(i)] = i;
+            run_phase("S", all);
+            expect = {phase_steps, phase_steps, phase_steps, phase_steps};
+        } else {
+            admit(0);
+            run_phase("A", {0});
+            admit(1);
+            run_phase("B", {0, 1});
+            admit(2);
+            admit(3);
+            run_phase("C", {0, 1, 2, 3});
+            retire(0);
+            retire(1);
+            run_phase("D", {2, 3});
+            retire(2);
+            run_phase("E", {3});
+            expect = {3 * k, 2 * k, 2 * k, 3 * k};
+        }
         for (int i = 0; i < 4; ++i) {
             std::printf("session %d: %zu decode steps (expected %d) tokens", i, produced[i].size(),
-                        expect[i]);
+                        expect[static_cast<std::size_t>(i)]);
             for (std::size_t j = 0; j < produced[i].size(); ++j) {
                 std::printf("%s%d", j ? "," : " ", produced[i][j]);
             }
             std::printf("\n");
-            if (static_cast<int>(produced[i].size()) != expect[i]) ok = false;
+            if (static_cast<int>(produced[i].size()) != expect[static_cast<std::size_t>(i)])
+                ok = false;
         }
         const auto& ref_tokens = reference[0].tokens;
         int compared = 0, matched = 0;
