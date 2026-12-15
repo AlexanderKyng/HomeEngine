@@ -720,6 +720,13 @@ if(BUILD_TESTING)
     target_link_libraries(qsa_k8v8_prepare_test PRIVATE homeengine_runtime CUDA::cudart)
     add_test(NAME qsa_k8v8_prepare COMMAND qsa_k8v8_prepare_test)
 
+    add_executable(qsa_kv_state_width_invariance_test tests/qsa_kv_state_width_invariance_test.cu)
+    target_include_directories(qsa_kv_state_width_invariance_test PRIVATE include)
+    target_link_libraries(qsa_kv_state_width_invariance_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME qsa_kv_state_width_invariance COMMAND qsa_kv_state_width_invariance_test)
+    set_tests_properties(qsa_kv_state_width_invariance PROPERTIES
+        ENVIRONMENT "HOMEENGINE_QSA_KV_K8V8=1;HOMEENGINE_QSA_K8V8=off")
+
     add_executable(qsa_block_union_test tests/qsa_block_union_test.cu)
     target_include_directories(qsa_block_union_test PRIVATE include)
     target_link_libraries(qsa_block_union_test PRIVATE homeengine_runtime CUDA::cudart)
