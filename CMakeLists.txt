@@ -653,6 +653,20 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(hc_fused_m1_parity_test tests/hc_fused_m1_parity_test.cu)
+    target_include_directories(hc_fused_m1_parity_test PRIVATE include)
+    target_link_libraries(hc_fused_m1_parity_test PRIVATE
+        homeengine_runtime
+        CUDA::cudart
+        CUDA::cublas
+        CUDA::cublasLt
+    )
+    add_test(NAME hc_fused_m1_parity COMMAND hc_fused_m1_parity_test)
+    set_tests_properties(hc_fused_m1_parity PROPERTIES
+        PASS_REGULAR_EXPRESSION "HC_FUSED_M1_PARITY_TEST_STATUS: PASS"
+        TIMEOUT 300
+    )
+
     add_executable(cpu_exl3_expert_test
         tests/cpu_exl3_expert_test.cpp
     )
