@@ -17,6 +17,7 @@
 //   4. cursor advance     - set_past_len(past + seq) vs advance_past_len(seq, rows)
 #include "homeengine/qsa_attention.hpp"
 #include "homeengine/qsa_k8v8.hpp"
+#include "homeengine/qsa_k8v8_attention.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -70,6 +71,7 @@ constexpr int kHalfRotary = kRotaryDim / 2;
 constexpr int kIdxHeads = 4;
 constexpr int kIdxDim = 128;
 constexpr int kBlock = 4;
+constexpr int kTopkBlocks = 512;  // qsa_attention.hpp indexer_topk_blocks
 constexpr int kPrefixCap = 256;  // qsa_k8v8.hpp kPrefixBf16Cap
 constexpr int kMaxSeq = 384;
 
@@ -408,6 +410,76 @@ int main() {
         }
         std::printf("  verdict: %s\n\n", r.ok ? "PASS" : "FAIL");
         all_ok = all_ok && r.ok;
+    }
+
+    // 5. Route equivalence. A single-sequence state takes the BF16-prefix attention route
+    // whenever the query position is below the prefix cap; a multi-row state always reads
+    // the INT8 cache. Same state, same selection, two routes: this measures whether the
+    // routes are numerically the same, which is the only remaining mono/multi difference
+    // once every writer above is byte-identical.
+    for (const int past : {160, 299}) {
+        std::printf("5. route equivalence  past=%d, prefix vs INT8 at identical state\n", past);
+        const int width = 1;
+        const int max_selected = kTopkBlocks * kBlock + (kBlock - 1);
+        StateBuffers s(1);
+        StepInputs in(width, 4321u);
+        StepScratch scratch(width);
+        std::vector<std::int32_t> cur{static_cast<std::int32_t>(past)};
+        s.d_past_len.upload(cur);
+        run_writers(s, scratch, in, past, 1, true, stream);
+
+        Device<__nv_bfloat16> dqn(kIdxDim);
+        dqn.upload(in.idx_norm);
+        Device<std::uint32_t> scores(static_cast<std::size_t>(kMaxSeq / kBlock));
+        Device<std::int32_t> selected(static_cast<std::size_t>(max_selected));
+        Device<std::int32_t> counts(1);
+        Device<std::int32_t> candidates(512);
+        homeengine::runtime::launch_qsa_score_select_blocks(
+            scratch.idx_q_out.p, s.block_keys.p, nullptr, nullptr, scores.p, selected.p,
+            counts.p, width, 1, past, kMaxSeq, kMaxSeq / kBlock, max_selected, kIdxHeads,
+            kIdxDim, kBlock, kTopkBlocks, stream, s.d_past_len.p, candidates.p);
+        check(cudaStreamSynchronize(stream));
+        const auto sel_count = counts.download();
+        std::printf("    selected=%d of %d\n", sel_count[0], max_selected);
+
+        Device<__nv_bfloat16> out_int8(static_cast<std::size_t>(kQHeads) * kHeadDim);
+        Device<__nv_bfloat16> out_prefix(out_int8.n);
+        Device<float> partials(1 * homeengine::runtime::kQsaK8V8DecodePartialFloats);
+
+        homeengine::runtime::launch_qsa_k8v8_attention(
+            scratch.q8.p, scratch.q8_scales.p, scratch.gate.p, s.k8_cache.p, s.k8_scales.p,
+            s.v8_cache.p, s.v8_scales.p, selected.p, counts.p, nullptr, nullptr, nullptr,
+            out_int8.p, width, 1, past, kMaxSeq, max_selected, 0, stream, s.d_past_len.p,
+            nullptr, nullptr, nullptr, 0, nullptr, nullptr, partials.p);
+
+        const homeengine::runtime::QsaK8V8PrefixBuffers prefix{
+            scratch.q_bf16_prefix.p, scratch.gate_bf16_prefix.p, s.k_bf16_prefix.p,
+            s.v_bf16_prefix.p};
+        homeengine::runtime::launch_qsa_k8v8_attention_with_prefix(
+            prefix, scratch.q8.p, scratch.q8_scales.p, scratch.gate.p, s.k8_cache.p,
+            s.k8_scales.p, s.v8_cache.p, s.v8_scales.p, selected.p, counts.p, nullptr,
+            nullptr, nullptr, out_prefix.p, width, 1, past, kMaxSeq, max_selected,
+            max_selected, kQHeads, kKvHeads, kHeadDim, 0, stream, s.d_past_len.p,
+            partials.p);
+        check(cudaStreamSynchronize(stream));
+
+        const auto a = out_int8.download(), b = out_prefix.download();
+        std::size_t differing = 0;
+        double maxabs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const double x = __bfloat162float(a[i]);
+            const double y = __bfloat162float(b[i]);
+            if (a[i] != b[i]) ++differing;
+            maxabs = std::max(maxabs, std::fabs(x - y));
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 1.0;
+        std::printf("    attention out  int8 vs prefix: %zu/%zu differ, maxabs=%.6f cos=%.9f\n",
+                    differing, a.size(), maxabs, cos);
+        // Reported, not gated: the routes are allowed to differ, and their difference is the
+        // measurement. A caller that needs mono/multi parity has to know its size.
     }
 
     check(cudaStreamDestroy(stream));
