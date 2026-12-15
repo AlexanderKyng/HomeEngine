@@ -2060,11 +2060,16 @@ public:
         base.precision_mode = runtime::LayerPrecisionMode::Exl3;
         base.enable_exl3_w8a8_dense = true;
         base.gpu_memory_limit_bytes = cfg_.gpu_memory_limit_mib * mib;
-        base.max_batch_size = rows_;
+        // The batch keeps one row more than it hands out: a sequence that stops decoding is
+        // moved out of the way by exchanging it with a decoding one, and an exchange needs a
+        // row that belongs to no sequence. Single-sequence is unchanged.
+        const int batch_rows = multi_sequence_ ? rows_ + 1 : rows_;
+        base.max_batch_size = batch_rows;
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
-        // Multi-sequence keeps exactly two state sets: the shared batch and the single-row
-        // prefill lane. Single-sequence keeps the historical per-session slots.
+        // Multi-sequence keeps two state sets: the shared batch, which carries one row more
+        // than the batch holds so the scheduler can exchange two sequences through it, and the
+        // single-row prefill lane. Single-sequence keeps the historical per-session slots.
         const int max_sessions = multi_sequence_ ? 2 : std::max(1, cfg_.max_sessions);
         const int requested_passes = cfg_.loop_passes > 0 ? cfg_.loop_passes : loop.num_passes;
         if (!adapter_ && requested_passes != 1)
@@ -2148,7 +2153,7 @@ public:
                     auto ple = std::make_unique<Qwen4PleModule>(
                         probe.resolved_dir, store_, head_ranks_[0].gemm.get(), cfg_.devices[0],
                         info.hidden_size, info.hc_count, info.ngram_size, ple_eos_id,
-                        info.rms_norm_eps, max_m, rows_);
+                        info.rms_norm_eps, max_m, batch_rows);
                     auto wrapped = std::make_unique<PlePreludeRange>(
                         std::move(layer0), std::move(rest), std::move(ple),
                         cfg_.devices[0], max_m, hc_dim, rc.max_state_slots, count,
@@ -2168,8 +2173,13 @@ public:
         passes_ = executor_->effective_passes();
         rank1_launcher_ = std::make_unique<Rank1GraphLauncher>(cfg_.devices[1]);
         if (multi_sequence_) {
-            ms_batch_ = executor_->create_state(rows_);
+            ms_batch_ = executor_->create_state(batch_rows);
             ms_slots_.assign(static_cast<std::size_t>(rows_), nullptr);
+            // A qualification control: a negative window turns parking off, which reproduces
+            // what the engine did before the scheduler had it, on the same build.
+            if (const char* park = std::getenv("HOMEENGINE_MULTISEQ_PARK_US"); park && *park) {
+                ms_park_window_ = std::chrono::microseconds(std::atoi(park));
+            }
             ms_prefill_session_ = std::make_unique<Qwen4Session>();
             ms_prefill_session_->state = executor_->create_state(1);
         }
@@ -2239,6 +2249,11 @@ public:
         // Result of the step this session is currently waiting for.
         bool step_ready = false;
         NextTokenResult step_result;
+        // When this sequence last handed the engine a token, and whether the scheduler has
+        // parked it. A parked sequence still owns a row but has no work in this step: it sits
+        // above the pending rows so it cannot block them, and the next submission clears both.
+        std::chrono::steady_clock::time_point last_submit{};
+        bool parked = false;
     };
 
     [[nodiscard]] std::unique_ptr<Session> create_session() override {
@@ -2307,6 +2322,12 @@ public:
     [[nodiscard]] bool multi_sequence_mode() const noexcept { return multi_sequence_; }
     [[nodiscard]] int multi_sequence_rows() const noexcept { return rows_; }
     [[nodiscard]] int multi_sequence_active() const noexcept { return ms_active_; }
+    // Qualification counters: how often the scheduler had to move rows to keep a sequence
+    // that is not decoding out of the way, and what those moves cost.
+    [[nodiscard]] std::size_t multi_sequence_parks() const noexcept { return ms_parks_; }
+    [[nodiscard]] long long multi_sequence_park_micros() const noexcept {
+        return static_cast<long long>(ms_park_time_.count());
+    }
 
 private:
     static bool logits_dump_enabled() {
@@ -2399,6 +2420,13 @@ private:
     // the wakeup on submission this is only paid when a sequence really is late, so the
     // window trades a little latency at low concurrency for a wider step.
     int ms_batch_window_us_ = 500;
+    // How long a resident row may stay silent before the leader stops waiting for it. One
+    // batch window covers a straggler; past this, the sequence is not coming back this step
+    // (a tool call is in flight, or the client is thinking) and every other sequence would
+    // be paying for it on every step.
+    std::chrono::microseconds ms_park_window_{2000};
+    std::size_t ms_parks_ = 0;
+    std::chrono::microseconds ms_park_time_{0};
     mutable std::mutex ms_logits_mu_;
     std::vector<std::vector<std::vector<float>>> ms_step_logits_;
 
@@ -2417,6 +2445,10 @@ private:
         executor_->reset_row(ms_prefill_session_->state, 0);
         ms_slots_[static_cast<std::size_t>(slot)] = &session;
         session.slot = slot;
+        // A freshly admitted row counts as decoding from this instant: the batching window
+        // should wait for its first token like it waits for any other.
+        session.last_submit = std::chrono::steady_clock::now();
+        session.parked = false;
         session.sequence_len = ms_prefill_session_->sequence_len;
         ms_prefill_session_->sequence_len = 0;
         ms_prefill_session_->decode_warmup_done = false;
@@ -2490,6 +2522,10 @@ private:
         std::unique_lock<std::mutex> lk(ms_mu_);
         if (qs.slot < 0) return false;
         qs.step_ready = false;
+        // The sequence has work for this step: it is not parked any more, whatever the last
+        // park decided, and it counts toward the batch the leader waits for.
+        qs.last_submit = std::chrono::steady_clock::now();
+        qs.parked = false;
         ms_pending_.push_back(PendingStep{&qs, tokens[0], request});
         // Wake a leader that is sitting in the batching window: it waits for the window to
         // end *or* for the batch to fill, and a predicate is only re-checked on a wakeup, so
@@ -2515,9 +2551,11 @@ private:
     // Without this a token belonging to one sequence advanced another sequence's state, which
     // is invisible when every prompt is identical and ruins a heterogeneous batch.
     //
-    // If row 0 has not submitted there is nothing to run: the leader waits for the next
-    // submission instead of spinning. It cannot deadlock, because a session whose row is not
-    // pending is either outside the backend and will submit, or already waiting on this step.
+    // A row that is not pending is not necessarily a row that is coming: a request waiting on
+    // a tool result, or a client still reading, holds its row and submits nothing. The prefix
+    // is what makes that a problem -- a parked row below a pending one leaves no runnable
+    // prefix at all -- so `park_idle_rows_locked` moves the pending rows down instead of
+    // waiting for the idle one.
     std::size_t take_runnable_prefix_locked() {
         std::stable_sort(ms_pending_.begin(), ms_pending_.end(),
                          [](const PendingStep& a, const PendingStep& b) {
@@ -2531,30 +2569,136 @@ private:
         return take;
     }
 
+    // Resident sequences the leader should wait for: every row that is still decoding. A
+    // parked one is excluded, otherwise the batching window would expire on every step and
+    // the whole batch would pay the window for a sequence that is not coming. Before the
+    // first park nothing is parked, so this is `ms_active_` -- the batch keeps filling the
+    // way it did.
+    std::size_t expected_rows_locked() const {
+        std::size_t expected = 0;
+        for (int row = 0; row < ms_active_; ++row) {
+            const Qwen4Session* session = ms_slots_[static_cast<std::size_t>(row)];
+            if (session != nullptr && !session->parked) ++expected;
+        }
+        return expected;
+    }
+
+    // Row-for-row exchange of two sequences through the batch's spare row. Both states are
+    // live and neither may be lost, so the move needs a row that belongs to no sequence; the
+    // state travels whole -- caches, cursors, recurrent state, host length mirror -- which is
+    // what lets a parked sequence come back on exactly the state it left, and what keeps a
+    // row's numbers independent of its index.
+    void swap_rows_locked(int a, int b) {
+        if (a == b) return;
+        const int scratch = rows_;
+        executor_->copy_row(ms_batch_, scratch, ms_batch_, a);
+        executor_->copy_row(ms_batch_, a, ms_batch_, b);
+        executor_->copy_row(ms_batch_, b, ms_batch_, scratch);
+        std::swap(ms_slots_[static_cast<std::size_t>(a)], ms_slots_[static_cast<std::size_t>(b)]);
+        if (auto* moved = ms_slots_[static_cast<std::size_t>(a)]) moved->slot = a;
+        if (auto* moved = ms_slots_[static_cast<std::size_t>(b)]) moved->slot = b;
+    }
+
+    // Restores the contiguous prefix a step needs without waiting for the sequences that have
+    // no work: the pending ones are placed on rows 0..n-1 in slot order and the idle ones move
+    // above them. The obstacle is only ever an idle row below a pending one -- every lower row
+    // is already filled by a lower pending sequence, and slots are unique -- so each step of
+    // the placement is an exchange with an idle row and never disturbs a pending sequence.
+    bool park_idle_rows_locked() {
+        if (ms_pending_.empty()) return false;
+        // A negative window is the qualification control: parking off, which is exactly the
+        // behaviour the engine had when an idle row could block the whole batch.
+        if (ms_park_window_.count() < 0) return false;
+        const std::size_t runnable = take_runnable_prefix_locked();
+        if (runnable >= ms_pending_.size()) return false;
+        const Qwen4Session* blocker = ms_slots_[runnable];
+        const auto now = std::chrono::steady_clock::now();
+        if (blocker == nullptr || now - blocker->last_submit < ms_park_window_) return false;
+        std::vector<Qwen4Session*> pending;
+        pending.reserve(ms_pending_.size());
+        for (const auto& entry : ms_pending_) pending.push_back(entry.session);
+        const auto started = std::chrono::steady_clock::now();
+        for (std::size_t target = 0; target < pending.size(); ++target) {
+            bool in_place = false;
+            int highest = -1;
+            for (const auto* session : pending) {
+                if (session->slot < static_cast<int>(target)) continue;  // already placed
+                in_place = in_place || session->slot == static_cast<int>(target);
+                highest = std::max(highest, session->slot);
+            }
+            if (highest < 0) break;
+            if (!in_place) swap_rows_locked(static_cast<int>(target), highest);
+        }
+        ms_park_time_ += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started);
+        ++ms_parks_;
+        // Rows above the pending prefix hold the sequences that have no work this step, so the
+        // window stops waiting for them until they submit again.
+        for (std::size_t row = 0; row < ms_slots_.size(); ++row) {
+            if (auto* session = ms_slots_[row]) {
+                session->parked = row >= ms_pending_.size();
+            }
+        }
+        ms_trace("parked idle rows", static_cast<int>(ms_pending_.size()));
+        return true;
+    }
+
     void drain_decode_steps() {
         for (;;) {
             std::vector<PendingStep> batch;
             {
                 std::unique_lock<std::mutex> lk(ms_mu_);
+                bool window_paid = false;
                 for (;;) {
                     if (ms_pending_.empty()) {
                         ms_stepping_ = false;
                         return;
                     }
-                    // Give the other active sequences a moment to submit, otherwise the leader
+                    // Give the other decoding sequences a moment to submit, otherwise the leader
                     // would run a batch of one on every step and nothing would ever be shared.
-                    // The window is only opened when a wider batch is actually possible.
-                    if (static_cast<int>(ms_pending_.size()) < ms_active_ && ms_batch_window_us_ > 0) {
+                    // The window is only opened when a wider batch is actually possible, and
+                    // only once per step: a parked sequence must not re-open it on every pass.
+                    if (!window_paid && ms_batch_window_us_ > 0 &&
+                        static_cast<std::size_t>(ms_pending_.size()) < expected_rows_locked()) {
+                        window_paid = true;
                         const auto deadline = std::chrono::steady_clock::now() +
                                               std::chrono::microseconds(ms_batch_window_us_);
                         ms_done_cv_.wait_until(lk, deadline, [&] {
-                            return static_cast<int>(ms_pending_.size()) >= ms_active_;
+                            return static_cast<std::size_t>(ms_pending_.size()) >=
+                                   expected_rows_locked();
                         });
                     }
-                    const std::size_t take = take_runnable_prefix_locked();
-                    if (take == 0) {
-                        ms_done_cv_.wait(lk);
-                        continue;
+                    std::size_t take = take_runnable_prefix_locked();
+                    if (take < ms_pending_.size()) {
+                        // A resident row below a pending one has not submitted. Give it the
+                        // park window -- a straggler still deserves its chance -- then move it
+                        // above the pending rows so the step covers the rows that have work.
+                        const auto park_wait = ms_park_window_.count() > 0
+                                                   ? ms_park_window_
+                                                   : std::chrono::microseconds(0);
+                        const auto deadline = std::chrono::steady_clock::now() + park_wait;
+                        ms_done_cv_.wait_until(lk, deadline, [&] {
+                            return take_runnable_prefix_locked() >= ms_pending_.size();
+                        });
+                        take = take_runnable_prefix_locked();
+                        if (take < ms_pending_.size()) {
+                            // Park under the device lock, which every GPU path takes before the
+                            // scheduling lock, so the row move cannot interleave with a step.
+                            lk.unlock();
+                            bool parked = false;
+                            {
+                                std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+                                std::unique_lock<std::mutex> relock(ms_mu_);
+                                parked = park_idle_rows_locked();
+                            }
+                            lk.lock();
+                            if (parked) continue;
+                            take = take_runnable_prefix_locked();
+                        }
+                        if (take == 0) {
+                            ms_done_cv_.wait(lk);
+                            continue;
+                        }
                     }
                     batch.assign(ms_pending_.begin(),
                                  ms_pending_.begin() + static_cast<std::ptrdiff_t>(take));
@@ -3419,6 +3563,16 @@ int qwen4_multi_sequence_rows(const IServingBackend& backend) {
 int qwen4_multi_sequence_active(const IServingBackend& backend) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
     return qwen4 == nullptr ? 0 : qwen4->multi_sequence_active();
+}
+
+int qwen4_multi_sequence_parks(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : static_cast<int>(qwen4->multi_sequence_parks());
+}
+
+long long qwen4_multi_sequence_park_micros(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : qwen4->multi_sequence_park_micros();
 }
 
 std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend, int step,

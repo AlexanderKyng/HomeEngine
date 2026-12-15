@@ -64,6 +64,11 @@ struct Qwen4LoopedBackendConfig {
 [[nodiscard]] bool qwen4_multi_sequence_logits_enabled(const IServingBackend& backend);
 [[nodiscard]] int qwen4_multi_sequence_rows(const IServingBackend& backend);
 [[nodiscard]] int qwen4_multi_sequence_active(const IServingBackend& backend);
+// How many times the scheduler moved rows so a sequence that is not decoding could not hold up
+// the ones that are, and what those moves cost. A parked sequence's state crosses the move row
+// for row, so a resumption continues from exactly the state it left.
+[[nodiscard]] int qwen4_multi_sequence_parks(const IServingBackend& backend);
+[[nodiscard]] long long qwen4_multi_sequence_park_micros(const IServingBackend& backend);
 [[nodiscard]] std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend,
                                                                        int step, int row);
 [[nodiscard]] int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend);
