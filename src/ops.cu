@@ -1203,11 +1203,11 @@ void run_cublaslt_gemm(cublasLtHandle_t handle,
     }
     DeviceGuard guard(device);
     // Wide F16 projection at decode width: one 16-row tensor-core tile for every m <= 8, so a
-    // row's reduction over K cannot follow the batch. Narrower F16 shapes stay on cuBLASLt --
-    // a 16-row tile over a handful of columns has no card to fill, and the n == 1 gate would
-    // be a single block of a padded tile -- so the promise is bounded to the shapes named in
-    // `ops.hpp` rather than assumed everywhere. Prefill is m > kF16DecodeMaxRows and never
-    // reaches this.
+    // row's reduction over K cannot follow the batch. The floor is what the tile can fill --
+    // over a handful of columns it is a single block, which is the shape of the n == 1 gate
+    // and of the low-rank mixers -- so those columns take the narrow GEMV below instead. The
+    // two bounds meet at kF16DecodeMinCols, which is why no F16 decode shape is left on
+    // cuBLASLt. Prefill is m > kF16DecodeMaxRows and reaches neither.
     if (m <= kF16DecodeMaxRows && n >= kF16DecodeMinCols && (k & 15) == 0 &&
         a_type == CUDA_R_16F && w_type == CUDA_R_16F) {
         trace_dense_dispatch(m, n, k, a_type, w_type, out_type, "f16_decode_rows");
