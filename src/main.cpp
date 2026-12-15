@@ -69,6 +69,7 @@ void print_usage(std::ostream& out) {
         << "      POST /v1/chat/completions with streaming SSE). Default port: 8645.\n"
         << "      (8=H, 6=O, 4=M, 5=E -> HOME). Override with --port N.\n"
         << "      --backend qwen4: --checkpoint EXL3_DIR --tokenizer DIR [--adapter A.safetensors]\n"
+        << "                       [--lora PEFT_DIR]  apply a PEFT LoRA to the self-attention projections\n"
         << "      --loop-passes T (defaults to T=1 without an adapter; recurrent passes require one)\n"
         << "      --loop-cd-omega W (override LoopCD omega, e.g. 0.15; default from adapter JSON)\n"
         << "      --ple / --no-ple (enable/disable INT8 PLE/Engram layer; default enabled)\n"
@@ -1566,7 +1567,7 @@ int run_serve(int argc, char** argv) {
     cfg.port = 8645;  // default HomeEngine endpoint port (8645 = HOME); --port overrides
     std::string backend = "mock";
     std::string model_id;
-    std::filesystem::path checkpoint, adapter, adapter_json, tokenizer;
+    std::filesystem::path checkpoint, adapter, adapter_json, tokenizer, lora;
     homeengine::server::Qwen4LoopedBackendConfig q4;
     homeengine::server::MockBackendConfig mock;
     int workers = 8;
@@ -1597,6 +1598,7 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--capture-top-logprobs") capture_top_logprobs = parse_int(next(), "--capture-top-logprobs");
         else if (arg == "--checkpoint") checkpoint = next();
         else if (arg == "--adapter") adapter = next();
+        else if (arg == "--lora") lora = next();
         else if (arg == "--adapter-json") adapter_json = next();
         else if (arg == "--tokenizer") tokenizer = next();
         else if (arg == "--loop-passes") q4.loop_passes = parse_int(next(), "--loop-passes");
@@ -1631,6 +1633,7 @@ int run_serve(int argc, char** argv) {
         if (adapter.empty() && !adapter_json.empty())
             throw std::invalid_argument("serve --backend qwen4 --adapter-json requires --adapter");
         q4.checkpoint_dir = checkpoint;
+        q4.lora_dir = lora;
         q4.adapter_path = adapter;
         q4.adapter_json = adapter_json;
         q4.tokenizer_dir = tokenizer;

@@ -1,5 +1,8 @@
 #include "homeengine/qwen4_looped_backend.hpp"
 
+#include "homeengine/lora_adapter.hpp"
+#include "homeengine/lora_forward.hpp"
+
 #include "homeengine/chat_worker.hpp"
 #include "homeengine/gpu_readout_sampler.hpp"
 #include "homeengine/json.hpp"
@@ -1818,8 +1821,47 @@ public:
         const auto& loop = loop_config_;
         if (loop.hidden_size != info.hidden_size || loop.hc_count != info.hc_count)
             throw std::runtime_error("qwen4_looped_backend: loop/checkpoint HC geometry mismatch");
+        // ---- optional policy adapter ----
+        // The harnesses take the adapter from the environment so the existing qualification
+        // binaries can A/B a policy on the same build without a new entry point.
+        if (cfg_.lora_dir.empty()) {
+            if (const char* env = std::getenv("HOMEENGINE_LORA_DIR"); env != nullptr && *env != '\0')
+                cfg_.lora_dir = env;
+        }
+        // Loaded through the strict PEFT loader, so a factor this forward cannot execute is a
+        // load error rather than a silent drop. Only the attention family is selected: the
+        // Qwen4 EXL3 path has no additive consumer for GDN or shared-expert projections.
+        if (!cfg_.lora_dir.empty()) {
+            lora::TargetSpec targets;
+            targets.attention = true;
+            targets.gdn = false;
+            targets.shared_expert = false;
+            targets.router = false;
+            const auto policy = lora::load_adapter(cfg_.lora_dir, targets);
+
+            lora::AttentionGeometry geometry;
+            geometry.hidden_size = info.hidden_size;
+            geometry.num_attention_heads = info.num_attention_heads;
+            geometry.num_key_value_heads = info.num_key_value_heads;
+            geometry.head_dim = info.head_dim;
+            geometry.tp_size = 2;  // the executor is TP=2 over NVLink
+            if (static_cast<int>(info.layer_kinds.size()) == info.num_hidden_layers) {
+                for (int layer = 0; layer < info.num_hidden_layers; ++layer)
+                    if (info.layer_kinds[static_cast<std::size_t>(layer)] ==
+                        runtime::Qwen38CheckpointLayerKind::FullAttention)
+                        geometry.full_attention_layers.push_back(layer);
+            } else {
+                const int period = std::max(1, info.full_attention_interval);
+                for (int layer = 0; layer < info.num_hidden_layers; ++layer)
+                    if ((layer % period) == (period - 1)) geometry.full_attention_layers.push_back(layer);
+            }
+            policy_plan_ = std::make_shared<const lora::AttentionPlan>(
+                lora::AttentionPlan::build(policy, geometry));
+        }
+
         if (cfg_.model_id.empty())
             cfg_.model_id = adapter_ ? "Qwen4-35B-A3B-looped" : "Qwen4-35B-A3B";
+        if (policy_plan_) cfg_.model_id += "+lora:" + policy_plan_->name();
 
         // ---- model-level weights & per-rank sharded lm_head ----
         const int hidden = info.hidden_size;
@@ -2077,6 +2119,7 @@ public:
         const int effective_passes = std::clamp(requested_passes, 1, loop.max_passes);
         base.max_state_slots = effective_passes * max_sessions;
         base.tp_size = 2;
+        base.lora = policy_plan_;
         base.hidden_size = info.hidden_size;
         base.hc_count = info.hc_count;
         base.hc_lowrank = info.hc_lowrank;
@@ -2186,9 +2229,19 @@ public:
     }
 
     [[nodiscard]] std::string model_id() const override { return cfg_.model_id; }
+    [[nodiscard]] std::string lora_identity() const {
+        return policy_plan_ ? policy_plan_->identity() : std::string{};
+    }
+    [[nodiscard]] std::size_t lora_bytes() const {
+        // Both ranks hold the same slice width for this adapter, so one rank's figure is the
+        // per-GPU cost; the two are reported separately where they differ.
+        return policy_plan_ ? policy_plan_->device_bytes(0) : 0;
+    }
     [[nodiscard]] std::string backend_name() const override {
-        return adapter_ ? "qwen4-moe-loop37-tp2-nvlink-T" + std::to_string(passes_)
-                        : "qwen4-moe-tp2-nvlink-vanilla-T1";
+        std::string name = adapter_ ? "qwen4-moe-loop37-tp2-nvlink-T" + std::to_string(passes_)
+                                    : "qwen4-moe-tp2-nvlink-vanilla-T1";
+        if (policy_plan_) name += "+lora";
+        return name;
     }
     [[nodiscard]] int vocab_size() const override { return vocab_; }
     [[nodiscard]] std::vector<std::int32_t> eos_token_ids() const override { return eos_; }
@@ -3508,6 +3561,9 @@ private:
     int rows_ = 1;
     ChatWorker worker_;
     std::shared_ptr<LoopedQwen4Adapter> adapter_;
+    // PEFT policy adapter attached to the attention projections; null keeps the forward
+    // exactly as it was before the adapter path existed.
+    std::shared_ptr<const lora::AttentionPlan> policy_plan_;
     LoopedQwen4LoopConfig loop_config_;
     std::shared_ptr<CheckpointStore> store_;
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce_;
@@ -3544,6 +3600,16 @@ namespace {
 }
 
 }  // namespace
+
+std::string qwen4_lora_identity(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? std::string{} : qwen4->lora_identity();
+}
+
+std::size_t qwen4_lora_bytes(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : qwen4->lora_bytes();
+}
 
 bool qwen4_multi_sequence_enabled(const IServingBackend& backend) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);

@@ -2,6 +2,7 @@
 
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/hybrid_moe.hpp"
+#include "homeengine/lora_forward.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/ops.hpp"
@@ -193,6 +194,9 @@ struct LayerMemoryReport {
     std::size_t cpu_exl3_compressed_bytes = 0;
     std::size_t cpu_exl3_workspace_bytes = 0;
     std::size_t gpu_routed_expert_bytes = 0;
+    // Adapter factors this layer holds on the device, if any. Outside the layer pools:
+    // they are policy state, not checkpoint weights, so they are counted separately.
+    std::size_t lora_bytes = 0;
     std::size_t cuda_vram_used_bytes = 0;
     std::size_t cuda_vram_total_bytes = 0;
 };
@@ -266,6 +270,9 @@ struct FullAttentionConfig {
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
+    // Optional LoRA contribution on self_attn.{q,k,v,o}_proj. Shared, so a plan built once can
+    // be attached to every layer and to both tensor-parallel ranks.
+    std::shared_ptr<const lora::AttentionPlan> lora;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
     // Signed-W8A8 path for direct QSA layer use; MultiLayerConfig enables it by default.
     // Requires EXL3 precision mode and can be disabled for reference comparisons.
@@ -366,6 +373,9 @@ struct MultiLayerConfig {
     std::shared_ptr<HybridMoeWorkspace> shared_cpu_moe_workspace;
     std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
+    // Optional LoRA contribution on self_attn.{q,k,v,o}_proj; null means the layer runs
+    // exactly as it did before the adapter existed.
+    std::shared_ptr<const lora::AttentionPlan> lora;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
     bool enable_exl3_w8a8_dense = true;
     std::size_t gpu_memory_limit_bytes = 0;  // 0 keeps the runtime's available-memory policy.
@@ -455,6 +465,9 @@ struct MultiLayerMemoryReport {
     std::size_t cpu_exl3_compressed_bytes = 0;
     std::size_t cpu_exl3_workspace_bytes = 0;
     std::size_t gpu_routed_expert_bytes = 0;
+    // Adapter factors this layer holds on the device, if any. Outside the layer pools:
+    // they are policy state, not checkpoint weights, so they are counted separately.
+    std::size_t lora_bytes = 0;
     std::size_t cuda_vram_used_bytes = 0;
     std::size_t cuda_vram_total_bytes = 0;
 };

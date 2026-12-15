@@ -27,6 +27,11 @@ struct Qwen4LoopedBackendConfig {
     std::filesystem::path adapter_path;    // optional; required for recurrent passes
     std::filesystem::path adapter_json;    // optional sidecar JSON when adapter_path is set
     std::filesystem::path tokenizer_dir;   // Qwen4 checkpoint (tokenizer-compat)
+    // Optional PEFT LoRA directory (adapter_config.json + .safetensors). Applied to the four
+    // self-attention projections of the full-attention layers, on top of the EXL3 W8A8
+    // projection the backbone already computes. Empty keeps the forward bit-identical to the
+    // run without an adapter.
+    std::filesystem::path lora_dir;
     std::string model_id;
     int loop_passes = 0;                   // 0 uses adapter default or vanilla T=1
     int max_context = 16384;               // server-side context cap (model: 1M); sizes QSA state pools
@@ -56,6 +61,12 @@ struct Qwen4LoopedBackendConfig {
 };
 
 [[nodiscard]] std::unique_ptr<IServingBackend> create_qwen4_looped_backend(Qwen4LoopedBackendConfig config);
+
+// Identity of the attached policy adapter, or an empty string when none is loaded. Stable
+// across processes for the same directory, so a rollout can name the policy it was scored on.
+[[nodiscard]] std::string qwen4_lora_identity(const IServingBackend& backend);
+// Device bytes the attached adapter's factors occupy on one rank.
+[[nodiscard]] std::size_t qwen4_lora_bytes(const IServingBackend& backend);
 
 // Qualification-only accessors for the native multi-sequence path. They let a harness or a
 // benchmark compare a batch row's logits against the single-sequence path without widening

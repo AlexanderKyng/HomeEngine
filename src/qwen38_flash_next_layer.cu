@@ -3984,6 +3984,10 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
     W8A8DenseScratch owned_w8a8_s;
 
     std::size_t gpu_routed_expert_bytes = 0;
+    // This layer's slice of the policy adapter, if one is attached. Small, private, and
+    // outside the layer pools: adapter factors are policy state, not checkpoint weights,
+    // so release_execution_buffers() leaves them alone.
+    lora::DeviceAttentionLora lora;
 
     [[nodiscard]] CommonHcScratch& hc() noexcept {
         return shared_ctx ? shared_ctx->impl->hc_s : owned_hc_s;
@@ -4800,6 +4804,13 @@ void Qwen38FlashNextFullAttentionLayer::load() {
         }
     }
 
+    // Adapter factors are uploaded after the weights, on the same stream, so the sync below
+    // also covers them. A layer the adapter does not touch stays at zero bytes.
+    if (config_.lora) {
+        impl_->lora.upload(*config_.lora, L, config_.tp_rank, config_.device_id,
+                           load_stream.get());
+    }
+
     cuda::cuda_check(cudaStreamSynchronize(load_stream.get()), "finish Full Attention layer load");
     impl_->loaded = true;
 }
@@ -4951,6 +4962,17 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         run_linear_weight(impl_->q_proj, hc_s.branch_in, qs.q_proj_out, m, lin_scratch, stream);
         run_linear_weight(impl_->k_proj, hc_s.branch_in, qs.k_proj_out, m, lin_scratch, stream);
         run_linear_weight(impl_->v_proj, hc_s.branch_in, qs.v_proj_out, m, lin_scratch, stream);
+    }
+    // The adapter rides on top of whatever the quantised projection produced. q/k/v are
+    // column-parallel, so each rank's delta covers exactly the output columns it computed
+    // and needs no communication.
+    if (impl_->lora.enabled()) {
+        impl_->lora.apply(lora::AttentionProjection::Q, hc_s.branch_in.data(),
+                          qs.q_proj_out.data(), m, native_k8v8, stream);
+        impl_->lora.apply(lora::AttentionProjection::K, hc_s.branch_in.data(),
+                          qs.k_proj_out.data(), m, native_k8v8, stream);
+        impl_->lora.apply(lora::AttentionProjection::V, hc_s.branch_in.data(),
+                          qs.v_proj_out.data(), m, native_k8v8, stream);
     }
     run_linear_weight(impl_->idx_qk_proj, hc_s.branch_in, qs.idx_qk_out, m, lin_scratch, stream);
 
@@ -5219,6 +5241,14 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
 
     // 6. Output projection & Attn Hyper-Connection residual injection.
     run_linear_weight(impl_->o_proj, qs.attn_out, hc_s.branch_out, m, lin_scratch, stream);
+    // o_proj is row-parallel: this rank holds a slice of A on the input dim, so its delta is
+    // partial. Adding it here, before the all-reduce below, lets the collective that already
+    // reduces o_proj reduce the delta with it -- sum_t (h_t @ B^T) == (sum_t h_t) @ B^T -- so
+    // the adapter introduces no extra communication and no second rounding of the sum.
+    if (impl_->lora.enabled()) {
+        impl_->lora.apply(lora::AttentionProjection::O, qs.attn_out.data(), hc_s.branch_out.data(),
+                          m, false, stream);
+    }
     const bool fuse_qsa_inject = (tp_size > 1 && (m <= 4 || m > 16));
     if (tp_size > 1) {
         if (fuse_qsa_inject) {
@@ -5300,6 +5330,7 @@ LayerMemoryReport Qwen38FlashNextFullAttentionLayer::memory_report() const {
     rep.cpu_exl3_compressed_bytes = impl_->moe.stats().cpu_compressed_bytes;
     rep.cpu_exl3_workspace_bytes = impl_->moe.stats().cpu_workspace_bytes;
     rep.gpu_routed_expert_bytes = impl_->gpu_routed_expert_bytes;
+    rep.lora_bytes = impl_->lora.device_bytes();
     rep.cuda_vram_used_bytes = total_bytes - free_bytes;
     rep.cuda_vram_total_bytes = total_bytes;
     return rep;
@@ -5555,6 +5586,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 acfg.shared_cpu_moe_workspace = cfg.shared_cpu_moe_workspace;
                 acfg.shared_exec_ctx = cfg.shared_exec_ctx;
                 acfg.nvlink_all_reduce = cfg.nvlink_all_reduce;
+                acfg.lora = cfg.lora;
                 acfg.precision_mode = cfg.precision_mode;
                 acfg.enable_exl3_w8a8_qsa_dense = cfg.enable_exl3_w8a8_dense;
                 acfg.cpu_exl3_experts = std::move(cpu_files);
@@ -5794,6 +5826,7 @@ MultiLayerMemoryReport Qwen38FlashNextMultiLayer::memory_report() const {
         rep.cpu_exl3_compressed_bytes += lr.cpu_exl3_compressed_bytes;
         rep.cpu_exl3_workspace_bytes += lr.cpu_exl3_workspace_bytes;
         rep.gpu_routed_expert_bytes += lr.gpu_routed_expert_bytes;
+        rep.lora_bytes += lr.lora_bytes;
     }
     rep.inter_layer_pool_reserved_bytes =
         impl_->inter_layer_pool ? impl_->inter_layer_pool->reserved_bytes() : 0;
