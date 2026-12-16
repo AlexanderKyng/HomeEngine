@@ -534,22 +534,41 @@ int main(int argc, char** argv) {
             // batching floor, so they are gated on same argmax and cos >= 0.99, and the logprob
             // shift is reported next to them because that is what a rollout consumes.
             //
-            // Row `t` of a step is the `t`-th entry of `active`, because slots are always a
-            // contiguous prefix and the phases admit in ascending order.
+            // A step's rows are slots, not sessions: retiring a sequence compacts the survivors
+            // down into the freed rows, and parking one swaps it above the rows that decode. The
+            // engine reports which session each row of the step carried, so every row is compared
+            // against the reference of the session it actually holds. Pairing rows with the
+            // admission order instead compares a row with a neighbour's reference and reads that
+            // as a divergence exactly in the phases that move a row.
             //
             // Rows that share a step index also share their input token and their context
             // length only in the equal-length walk, so there they must agree with each other
             // bit for bit: anything else is a row reading another row's state.
             if (recorded == phase_steps) {
+                struct CarriedRow {
+                    int session = -1;
+                    std::vector<float> logits;
+                };
                 double worst = 0.0, worst_cos = 1.0, worst_kl = 0.0, worst_logp = 0.0;
-                std::vector<std::vector<std::vector<float>>> step_logits(
+                std::vector<std::vector<CarriedRow>> carried(
                     static_cast<std::size_t>(phase_steps));
-                for (std::size_t t = 0; t < n; ++t) {
-                    const int i = active[t];
-                    for (int s = 0; s < phase_steps; ++s) {
-                        const auto got = qwen4_multi_sequence_take_step_logits(
+                for (int s = 0; s < phase_steps; ++s) {
+                    for (std::size_t t = 0; t < n; ++t) {
+                        const auto* handle = qwen4_multi_sequence_step_row_session(
                             *backend, before + s, static_cast<int>(t));
-                        step_logits[static_cast<std::size_t>(s)].push_back(got);
+                        int i = -1;
+                        for (std::size_t k = 0; k < n; ++k) {
+                            if (live[active[k]] == handle) i = active[k];
+                        }
+                        if (i < 0) {
+                            std::printf("phase %s step %d row %zu carries no phase session\n",
+                                        name, s, t);
+                            ok = false;
+                            continue;
+                        }
+                        auto got = qwen4_multi_sequence_take_step_logits(*backend, before + s,
+                                                                        static_cast<int>(t));
+                        carried[static_cast<std::size_t>(s)].push_back(CarriedRow{i, got});
                         const std::size_t r = static_cast<std::size_t>(own_before[i] + 1 + s);
                         const auto& ref_run = ref_of(i);
                         if (got.empty() || r >= ref_run.step_logits.size()) {
@@ -578,9 +597,9 @@ int main(int argc, char** argv) {
                         worst_kl = std::max(worst_kl, kl);
                         worst_logp = std::max(worst_logp, logp_shift);
                         std::printf(
-                            "  phase %s row %zu step %d: cos=%.9f maxabs=%.6f kl=%.3e "
+                            "  phase %s row %zu session %d step %d: cos=%.9f maxabs=%.6f kl=%.3e "
                             "argmax=%d/%d logp_token=%.6f/%.6f logp_shift=%.6f %s\n",
-                            name, t, s, cos, mad, kl, argmax(ref), argmax(got), logp_token_ref,
+                            name, t, i, s, cos, mad, kl, argmax(ref), argmax(got), logp_token_ref,
                             logp_token_got, logp_shift, same_argmax ? "SAME" : "DIFF");
                         if (n == 1) {
                             if (mad != 0.0) ok = false;
@@ -601,12 +620,17 @@ int main(int argc, char** argv) {
                     // active row: a walk that parks one pair for a phase leaves two independent
                     // groups inside the same step.
                     for (int s = 0; s < phase_steps; ++s) {
-                        const auto& rows = step_logits[static_cast<std::size_t>(s)];
+                        const auto& rows = carried[static_cast<std::size_t>(s)];
                         for (std::size_t u = 0; u < rows.size(); ++u) {
                             for (std::size_t v = u + 1; v < rows.size(); ++v) {
-                                if (own_before[active[u]] != own_before[active[v]]) continue;
-                                if (rows[u].size() != rows[v].size()) { worst_row = 1e30; break; }
-                                worst_row = std::max(worst_row, max_abs_diff(rows[u], rows[v]));
+                                if (own_before[rows[u].session] != own_before[rows[v].session])
+                                    continue;
+                                if (rows[u].logits.size() != rows[v].logits.size()) {
+                                    worst_row = 1e30;
+                                    break;
+                                }
+                                worst_row = std::max(worst_row,
+                                                     max_abs_diff(rows[u].logits, rows[v].logits));
                                 ++row_pairs;
                             }
                         }
