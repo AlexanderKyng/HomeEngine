@@ -151,6 +151,19 @@ void MultiLayerLoopRange::swap_row(int state_id, int row_a, int row_b, cudaStrea
     }
 }
 
+void MultiLayerLoopRange::grow_for_step(int state_id, int tokens_per_row, int rows,
+                                        cudaStream_t stream) {
+    if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id]) {
+        throw std::runtime_error("looped_qwen4: invalid state id");
+    }
+    auto& state = *states_[static_cast<std::size_t>(state_id)];
+    for (auto& stack : state.per_layer) {
+        for (auto& entry : stack->layers) {
+            runtime::grow_layer_state_for_step(entry, tokens_per_row, rows, stream);
+        }
+    }
+}
+
 void MultiLayerLoopRange::reset_row(int state_id, int row, cudaStream_t stream) {
     if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id]) {
         throw std::runtime_error("looped_qwen4: invalid state id");

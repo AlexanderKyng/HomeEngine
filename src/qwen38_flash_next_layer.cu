@@ -4189,6 +4189,15 @@ std::vector<std::size_t> build_full_attn_scratch_pool_capacities(const FullAtten
     return caps;
 }
 
+// A family whose row is a whole number of driver pages is backed by the page-mapped arena rather
+// than by this pool, so reserving its declared footprint here would pay for the same bytes twice --
+// once as a buffer nobody leases and once as pages. The test is the one QsaPagedArena::adopt makes.
+[[nodiscard]] bool family_is_page_mapped(std::size_t bytes_per_token, std::size_t max_seq,
+                                         std::size_t granularity) {
+    if (granularity == 0) return false;
+    return (bytes_per_token * max_seq) % granularity == 0;
+}
+
 std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttentionConfig& cfg) {
     const int tp_size = std::max(1, cfg.tp_size);
     const std::size_t S = static_cast<std::size_t>(cfg.max_seq_len);
@@ -4198,6 +4207,8 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
     const bool native_k8v8 = qsa_kv_k8v8_enabled();
     const bool k8v8 = native_k8v8 || qsa_k8v8_enabled();
     const int tensors_per_slot = (k8v8 ? 12 : 8) + (native_k8v8 ? 2 : 0);
+    const std::size_t granularity =
+        qsa_paged_state_enabled() ? cuda::device_page_granularity(cfg.device_id) : 0;
 
     const auto slot_rows = state_slot_rows(cfg);
     std::vector<std::size_t> caps;
@@ -4221,12 +4232,27 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
         const std::size_t prefix_bf16_bytes = B * kPrefixBf16Cap * local_kv_heads *
                                               static_cast<std::size_t>(cfg.attn.head_dim) *
                                               sizeof(std::uint16_t);
-        if (!native_k8v8) {
+        // Per-token bytes of each family, which is what decides whether its row is a whole number of
+        // driver pages and therefore whether the arena, not this pool, backs it.
+        const std::size_t kv_token = local_kv_heads * static_cast<std::size_t>(cfg.attn.head_dim) *
+                                     sizeof(std::uint16_t);
+        const std::size_t idx_k_token =
+            static_cast<std::size_t>(cfg.attn.indexer_head_dim) * sizeof(std::uint16_t);
+        const std::size_t idx_blk_token = static_cast<std::size_t>(cfg.attn.indexer_head_dim) *
+                                          sizeof(std::uint16_t) /
+                                          static_cast<std::size_t>(cfg.attn.indexer_block_size);
+        const std::size_t kv_i8_token = local_kv_heads * static_cast<std::size_t>(cfg.attn.head_dim) *
+                                        sizeof(std::uint8_t);
+        const bool paged_kv = family_is_page_mapped(kv_token, S, granularity);
+        const bool paged_kv_i8 = family_is_page_mapped(kv_i8_token, S, granularity);
+        const bool paged_idx_k = family_is_page_mapped(idx_k_token, S, granularity);
+        const bool paged_idx_blk = family_is_page_mapped(idx_blk_token, S, granularity);
+        if (!native_k8v8 && !paged_kv) {
             caps.push_back(kv_bytes);
             caps.push_back(kv_bytes);
         }
-        caps.push_back(idx_k_bytes);
-        caps.push_back(idx_blk_bytes);
+        if (!paged_idx_k) caps.push_back(idx_k_bytes);
+        if (!paged_idx_blk) caps.push_back(idx_blk_bytes);
         // The two M-RoPE tables are provisioned by the caller when it shares them across the
         // ten QSA layers of a state set; reserving them here as well would keep the copies.
         if (!cfg.share_rope_tables) {
@@ -4236,8 +4262,10 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
         caps.push_back(mask_bytes);
         caps.push_back(B * sizeof(std::int32_t));  // per-row cursor, one int per batch row
         if (k8v8) {
-            caps.push_back(kv_i8_bytes);
-            caps.push_back(kv_i8_bytes);
+            if (!paged_kv_i8) {
+                caps.push_back(kv_i8_bytes);
+                caps.push_back(kv_i8_bytes);
+            }
             caps.push_back(k8_scales_bytes);
             caps.push_back(v8_scales_bytes);
         }
@@ -4256,6 +4284,14 @@ std::vector<std::size_t> build_rope_pool_capacities(const MultiLayerConfig& cfg)
     const std::size_t S = static_cast<std::size_t>(cfg.max_seq_len);
     const std::size_t pos_bytes =
         S * static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t);
+    // The tables page like a cache family, so reserving them here as well would hold the declared
+    // footprint resident for tables that are never leased from this pool.
+    const std::size_t granularity =
+        qsa_paged_state_enabled() ? cuda::device_page_granularity(cfg.device_id) : 0;
+    if (family_is_page_mapped(static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t),
+                              S, granularity)) {
+        return {};
+    }
     const auto slot_rows = state_slot_rows(cfg);
     std::vector<std::size_t> caps;
     caps.reserve(slot_rows.size() * 2);
@@ -4978,6 +5014,17 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         throw std::out_of_range("forward: sequence length exceeds QsaLayerState::max_seq_len");
     }
 
+    // A row's caches are backed as that row fills, and this is the one place that knows both what
+    // the step is about to write and which state it is about to write it into. The step driver
+    // grows the same rows before it launches, which is what a replayed graph depends on because a
+    // replay re-enters nothing here; doing it again costs a comparison per row and removes the
+    // possibility that a route this file does not know about reaches a token nothing mapped.
+    {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        cuda::cuda_check(cudaStreamIsCapturing(stream, &capture), "qsa paged capture status");
+        (void)state.grow_for_step(seq_len, batch_size, stream,
+                                  capture == cudaStreamCaptureStatusNone);
+    }
     cuda::DeviceGuard guard(config_.device_id);
     const int past_len = state.current_seq_len;
     const int total_kv_len = past_len + seq_len;
@@ -5650,6 +5697,14 @@ void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream)
     // here. That is the reuse path: the next sequence admitted to this row takes the same chunks
     // instead of asking the driver for new device memory.
     q.release_row(row);
+}
+
+void grow_layer_state_for_step(LayerStateEntry& state, int tokens_per_row, int rows,
+                               cudaStream_t stream) {
+    // A GDN layer's state is a convolution window and a recurrence, both the same size for a row of
+    // any length, so it is paid for once and never grows.
+    if (state.kind != LayerKind::FullAttention) return;
+    (void)state.qsa.grow_for_step(tokens_per_row, rows, stream);
 }
 
 void MultiLayerState::reset(cudaStream_t stream) {

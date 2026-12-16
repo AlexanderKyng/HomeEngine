@@ -2070,12 +2070,12 @@ std::size_t qsa_sparse_gqa_tc_workspace_bytes(int max_rows,
 }
 
 bool qsa_paged_state_enabled() noexcept {
-    // Opt-in until the serving path grows a row's mapping before it launches it: nothing else
-    // knows which token a row is about to write, and a page that is not mapped faults rather than
-    // reading as zero.
+    // On by default: the step driver materialises a row's caches before every launch, so the
+    // mapping is always ahead of the kernels that read it, replay included. `0` pins the eager
+    // allocation, which is what a run is compared against.
     static const bool enabled = [] {
         const char* value = std::getenv("HOMEENGINE_QSA_PAGED_STATE");
-        return value && value[0] == '1' && value[1] == '\0';
+        return !(value && value[0] == '0' && value[1] == '\0');
     }();
     return enabled;
 }
@@ -2377,6 +2377,37 @@ void QsaLayerState::reset(cudaStream_t stream) {
     std::fill(row_pooled_blocks.begin(), row_pooled_blocks.end(), 0);
     std::fill(row_all_valid.begin(), row_all_valid.end(), 1);
     std::fill(row_cursor_synced.begin(), row_cursor_synced.end(), 1);
+}
+
+int QsaLayerState::row_length(int row) const noexcept {
+    if (row_seq_len.empty()) return current_seq_len;
+    if (row < 0 || row >= static_cast<int>(row_seq_len.size())) return current_seq_len;
+    return row_seq_len[static_cast<std::size_t>(row)];
+}
+
+int QsaLayerState::grow_for_step(int tokens_per_row, int rows, cudaStream_t stream,
+                                 bool allow_grow) {
+    if (!paged.enabled() || tokens_per_row <= 0) return 0;
+    const int bounded = rows <= 0 ? batch_size : std::min(rows, batch_size);
+    int mapped = 0;
+    for (int row = 0; row < bounded; ++row) {
+        const int reach = row_length(row) + tokens_per_row;
+        if (!allow_grow) {
+            if (paged.row_mapped_tokens(row) < reach) {
+                throw std::logic_error(
+                    "QSA page mapping is behind a capture: row " + std::to_string(row) + " needs " +
+                    std::to_string(reach) + " tokens and holds " +
+                    std::to_string(paged.row_mapped_tokens(row)));
+            }
+            continue;
+        }
+        mapped += grow_row(row, reach, stream);
+        // The M-RoPE table is a function of the positions of a row, so it grows with the same
+        // cursor. It is shared by every QSA layer of the state set, so the first layer through maps
+        // it and the other nine find the pages already there.
+        if (rope) mapped += rope->grow_row(row, reach, stream);
+    }
+    return mapped;
 }
 
 void QsaLayerState::grow_row_bytes(int row, std::size_t bytes, cudaStream_t stream) {

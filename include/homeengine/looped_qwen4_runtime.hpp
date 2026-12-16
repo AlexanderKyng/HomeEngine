@@ -64,6 +64,7 @@ public:
                   cudaStream_t stream) override;
     void swap_row(int state_id, int row_a, int row_b, cudaStream_t stream) override;
     void reset_row(int state_id, int row, cudaStream_t stream) override;
+    void grow_for_step(int state_id, int tokens_per_row, int rows, cudaStream_t stream) override;
 
     [[nodiscard]] Qwen38FlashNextMultiLayer& layer(int offset) { return *layers_.at(static_cast<std::size_t>(offset)); }
 

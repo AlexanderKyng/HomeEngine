@@ -106,6 +106,10 @@ public:
     // Exchanges two batch rows of one state on both ranks.
     void swap_row(State& state, int row_a, int row_b);
     void reset_row(State& state, int row);
+    // Materialises what the next step over `rows` rows will write on both ranks. Growth has to be
+    // done on the host thread that launches the step, because a replayed graph never runs the
+    // layer's host code again.
+    void grow_for_step(State& state, int tokens_per_row, int rows);
 
     [[nodiscard]] cudaStream_t stream(int rank) const noexcept;
     [[nodiscard]] const void* rank_output_bf16(int rank) const noexcept;

@@ -58,6 +58,10 @@ public:
     // reserving a row of its own.
     virtual void swap_row(int /*state_id*/, int /*row_a*/, int /*row_b*/, cudaStream_t /*stream*/) {}
     virtual void reset_row(int /*state_id*/, int /*row*/, cudaStream_t /*stream*/) {}
+    // Materialises what the next step will write, for a range whose caches are backed as a row
+    // fills. `tokens_per_row` is how many tokens that step appends to each of `rows` rows.
+    virtual void grow_for_step(int /*state_id*/, int /*tokens_per_row*/, int /*rows*/,
+                               cudaStream_t /*stream*/) {}
 };
 
 struct LoopedQwen4ExecutorConfig {
@@ -124,6 +128,8 @@ public:
     // Trades two rows of one sequence state set across the same ranges.
     void swap_row(LoopedSequenceState& state, int row_a, int row_b, cudaStream_t stream);
     void reset_row(LoopedSequenceState& state, int row, cudaStream_t stream);
+    void grow_for_step(LoopedSequenceState& state, int tokens_per_row, int rows,
+                       cudaStream_t stream);
 
     // HUAM registry of per-pass state ownership for all live sequences.
     [[nodiscard]] const LoopedPassStateRegistry& registry() const noexcept { return *registry_; }

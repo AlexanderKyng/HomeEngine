@@ -106,6 +106,7 @@ CUmemGenericAllocationHandle DevicePagePool::acquire() {
 
 void DevicePagePool::recycle(CUmemGenericAllocationHandle handle) {
     if (handle == 0) return;
+    ++pages_unmapped_;
     idle_.push_back(handle);
 }
 

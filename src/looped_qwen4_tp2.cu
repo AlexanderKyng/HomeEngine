@@ -176,6 +176,11 @@ public:
         local_->swap_row(state_id, row_a, row_b, stream);
     }
 
+    void grow_for_step(int state_id, int tokens_per_row, int rows,
+                       cudaStream_t stream) override {
+        local_->grow_for_step(state_id, tokens_per_row, rows, stream);
+    }
+
     void forward(int state_id, const void* in, void* out, int batch, int seq, cudaStream_t stream) override {
         (void)in;  // input arrives via the channel slot, not via this pointer
         const int peer = 1 - rank_;
@@ -674,6 +679,21 @@ void LoopedQwen4Tp2Executor::copy_row(State& dst, int dst_row, const State& src,
         cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
         impl.exec[rank]->copy_row(dst.rank[rank], dst_row, src.rank[rank], src_row, s);
         cuda_check(cudaStreamSynchronize(s), "copy_row drain");
+    }
+    cudaSetDevice(impl.devices[0]);
+}
+
+void LoopedQwen4Tp2Executor::grow_for_step(State& state, int tokens_per_row, int rows) {
+    if (tokens_per_row <= 0 || rows <= 0) return;
+    Impl& impl = *impl_;
+    for (int rank = 0; rank < 2; ++rank) {
+        cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]);
+        cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
+        impl.exec[rank]->grow_for_step(state.rank[rank], tokens_per_row, rows, s);
+        // Growth is a driver mapping plus a memset of the pages it took, so it is drained here
+        // rather than left to the step that follows: the launch that reads those pages is not
+        // ordered against a host-side cuMemMap.
+        cuda_check(cudaStreamSynchronize(s), "grow_for_step drain");
     }
     cudaSetDevice(impl.devices[0]);
 }

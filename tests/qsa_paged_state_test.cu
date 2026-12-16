@@ -250,7 +250,7 @@ int main() {
     // has been.
     expect(state.rope->paged.enabled(), "the M-RoPE tables were not page-mapped");
     expect(state.rope->row_mapped_bytes(0) == 0, "the M-RoPE table was mapped before use");
-    state.rope->grow_row(0, 4096);
+    (void)state.rope->grow_row(0, 4096);
     expect(state.rope->row_mapped_bytes(0) == granularity,
            "one page of the M-RoPE table should cover 32768 positions at 64 B each");
     expect(state.rope->row_mapped_bytes(1) == 0, "growing one row's table mapped the other");

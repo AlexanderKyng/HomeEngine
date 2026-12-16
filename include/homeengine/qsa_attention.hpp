@@ -166,13 +166,6 @@ private:
     std::vector<Entry> entries_;
 };
 
-// Resident tensors minus the token axis. Every family a QSA state holds scales with the window on
-// that axis, so its per-token byte count is what turns a length into an allocation.
-struct QsaStateFamilies {
-    std::size_t k_bytes_per_token = 0;
-    std::size_t v_bytes_per_token = 0;
-};
-
 // Whether HomeEngine backs a QSA state with page-mapped caches. On by default; `0` pins the eager
 // allocation so a run can be compared against the previous behaviour.
 bool qsa_paged_state_enabled() noexcept;
@@ -247,9 +240,22 @@ struct QsaLayerState {
     // this state was allocated eagerly.
     QsaPagedArena paged;
 
+    // Tokens this row has already produced, which is the cursor its next write extends.
+    [[nodiscard]] int row_length(int row) const noexcept;
+
     // Maps enough pages for `tokens` of `row` to be addressable, and returns how many pages it
     // took. Zero on an eager state and on a step that stays inside the pages already mapped.
     int grow_row(int row, int tokens, cudaStream_t stream = nullptr);
+
+    // Materialises what the next step over `rows` rows will write: every row grows to its own
+    // cursor plus `tokens_per_row`. This is the only growth a step needs to ask for, and it needs
+    // no length of its own -- the state already holds one per row.
+    //
+    // `allow_grow` is false while a stream capture is recording. Mapping is a host-side driver
+    // call and the zeroing it enqueues would be recorded into the graph, so a capture only checks
+    // that what it is about to record is already mapped, and throws if it is not.
+    int grow_for_step(int tokens_per_row, int rows, cudaStream_t stream = nullptr,
+                      bool allow_grow = true);
 
     // Bytes of one row of `tensor` that are actually backed. An eager tensor is backed end to end,
     // so this is its declared row size; a page-mapped one stops where its mapping stops.

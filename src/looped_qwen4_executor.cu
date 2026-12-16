@@ -285,6 +285,22 @@ void LoopedQwen4Executor::prefetch_decode_rows(LoopedSequenceState& state,
     }
 }
 
+void LoopedQwen4Executor::grow_for_step(LoopedSequenceState& state, int tokens_per_row, int rows,
+                                       cudaStream_t stream) {
+    if (state.prelude_state >= 0) {
+        prelude_->grow_for_step(state.prelude_state, tokens_per_row, rows, stream);
+    }
+    if (state.coda_state >= 0) {
+        coda_->grow_for_step(state.coda_state, tokens_per_row, rows, stream);
+    }
+    for (auto& per_pass : state.pass_core_states) {
+        for (std::size_t s = 0; s < per_pass.size(); ++s) {
+            if (per_pass[s] < 0) continue;
+            core_segments_[s]->grow_for_step(per_pass[s], tokens_per_row, rows, stream);
+        }
+    }
+}
+
 void LoopedQwen4Executor::swap_row(LoopedSequenceState& state, int row_a, int row_b,
                                   cudaStream_t stream) {
     if (row_a == row_b) return;

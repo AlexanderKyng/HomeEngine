@@ -23,6 +23,7 @@
 #include "homeengine/json.hpp"
 #include "homeengine/openai_server.hpp"
 #include "homeengine/qwen4_looped_backend.hpp"
+#include "homeengine/virtual_device_memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -108,6 +109,26 @@ long rss_mib() {
 // Resident bytes per device, in MiB, one entry per visible GPU. The engine switches devices
 // freely inside a TP2 step, so a single cudaMemGetInfo reports whichever device happened to be
 // current and never the sum: capacity claims have to read every card.
+//
+// What the device page pool did on each GPU: how many 2 MiB chunks the driver was asked for, how
+// many of those requests were served from a chunk a retired row had given back, and how much is
+// mapped right now. A paged state that never reuses is a paged state that never pays off.
+void print_page_pools() {
+    for (int device = 0; device < 2; ++device) {
+        const auto stats = cuda::DevicePagePool::for_device(device).stats();
+        std::printf(
+            "page_pool device=%d chunk_mib=%.2f created=%llu reused=%llu released=%llu "
+            "mapped_bytes=%zu live_mib=%.1f peak_mib=%.1f\n",
+            device, static_cast<double>(stats.chunk_bytes) / 1048576.0,
+            static_cast<unsigned long long>(stats.chunks_created),
+            static_cast<unsigned long long>(stats.chunks_reused),
+            static_cast<unsigned long long>(stats.chunks_released), stats.live_bytes,
+            static_cast<double>(stats.live_bytes) / 1048576.0,
+            static_cast<double>(stats.peak_live_bytes) / 1048576.0);
+    }
+    std::fflush(stdout);
+}
+
 std::vector<long> vram_used_mib_per_device() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) return {};
@@ -177,8 +198,15 @@ int main(int argc, char** argv) {
     std::string checkpoint;
     if (const char* env = std::getenv("QSA_PHASE0_CHECKPOINT"); env && *env) checkpoint = env;
 
-    const int max_context =
+    // The logical window of every row, which is what the QSA state set is declared with. It
+    // defaults to the longest prompt the run needs, and BENCH_MAX_CONTEXT declares a window far
+    // larger than that: with a page-mapped state the declaration costs address space and the rows
+    // pay for the pages they fill, so a 512K window and a 2K prompt can coexist.
+    int max_context =
         *std::max_element(contexts.begin(), contexts.end()) + steps + 8;
+    if (const char* env = std::getenv("BENCH_MAX_CONTEXT"); env && *env) {
+        max_context = std::max(max_context, std::atoi(env));
+    }
     const int max_concurrency = *std::max_element(concurrencies.begin(), concurrencies.end());
 
     server::Qwen4LoopedBackendConfig cfg;
@@ -215,6 +243,7 @@ int main(int argc, char** argv) {
     const bool batching = backend->concurrent_forward();
     std::printf("resident_after_construction_mib=%s\n",
                 format_per_device(vram_used_mib_per_device()).c_str());
+    print_page_pools();
     std::fflush(stdout);
     std::printf("backend batched=%d provisioned_rows=%d vocab=%d context_window=%d\n",
                 batching ? 1 : 0, qwen4_multi_sequence_rows(*backend), backend->vocab_size(),
@@ -400,6 +429,12 @@ int main(int argc, char** argv) {
                 }
                 results.push_back(std::move(config));
                 for (auto& session : sessions) backend->destroy_session(*session);
+                // What the rows still hold once this configuration retires them: a paged state
+                // keeps its pages unless a reset releases them, so this is the point where the
+                // reuse counts move or fail to.
+                std::printf("ctx=%d conc=%d retired: ", context, concurrency);
+                std::fflush(stdout);
+                print_page_pools();
             } catch (const std::exception& error) {
                 std::printf("ctx=%d conc=%d: %s\n", context, concurrency, error.what());
                 std::fflush(stdout);

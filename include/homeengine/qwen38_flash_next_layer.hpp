@@ -495,6 +495,12 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
 // an exchange costs no persistent memory at all.
 void swap_layer_state_row(LayerStateEntry& state, int row_a, int row_b, cudaStream_t stream);
 void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream);
+// Materialises what the next step over `rows` rows will write, for the layers whose caches are
+// backed as a row fills. This has to happen before the launch: a captured graph re-runs kernels
+// without re-entering the host code that would have grown the mapping, and an unmapped address
+// faults rather than reading as zero.
+void grow_layer_state_for_step(LayerStateEntry& state, int tokens_per_row, int rows,
+                               cudaStream_t stream);
 
 struct MultiLayerMemoryReport {
     std::vector<LayerMemoryReport> per_layer;

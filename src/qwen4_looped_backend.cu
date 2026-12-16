@@ -2966,6 +2966,11 @@ private:
         // graph whose buffers already exist. That eager step is a real step, exactly like
         // the single-sequence path's decode warm-up.
         ms_trace("decode step begin", n);
+        // A row's caches are backed as the row fills, so the tokens this step is about to write
+        // have to exist before the launch. This is also the only place that can do it for a
+        // replayed graph: a replay re-runs kernels and never re-enters the layer's host code, so
+        // growth cannot live inside the forward.
+        executor_->grow_for_step(ms_batch_, 1, n);
         // A replayed graph re-runs kernels but not host code, so the PLE's n-gram gather is
         // done here for every step, eager or replayed, on the executor stream that the launch
         // is ordered against. It also advances each row's two-token history, which is what the
@@ -3391,6 +3396,7 @@ private:
             cuda_check(cudaMemcpyAsync(token_ids_1_.data(), tokens.data(), sizeof(std::int32_t),
                                        cudaMemcpyHostToDevice, stream1), "h2d decode token rank1");
             cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice decode rank0");
+            executor_->grow_for_step(qs.state, 1, 1);
             if (ple_prelude_) {
                 ple_prelude_->prepare_m1_token(qs.state.rank[0].prelude_state, tokens[0], stream);
             }
@@ -3534,6 +3540,7 @@ private:
             if (ple_prelude_) {
                 ple_prelude_->set_active_tokens(tokens.data() + off, m);
             }
+            executor_->grow_for_step(qs.state, m, 1);
             executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, m, qs.state);
 
             if (off + static_cast<std::size_t>(m) == tokens.size()) {
