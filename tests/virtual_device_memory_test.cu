@@ -1,0 +1,197 @@
+// A page-mapped reservation is only useful if three things hold at once: the address of a row
+// never moves as that row grows, an unmapped row costs nothing, and a page a retired row gave
+// back is reused instead of being asked for again. The third one is the difference between a
+// pool and a leak, and it is invisible unless VRAM is read before and after.
+//
+// These cases pin all three against the driver's own reported free memory, so a passing run is
+// evidence about device memory rather than about the pool's bookkeeping.
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "homeengine/virtual_device_memory.hpp"
+
+namespace {
+
+using homeengine::cuda::DevicePagePool;
+using homeengine::cuda::PageMappedRows;
+
+int failures = 0;
+
+void fail(const char* what) {
+    std::fprintf(stderr, "  FAIL: %s\n", what);
+    ++failures;
+}
+
+void expect(bool condition, const char* what) {
+    if (!condition) fail(what);
+}
+
+std::size_t free_vram() {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    return free_bytes;
+}
+
+int read_byte(void* address) {
+    unsigned char value = 0xff;
+    cudaMemcpy(&value, address, 1, cudaMemcpyDeviceToHost);
+    return static_cast<int>(value);
+}
+
+}  // namespace
+
+int main() {
+    int device = 0;
+    cudaSetDevice(device);
+    cudaFree(nullptr);
+
+    const std::size_t granularity = homeengine::cuda::device_page_granularity(device);
+    std::printf("driver page granularity: %zu bytes (%.2f MiB)\n", granularity,
+                static_cast<double>(granularity) / 1048576.0);
+
+    // 4 rows of 4 pages each.
+    const int rows = 4;
+    const std::size_t pages_per_row = 4;
+    const std::size_t row_bytes = pages_per_row * granularity;
+
+    // A row that is not a whole number of pages would put two rows in one page, so growth of one
+    // row would map memory the other has not asked for. It must be refused, not rounded.
+    bool rejected = false;
+    try {
+        auto bad = PageMappedRows::reserve(device, rows, row_bytes - 1);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    expect(rejected, "reserve accepts a row size that is not a whole number of pages");
+
+    const std::size_t free_before = free_vram();
+    auto mapping = PageMappedRows::reserve(device, rows, row_bytes);
+    auto& pool = DevicePagePool::for_device(device);
+    expect(pool.chunk_bytes() == granularity, "pool chunk size differs from driver granularity");
+    expect(mapping.data() != nullptr, "reservation has no address");
+    expect(mapping.mapped_bytes() == 0, "a fresh reservation mapped memory");
+    expect(free_vram() >= free_before - 8 * 1024 * 1024,
+           "reserving address space consumed device memory");
+
+    // Address stability: the pointer a kernel would hold is fixed before anything is mapped and
+    // must not change as pages arrive. This is what lets a captured CUDA graph stay valid.
+    void* const row_base = mapping.row_base(1);
+    void* const base = mapping.data();
+
+    const std::size_t one_page = granularity;
+    expect(mapping.grow_row(1, one_page) == 1, "grow_row did not map exactly one page");
+    expect(mapping.row_mapped_bytes(1) == one_page, "row extent after one page");
+    expect(mapping.row_mapped_bytes(0) == 0, "growth of row 1 mapped row 0");
+    expect(mapping.row_mapped_bytes(2) == 0, "growth of row 1 mapped row 2");
+    expect(mapping.row_base(1) == row_base, "row base moved when the row grew");
+    expect(mapping.data() == base, "reservation base moved when a row grew");
+
+    // A recycled page carries the bytes the previous sequence left in it, so growth zeroes what
+    // it maps. Reading a page the pool has just handed out must not show stale data.
+    expect(read_byte(row_base) == 0, "a freshly mapped page was not zeroed");
+    expect(read_byte(static_cast<void*>(static_cast<char*>(row_base) + one_page - 1)) == 0,
+           "the end of a freshly mapped page was not zeroed");
+
+    // Idempotence: a step that does not cross a page boundary must not remap one.
+    expect(mapping.grow_row(1, one_page) == 0, "grow_row remapped a page it already had");
+    expect(mapping.grow_row(1, one_page / 4) == 0, "grow_row grew on a smaller request");
+
+    // Out-of-range requests clamp, so a caller that over-estimates its length cannot map past its
+    // own row into the next one.
+    expect(mapping.grow_row(1, row_bytes * 8) == 3, "grow_row did not map the remaining pages");
+    expect(mapping.row_mapped_bytes(1) == row_bytes, "row extent after clamping");
+    expect(mapping.row_fully_mapped(1), "row reports itself partially mapped when it is full");
+    expect(mapping.grow_row(1, row_bytes * 8) == 0, "grow_row past the row end mapped more");
+
+    // Rows must not alias: the same offset in two rows is two different bytes.
+    auto* row0 = static_cast<char*>(mapping.row_base(0));
+    auto* row2 = static_cast<char*>(mapping.row_base(2));
+    mapping.grow_row(0, one_page);
+    mapping.grow_row(2, one_page);
+    const char tag0 = 0x11;
+    const char tag2 = 0x22;
+    cudaMemcpy(row0, &tag0, 1, cudaMemcpyHostToDevice);
+    cudaMemcpy(row2, &tag2, 1, cudaMemcpyHostToDevice);
+    expect(read_byte(row0) == 0x11, "row 0 did not keep its own byte");
+    expect(read_byte(row2) == 0x22, "row 2 did not keep its own byte");
+
+    // Reuse. A retired row's pages go back to the pool, and the next row to grow takes them
+    // instead of asking the driver for new device memory.
+    const auto created_before = pool.stats().chunks_created;
+    const auto reused_before = pool.stats().chunks_reused;
+    const std::size_t free_with_three_rows = free_vram();
+
+    mapping.release_row(0);
+    expect(mapping.row_mapped_bytes(0) == 0, "release_row left the row mapped");
+    // Unmapping does not return memory: the chunk is retained so the next mapping reuses it.
+    const std::size_t free_after_release = free_vram();
+    expect(free_after_release + 8 * 1024 * 1024 >= free_with_three_rows,
+           "unmapping a row released device memory, so reuse would allocate again");
+    expect(mapping.grow_row(3, one_page) == 1, "grow_row after a release mapped nothing");
+    const auto stats_after = pool.stats();
+    expect(stats_after.chunks_created == created_before,
+           "growing into a released page asked the driver for new memory");
+    expect(stats_after.chunks_reused == reused_before + 1, "reuse was not counted");
+    expect(read_byte(mapping.row_base(3)) == 0, "a reused page was handed out unzeroed");
+
+    // A mapping of the whole reservation must cost exactly the pages it maps, on the device.
+    const std::size_t free_before_full = free_vram();
+    const auto mapped_before = mapping.mapped_bytes();
+    for (int row = 0; row < rows; ++row) mapping.grow_row(row, row_bytes);
+    const std::size_t mapped_after = mapping.mapped_bytes();
+    const std::size_t grew = mapped_after - mapped_before;
+    const std::size_t consumed = free_before_full > free_vram() ? free_before_full - free_vram() : 0;
+    std::printf("mapped %zu bytes, device reported %zu bytes consumed\n", grew, consumed);
+    expect(consumed + 4 * 1024 * 1024 >= grew, "device reported less memory than was mapped");
+    expect(consumed <= grew + 4 * 1024 * 1024, "mapping cost more device memory than it mapped");
+    expect(mapping.row_fully_mapped(0) && mapping.row_fully_mapped(3), "full mapping incomplete");
+
+    // A full mapping must be writable and readable end to end at the row boundary: the last byte
+    // of one row must not land inside the next row's first page.
+    {
+        std::vector<char> host(row_bytes, 0);
+        for (std::size_t i = 0; i < row_bytes; ++i) {
+            host[i] = static_cast<char>((i * 7u) & 0xffu);
+        }
+        cudaMemcpy(mapping.row_base(1), host.data(), row_bytes, cudaMemcpyHostToDevice);
+        std::vector<char> back(row_bytes, 0);
+        cudaMemcpy(back.data(), mapping.row_base(1), row_bytes, cudaMemcpyDeviceToHost);
+        expect(std::memcmp(host.data(), back.data(), row_bytes) == 0,
+               "a full row did not survive a round trip");
+        expect(read_byte(mapping.row_base(2)) == static_cast<char>(0x22),
+               "writing the end of row 1 overwrote row 2");
+    }
+
+    // Trim hands idle chunks back, which is the only path that lowers the pool's device memory.
+    const std::size_t free_before_trim = free_vram();
+    mapping.release_all();
+    const auto idle = pool.stats().idle_chunks;
+    expect(idle == static_cast<std::size_t>(rows) * pages_per_row, "idle chunk count after release");
+    pool.trim();
+    const std::size_t free_after_trim = free_vram();
+    std::printf("idle before trim: %zu chunks (%zu bytes), trim returned %zu bytes\n", idle,
+                idle * granularity, free_after_trim - free_before_trim);
+    expect(pool.stats().idle_chunks == 0, "trim left idle chunks");
+    expect(free_after_trim >= free_before_trim, "trim did not return device memory");
+    expect(free_after_trim - free_before_trim + 4 * 1024 * 1024 >= idle * granularity,
+           "trim returned less memory than the chunks it released");
+
+    // Moving a reservation must keep its address and its pages, because the state owners move
+    // these objects into place after building them.
+    auto moved = std::move(mapping);
+    expect(moved.data() == base, "moving a reservation changed its address");
+    expect(moved.row_mapped_bytes(1) == 0, "moving a reservation kept a stale extent");
+
+    if (failures != 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", failures);
+        std::printf("VIRTUAL_DEVICE_MEMORY_TEST_STATUS: FAIL\n");
+        return 1;
+    }
+    std::printf("VIRTUAL_DEVICE_MEMORY_TEST_STATUS: PASS\n");
+    return 0;
+}

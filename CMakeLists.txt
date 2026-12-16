@@ -265,6 +265,7 @@ add_library(homeengine_runtime STATIC
     src/looped_qwen4_tp2.cu
     src/looped_qwen4_runtime.cu
     src/state_row_exchange.cu
+    src/virtual_device_memory.cu
     src/json.cpp
     src/openai_server.cpp
     src/training_actor.cpp
@@ -298,6 +299,7 @@ target_link_libraries(homeengine_runtime PUBLIC
     homeengine_moe_placement
     homeengine_huam_core
     CUDA::cudart
+    CUDA::cuda_driver
     CUDA::cublas
     CUDA::cublasLt
     ${CMAKE_DL_LIBS}
@@ -504,6 +506,15 @@ if(BUILD_TESTING)
     set_tests_properties(state_row_exchange PROPERTIES
         PASS_REGULAR_EXPRESSION "STATE_ROW_EXCHANGE_TEST_STATUS: PASS"
         TIMEOUT 120
+    )
+    add_executable(virtual_device_memory_test tests/virtual_device_memory_test.cu)
+    target_include_directories(virtual_device_memory_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(virtual_device_memory_test PRIVATE
+        homeengine_runtime CUDA::cudart CUDA::cuda_driver)
+    add_test(NAME virtual_device_memory COMMAND virtual_device_memory_test)
+    set_tests_properties(virtual_device_memory PROPERTIES
+        PASS_REGULAR_EXPRESSION "VIRTUAL_DEVICE_MEMORY_TEST_STATUS: PASS"
+        TIMEOUT 180
     )
 
     add_test(NAME cuda_buffer_pool_async COMMAND cuda_buffer_pool_test async)
