@@ -8,8 +8,8 @@ MultiLayerLoopRange::MultiLayerLoopRange(MultiLayerConfig config, bool resident)
     : config_(std::move(config)),
       resident_(resident) {
     if (config_.num_layers > 1 && !config_.shared_exec_ctx) {
-        const std::size_t max_m_sz = static_cast<std::size_t>(config_.max_batch_size) *
-                                     static_cast<std::size_t>(config_.effective_max_forward_seq_len());
+        const std::size_t max_m_sz = static_cast<std::size_t>(
+            std::max(1, std::max(config_.max_batch_size, config_.effective_max_forward_seq_len())));
         const std::size_t buf = max_m_sz * static_cast<std::size_t>(config_.hc_count) *
                                 static_cast<std::size_t>(config_.hidden_size) * sizeof(std::uint16_t);
         io_pool_.emplace(config_.device_id, std::vector<std::size_t>{buf, buf});

@@ -34,6 +34,14 @@ namespace {
 // Activation rows one forward can carry. Every forward the engine issues is either a decode of
 // batch_size rows with one token each or a prefill chunk of one row, so the scratch has to hold
 // whichever is larger and never the product of the two bounds.
+template <typename Config>
+int forward_budget(const Config& cfg) {
+    return std::max({1, cfg.max_batch_size, cfg.effective_max_forward_seq_len()});
+}
+
+// Activation rows one forward can carry. Every forward the engine issues is either a decode of
+// batch_size rows with one token each or a prefill chunk of one row, so the scratch has to hold
+// whichever is larger and never the product of the two bounds.
 
 // One policy, one dispatch: a swappable slot region when the backend owns one, otherwise the
 // fixed adapter the layer uploaded at load. The slot path launches even for base, because a
@@ -2877,7 +2885,7 @@ struct SharedLayerExecutionContext::Impl {
               cfg.tp_rank,
               tp_size)),
           local_inter_dim(moe_topo.routed_inter),
-          max_m(cfg.max_batch_size * cfg.effective_max_forward_seq_len()),
+          max_m(forward_budget(cfg)),
           bf16_gemm(std::make_shared<cuda::CublasBf16Gemm>(cfg.device_id, kBf16GemmWorkspaceBytes)),
           cpu_moe_workspace(cfg.shared_cpu_moe_workspace
                                 ? cfg.shared_cpu_moe_workspace
@@ -3111,7 +3119,7 @@ struct Qwen38FlashNextLayer0::Impl {
               cfg.num_experts_per_tok,
               cfg.hidden_size,
               moe_topo.routed_inter,
-              cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
+              forward_budget(cfg),
               weight_pool,
               scratch_pool,
               shared_ctx ? shared_ctx->impl->cpu_moe_workspace : cfg.shared_cpu_moe_workspace,
@@ -3976,7 +3984,7 @@ struct Qwen38FlashNextFullAttentionLayer::Impl {
               cfg.num_experts_per_tok,
               cfg.hidden_size,
               moe_topo.routed_inter,
-              cfg.max_batch_size * cfg.effective_max_forward_seq_len(),
+              forward_budget(cfg),
               weight_pool,
               scratch_pool,
               shared_ctx ? shared_ctx->impl->cpu_moe_workspace : cfg.shared_cpu_moe_workspace,
@@ -5554,11 +5562,9 @@ struct Qwen38FlashNextMultiLayer::Impl {
           shared_gemm(shared_ctx ? shared_ctx->impl->bf16_gemm
                                  : std::make_shared<cuda::CublasBf16Gemm>(cfg.device_id, 0ull)) {
         if (cfg.num_layers > 1 && shared_ctx == nullptr) {
-            const std::size_t buf =
-                static_cast<std::size_t>(cfg.max_batch_size) *
-                static_cast<std::size_t>(cfg.effective_max_forward_seq_len()) *
-                static_cast<std::size_t>(cfg.hc_count) *
-                static_cast<std::size_t>(cfg.hidden_size) * sizeof(std::uint16_t);
+            const std::size_t buf = static_cast<std::size_t>(forward_budget(cfg)) *
+                                    static_cast<std::size_t>(cfg.hc_count) *
+                                    static_cast<std::size_t>(cfg.hidden_size) * sizeof(std::uint16_t);
             inter_layer_pool.emplace(cfg.device_id, std::vector<std::size_t>{buf, buf});
         }
         layers.reserve(static_cast<std::size_t>(cfg.num_layers));
@@ -5706,8 +5712,7 @@ void Qwen38FlashNextMultiLayer::load() {
         }
     }
     if (config_.num_layers > 1 && !impl_->shared_ctx && !impl_->ping) {
-        const std::int64_t max_m =
-            static_cast<std::int64_t>(config_.max_batch_size) * config_.effective_max_forward_seq_len();
+        const std::int64_t max_m = static_cast<std::int64_t>(forward_budget(config_));
         const std::int64_t hc_dim = static_cast<std::int64_t>(config_.hc_count) * config_.hidden_size;
         impl_->ping = cuda::DeviceTensor::allocate(
             *impl_->inter_layer_pool, safetensors::DType::BF16, {max_m, hc_dim});
@@ -5764,6 +5769,13 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
     if (batch_size <= 0 || batch_size > config_.max_batch_size ||
         seq_len <= 0 || seq_len > config_.effective_max_forward_seq_len()) {
         throw std::invalid_argument("Qwen38FlashNextMultiLayer::forward: batch_size or seq_len exceeds bounds");
+    }
+    // Scratch is provisioned for max_batch_size and max_forward_seq_len separately, not for their
+    // product, because every forward is either a decode of n rows or a prefill chunk of one row.
+    // A caller that wanted both at once would overrun the activation buffers.
+    if (batch_size * seq_len > forward_budget(config_)) {
+        throw std::invalid_argument(
+            "Qwen38FlashNextMultiLayer::forward: batch_size * seq_len exceeds the forward budget");
     }
     if (batch_size > state.batch_size || state.layers.size() != impl_->layers.size()) {
         throw std::invalid_argument("Qwen38FlashNextMultiLayer::forward: MultiLayerState mismatch");
