@@ -123,6 +123,11 @@ struct Qwen4PageMemory {
 // the pool's. Mapped pages are untouched, so calling this under a live batch costs the batch
 // nothing. A qualification control; nothing in the engine calls it.
 [[nodiscard]] std::size_t qwen4_release_idle_pages(IServingBackend& backend);
+// Tokens the single-row prefill lane is holding. Every admission goes through that lane and copies
+// its prompt into a batch row, so between admissions it must read zero: a prompt that failed to
+// become a row has to leave nothing of itself in front of the next sequence's prompt. A
+// qualification accessor; nothing in the engine calls it.
+[[nodiscard]] int qwen4_prefill_lane_tokens(const IServingBackend& backend);
 [[nodiscard]] std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend,
                                                                        int step, int row);
 [[nodiscard]] int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend);
