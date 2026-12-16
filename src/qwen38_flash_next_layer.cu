@@ -17,6 +17,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -29,6 +30,10 @@
 
 namespace homeengine::runtime {
 namespace {
+
+// Activation rows one forward can carry. Every forward the engine issues is either a decode of
+// batch_size rows with one token each or a prefill chunk of one row, so the scratch has to hold
+// whichever is larger and never the product of the two bounds.
 
 // One policy, one dispatch: a swappable slot region when the backend owns one, otherwise the
 // fixed adapter the layer uploaded at load. The slot path launches even for base, because a
@@ -3316,23 +3321,45 @@ std::vector<std::size_t> build_scratch_pool_capacities(const Layer0Config& cfg) 
     return caps;
 }
 
+// Rows each state slot is provisioned for. A caller that creates a state narrower than the
+// batch — the multi-sequence prefill lane holds one row — lists the real widths, so the pool
+// stops reserving a full batch for a slot that never holds one. Without a list every slot gets
+// max_batch_size rows, which is what a caller that only creates full-width states expects.
+template <typename Config>
+std::vector<int> state_slot_rows(const Config& cfg) {
+    if (!cfg.state_slot_batch_sizes.empty()) {
+        if (static_cast<int>(cfg.state_slot_batch_sizes.size()) != cfg.max_state_slots) {
+            throw std::invalid_argument(
+                "state_slot_batch_sizes must carry one entry per state slot");
+        }
+        for (const int rows : cfg.state_slot_batch_sizes) {
+            if (rows <= 0 || rows > cfg.max_batch_size) {
+                throw std::invalid_argument(
+                    "state_slot_batch_sizes entries must be within [1, max_batch_size]");
+            }
+        }
+        return cfg.state_slot_batch_sizes;
+    }
+    return std::vector<int>(static_cast<std::size_t>(std::max(1, cfg.max_state_slots)),
+                            std::max(1, cfg.max_batch_size));
+}
+
 std::vector<std::size_t> build_state_pool_capacities(const Layer0Config& cfg) {
     const int tp_size = std::max(1, cfg.tp_size);
-    const std::size_t B = static_cast<std::size_t>(cfg.max_batch_size);
     const std::size_t local_k_heads = static_cast<std::size_t>(cfg.linear_num_key_heads / tp_size);
     const std::size_t local_v_heads = static_cast<std::size_t>(cfg.linear_num_value_heads / tp_size);
     const std::size_t key_dim = local_k_heads * cfg.linear_key_head_dim;
     const std::size_t value_dim = local_v_heads * cfg.linear_value_head_dim;
     const std::size_t conv_dim = 2 * key_dim + value_dim;
-    const std::size_t conv_bytes = B * conv_dim * static_cast<std::size_t>(cfg.linear_conv_kernel_dim) * sizeof(std::uint16_t);
-    const std::size_t rec_bytes = B * local_v_heads *
-                                  static_cast<std::size_t>(cfg.linear_key_head_dim) *
-                                  static_cast<std::size_t>(cfg.linear_value_head_dim) * sizeof(float);
+    const auto slot_rows = state_slot_rows(cfg);
     std::vector<std::size_t> caps;
-    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) * 2);
-    for (int i = 0; i < cfg.max_state_slots; ++i) {
-        caps.push_back(conv_bytes);
-        caps.push_back(rec_bytes);
+    caps.reserve(slot_rows.size() * 2);
+    for (const int rows : slot_rows) {
+        const std::size_t B = static_cast<std::size_t>(rows);
+        caps.push_back(B * conv_dim * static_cast<std::size_t>(cfg.linear_conv_kernel_dim) *
+                       sizeof(std::uint16_t));
+        caps.push_back(B * local_v_heads * static_cast<std::size_t>(cfg.linear_key_head_dim) *
+                       static_cast<std::size_t>(cfg.linear_value_head_dim) * sizeof(float));
     }
     return caps;
 }
@@ -4155,35 +4182,36 @@ std::vector<std::size_t> build_full_attn_scratch_pool_capacities(const FullAtten
 
 std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttentionConfig& cfg) {
     const int tp_size = std::max(1, cfg.tp_size);
-    const std::size_t B = static_cast<std::size_t>(cfg.max_batch_size);
     const std::size_t S = static_cast<std::size_t>(cfg.max_seq_len);
     const std::size_t max_blocks = std::max<std::size_t>(1, S / static_cast<std::size_t>(cfg.attn.indexer_block_size));
-    const std::size_t kv_bytes = B * S * static_cast<std::size_t>(cfg.attn.num_key_value_heads / tp_size) *
-                                 static_cast<std::size_t>(cfg.attn.head_dim) * sizeof(std::uint16_t);
-    const std::size_t idx_k_bytes = B * S * static_cast<std::size_t>(cfg.attn.indexer_head_dim) * sizeof(std::uint16_t);
-    const std::size_t idx_blk_bytes = B * max_blocks * static_cast<std::size_t>(cfg.attn.indexer_head_dim) *
-                                      sizeof(std::uint16_t);
-    const std::size_t pos_bytes = B * S * static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t);
-    const std::size_t mask_bytes = B * S * sizeof(std::uint8_t);
-    // K8V8 opt-in state: INT8 K/V caches are half the BF16 size; the fp16 scale
-    // tensors are 4 (K) and 1 (V) values per token per KV head.
     const std::size_t local_kv_heads =
         static_cast<std::size_t>(cfg.attn.num_key_value_heads / tp_size);
-    const std::size_t kv_i8_bytes = B * S * local_kv_heads *
-                                     static_cast<std::size_t>(cfg.attn.head_dim) *
-                                     sizeof(std::uint8_t);
-    const std::size_t k8_scales_bytes = B * S * local_kv_heads * 4 * sizeof(std::uint16_t);
-    const std::size_t v8_scales_bytes = B * S * local_kv_heads * 1 * sizeof(std::uint16_t);
     const bool native_k8v8 = qsa_kv_k8v8_enabled();
     const bool k8v8 = native_k8v8 || qsa_k8v8_enabled();
-    const std::size_t prefix_bf16_bytes = B * kPrefixBf16Cap * local_kv_heads *
-                                          static_cast<std::size_t>(cfg.attn.head_dim) *
-                                          sizeof(std::uint16_t);
+    const int tensors_per_slot = (k8v8 ? 12 : 8) + (native_k8v8 ? 2 : 0);
 
+    const auto slot_rows = state_slot_rows(cfg);
     std::vector<std::size_t> caps;
-    caps.reserve(static_cast<std::size_t>(cfg.max_state_slots) *
-                  ((k8v8 ? 12 : 8) + (native_k8v8 ? 2 : 0)));
-    for (int i = 0; i < cfg.max_state_slots; ++i) {
+    caps.reserve(slot_rows.size() * static_cast<std::size_t>(tensors_per_slot));
+    for (const int rows : slot_rows) {
+        const std::size_t B = static_cast<std::size_t>(rows);
+        const std::size_t kv_bytes = B * S * local_kv_heads *
+                                     static_cast<std::size_t>(cfg.attn.head_dim) * sizeof(std::uint16_t);
+        const std::size_t idx_k_bytes = B * S * static_cast<std::size_t>(cfg.attn.indexer_head_dim) * sizeof(std::uint16_t);
+        const std::size_t idx_blk_bytes = B * max_blocks * static_cast<std::size_t>(cfg.attn.indexer_head_dim) *
+                                          sizeof(std::uint16_t);
+        const std::size_t pos_bytes = B * S * static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t);
+        const std::size_t mask_bytes = B * S * sizeof(std::uint8_t);
+        // K8V8 opt-in state: INT8 K/V caches are half the BF16 size; the fp16 scale
+        // tensors are 4 (K) and 1 (V) values per token per KV head.
+        const std::size_t kv_i8_bytes = B * S * local_kv_heads *
+                                         static_cast<std::size_t>(cfg.attn.head_dim) *
+                                         sizeof(std::uint8_t);
+        const std::size_t k8_scales_bytes = B * S * local_kv_heads * 4 * sizeof(std::uint16_t);
+        const std::size_t v8_scales_bytes = B * S * local_kv_heads * 1 * sizeof(std::uint16_t);
+        const std::size_t prefix_bf16_bytes = B * kPrefixBf16Cap * local_kv_heads *
+                                              static_cast<std::size_t>(cfg.attn.head_dim) *
+                                              sizeof(std::uint16_t);
         if (!native_k8v8) {
             caps.push_back(kv_bytes);
             caps.push_back(kv_bytes);
@@ -4301,6 +4329,7 @@ Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footpri
             c.max_seq_len = config.max_seq_len;
             c.max_forward_seq_len = config.effective_max_forward_seq_len();
             c.max_state_slots = config.max_state_slots;
+            c.state_slot_batch_sizes = config.state_slot_batch_sizes;
             c.tp_rank = config.tp_rank;
             c.tp_size = config.tp_size;
             c.layer_idx = layer;
@@ -4340,6 +4369,7 @@ Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footpri
             c.max_seq_len = config.max_seq_len;
             c.max_forward_seq_len = config.effective_max_forward_seq_len();
             c.max_state_slots = config.max_state_slots;
+            c.state_slot_batch_sizes = config.state_slot_batch_sizes;
             c.tp_rank = config.tp_rank;
             c.tp_size = config.tp_size;
             c.layer_idx = layer;
@@ -4416,6 +4446,7 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
             c.max_seq_len = config.max_seq_len;
             c.max_forward_seq_len = config.effective_max_forward_seq_len();
             c.max_state_slots = config.max_state_slots;
+            c.state_slot_batch_sizes = config.state_slot_batch_sizes;
             c.tp_rank = config.tp_rank;
             c.tp_size = config.tp_size;
             c.layer_idx = layer;
@@ -4449,6 +4480,7 @@ Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
             c.max_seq_len = config.max_seq_len;
             c.max_forward_seq_len = config.effective_max_forward_seq_len();
             c.max_state_slots = config.max_state_slots;
+            c.state_slot_batch_sizes = config.state_slot_batch_sizes;
             c.tp_rank = config.tp_rank;
             c.tp_size = config.tp_size;
             c.layer_idx = layer;
@@ -5567,6 +5599,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 lcfg.max_seq_len = cfg.max_seq_len;
                 lcfg.max_forward_seq_len = cfg.effective_max_forward_seq_len();
                 lcfg.max_state_slots = cfg.max_state_slots;
+                lcfg.state_slot_batch_sizes = cfg.state_slot_batch_sizes;
                 lcfg.tp_rank = cfg.tp_rank;
                 lcfg.tp_size = cfg.tp_size;
                 lcfg.layer_idx = l;
@@ -5606,6 +5639,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 acfg.max_seq_len = cfg.max_seq_len;
                 acfg.max_forward_seq_len = cfg.effective_max_forward_seq_len();
                 acfg.max_state_slots = cfg.max_state_slots;
+                acfg.state_slot_batch_sizes = cfg.state_slot_batch_sizes;
                 acfg.tp_rank = cfg.tp_rank;
                 acfg.tp_size = cfg.tp_size;
                 acfg.layer_idx = l;

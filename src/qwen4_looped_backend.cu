@@ -2135,6 +2135,16 @@ public:
             throw std::invalid_argument("qwen4_looped_backend: recurrent passes require an adapter");
         const int effective_passes = std::clamp(requested_passes, 1, loop.max_passes);
         base.max_state_slots = effective_passes * max_sessions;
+        // Widths of the states this backend actually creates, in creation order: each session
+        // set is the shared batch followed by the single-row prefill lane. Sizing every slot as
+        // a full batch reserved an entire extra batch of per-row QSA and GDN state that nothing
+        // ever occupies, which is the largest avoidable block at long context.
+        if (multi_sequence_) {
+            base.state_slot_batch_sizes.reserve(static_cast<std::size_t>(base.max_state_slots));
+            for (int slot = 0; slot < base.max_state_slots; ++slot) {
+                base.state_slot_batch_sizes.push_back(slot % 2 == 0 ? batch_rows : 1);
+            }
+        }
         base.tp_size = 2;
         base.policy = policy_registry_;
         base.hidden_size = info.hidden_size;

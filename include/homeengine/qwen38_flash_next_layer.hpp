@@ -96,6 +96,12 @@ struct Layer0Config {
     int max_seq_len = 32;
     int max_forward_seq_len = 0;  // 0 -> defaults to max_seq_len
     int max_state_slots = 2;
+    // Rows each state slot is provisioned for, one entry per slot. Empty means every slot
+    // gets max_batch_size rows, which is what a caller that only ever creates full-width
+    // states wants. A caller that creates a narrower state — the multi-sequence prefill
+    // lane holds a single row — lists the real width per slot so the pool stops reserving
+    // a full batch for it.
+    std::vector<int> state_slot_batch_sizes;
 
     // Reserved for upcoming TP=2 and multi-layer integration.
     int tp_rank = 0;
@@ -294,6 +300,8 @@ struct FullAttentionConfig {
     int max_seq_len = 2064;
     int max_forward_seq_len = 0;  // 0 -> defaults to max_seq_len
     int max_state_slots = 2;
+    // See Layer0Config::state_slot_batch_sizes.
+    std::vector<int> state_slot_batch_sizes;
 
     // Reserved for upcoming TP=2 and multi-layer integration.
     int tp_rank = 0;
@@ -399,6 +407,8 @@ struct MultiLayerConfig {
     int max_seq_len = 32;          // KV cache / valid mask capacity for QSA layers
     int max_forward_seq_len = 0;   // 0 -> defaults to max_seq_len; max tokens per forward call
     int max_state_slots = 2;
+    // See Layer0Config::state_slot_batch_sizes.
+    std::vector<int> state_slot_batch_sizes;
 
     int tp_rank = 0;
     int tp_size = 1;
