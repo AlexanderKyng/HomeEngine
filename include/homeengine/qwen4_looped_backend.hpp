@@ -116,6 +116,13 @@ struct Qwen4PageMemory {
     std::uint64_t chunks_denied = 0;
 };
 [[nodiscard]] std::array<Qwen4PageMemory, 2> qwen4_multi_sequence_memory(const IServingBackend& backend);
+// Hands the page pool's retained chunks back to the driver and returns the bytes released. The pool
+// keeps a retired row's pages so the next admission costs a page-table update instead of a physical
+// allocation, which is the right production behaviour and the wrong thing for a capacity
+// measurement: with the pool holding nothing, the frontier a run reports is the driver's and not
+// the pool's. Mapped pages are untouched, so calling this under a live batch costs the batch
+// nothing. A qualification control; nothing in the engine calls it.
+[[nodiscard]] std::size_t qwen4_release_idle_pages(IServingBackend& backend);
 [[nodiscard]] std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend,
                                                                        int step, int row);
 [[nodiscard]] int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend);

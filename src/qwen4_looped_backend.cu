@@ -2570,6 +2570,20 @@ public:
         return out;
     }
 
+    // Hands every idle chunk back to the driver. Mapped pages belong to a live reservation and are
+    // not touched.
+    std::size_t release_idle_pages() {
+        std::size_t released = 0;
+        for (int rank = 0; rank < 2; ++rank) {
+            cuda::DeviceGuard guard(cfg_.devices[static_cast<std::size_t>(rank)]);
+            auto& pool = cuda::DevicePagePool::for_device(cfg_.devices[static_cast<std::size_t>(rank)]);
+            const std::size_t before = pool.stats().idle_bytes;
+            pool.trim();
+            released += before - pool.stats().idle_bytes;
+        }
+        return released;
+    }
+
 private:
     static bool logits_dump_enabled() {
         static const bool enabled = [] {
@@ -2664,6 +2678,9 @@ private:
     std::vector<Qwen4Session*> ms_slots_;
     std::map<int, std::array<cudaGraphExec_t, 2>> ms_graphs_;
     std::set<int> ms_warmed_;  // widths that ran one eager step before being captured
+    // Widths whose capture could not be instantiated on this device. They stay on the eager path
+    // for the life of the backend rather than retrying a capture the device has already refused.
+    std::set<int> ms_eager_widths_;
     // How long a step leader waits for the rest of the active rows to submit a token.
     // Upper bound on how long a leader waits for a straggler to complete the batch. With
     // the wakeup on submission this is only paid when a sequence really is late, so the
@@ -3051,16 +3068,33 @@ private:
             }
             {
                 std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
-                const StepOutcome outcome = run_batched_decode_step(batch);
-                if (outcome.rows < static_cast<int>(batch.size())) {
-                    // Growth stopped at row `outcome.rows`: the device had no page for it. The
-                    // rows below it ran, the rows from it up did not, and a step may only cover a
-                    // contiguous prefix, so the rest go back as failed rather than reordered.
-                    for (std::size_t i = static_cast<std::size_t>(outcome.rows); i < batch.size(); ++i) {
-                        batch[i].session->denied = outcome.denial;
-                        batch[i].session->parked = true;
+                try {
+                    const StepOutcome outcome = run_batched_decode_step(batch);
+                    if (outcome.rows < static_cast<int>(batch.size())) {
+                        // Growth stopped at row `outcome.rows`: the device had no page for it. The
+                        // rows below it ran, the rows from it up did not, and a step may only cover
+                        // a contiguous prefix, so the rest go back as failed rather than reordered.
+                        for (std::size_t i = static_cast<std::size_t>(outcome.rows); i < batch.size();
+                             ++i) {
+                            batch[i].session->denied = outcome.denial;
+                            batch[i].session->parked = true;
+                        }
+                        ++ms_denials_;
                     }
-                    ++ms_denials_;
+                } catch (...) {
+                    // A step can also fail for a reason no row can be blamed for: a graph capture
+                    // whose workspace the device will not back, a kernel fault, a sampler that drew
+                    // nothing. Letting that out of the leader would leave the other rows of the
+                    // step -- and every row that submits afterwards, because `ms_stepping_` would
+                    // stay set -- waiting on a completion that is never signalled. The failure is
+                    // recorded on the rows this step took and on nothing else, and each of them
+                    // learns about it from its own call.
+                    const std::string reason = describe_failure();
+                    for (auto& row : batch) {
+                        row.session->denied = reason;
+                        row.session->parked = true;
+                    }
+                    ms_trace("batched step failed", static_cast<int>(batch.size()));
                 }
             }
             {
@@ -3182,23 +3216,46 @@ private:
             ms_warmed_.insert(n);
         } else {
             const bool captured_now = !captured;
-            ms_trace(captured_now ? "capturing width" : "replaying width", n);
-            auto graphs = decode_graph_for(n);
-            ms_trace("graph ready", n);
-            cuda_check(cudaSetDevice(cfg_.devices[1]), "multi decode launch rank1");
-            rank1_launcher_->launch_async(graphs[1], stream1);
-            cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode launch rank0");
-            cuda_check(cudaGraphLaunch(graphs[0], stream), "launch multi decode graph rank0");
-            ms_trace("graphs launched", n);
-            rank1_launcher_->wait();
-            ms_trace("rank1 launch returned", n);
-            ms_trace("rank0 stream drain begin", n);
-            cuda_check(cudaStreamSynchronize(stream), "drain multi decode rank0");
-            ms_trace("rank0 stream drain done", n);
-            cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode restore rank0");
-            // A replay never runs the layer's host code, so the per-row host cursors of the
-            // rows this step covered are advanced here instead.
-            if (!captured_now) executor_->advance_replayed_state(ms_batch_, 1, n);
+            std::array<cudaGraphExec_t, 2> graphs{nullptr, nullptr};
+            bool replay = captured;
+            if (captured_now && ms_eager_widths_.count(n) == 0) {
+                ms_trace("capturing width", n);
+                try {
+                    graphs = decode_graph_for(n);
+                    replay = true;
+                } catch (const std::exception& e) {
+                    // A graph is an optimisation, and instantiating one allocates an executable
+                    // graph per rank: a device that has just refused a page for this row has nothing
+                    // to give it. Failing to build one must not fail the sequences that asked for
+                    // the step, so the width runs eagerly for the rest of the run -- the same
+                    // arithmetic, one launch per kernel instead of one replay.
+                    ms_eager_widths_.insert(n);
+                    ms_trace("graph capture failed, width stays eager", n);
+                    std::printf("qwen4 multi-sequence: width %d runs eagerly (%s)\n", n, e.what());
+                    std::fflush(stdout);
+                }
+            }
+            if (replay) {
+                ms_trace("graph ready", n);
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "multi decode launch rank1");
+                rank1_launcher_->launch_async(graphs[1], stream1);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode launch rank0");
+                cuda_check(cudaGraphLaunch(graphs[0], stream), "launch multi decode graph rank0");
+                ms_trace("graphs launched", n);
+                rank1_launcher_->wait();
+                ms_trace("rank1 launch returned", n);
+                ms_trace("rank0 stream drain begin", n);
+                cuda_check(cudaStreamSynchronize(stream), "drain multi decode rank0");
+                ms_trace("rank0 stream drain done", n);
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode restore rank0");
+                // A replay never runs the layer's host code, so the per-row host cursors of the
+                // rows this step covered are advanced here instead. The eager path, and the capture
+                // itself, advance them from the host code they do run.
+                if (!captured_now) executor_->advance_replayed_state(ms_batch_, 1, n);
+            } else {
+                run_eager_batched_step(n, stream, stream1);
+                ms_trace("eager complete", n);
+            }
         }
 
         ms_trace("decode step readout", n);
@@ -3243,6 +3300,17 @@ private:
         static const bool disabled = std::getenv("HOMEENGINE_MONO_NO_GRAPH") != nullptr;
         return disabled;
     }
+    // What the step threw, as the message the rows of that step report.
+    static std::string describe_failure() {
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            return std::string("qwen4 multi-sequence: the step failed (") + e.what() + ")";
+        } catch (...) {
+            return std::string("qwen4 multi-sequence: the step failed (unknown reason)");
+        }
+    }
+
     static void ms_trace(const char* what, int n = -1) {
         if (!ms_debug()) return;
         std::fprintf(stderr, "[multiseq] %s (%d)\n", what, n);
@@ -4004,6 +4072,11 @@ int qwen4_session_context_limit(const IServingBackend::Session& session) {
 std::array<Qwen4PageMemory, 2> qwen4_multi_sequence_memory(const IServingBackend& backend) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
     return qwen4 == nullptr ? std::array<Qwen4PageMemory, 2>{} : qwen4->page_memory();
+}
+
+std::size_t qwen4_release_idle_pages(IServingBackend& backend) {
+    auto* qwen4 = as_qwen4(backend);
+    return qwen4 == nullptr ? 0 : qwen4->release_idle_pages();
 }
 
 std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend, int step,
