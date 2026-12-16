@@ -753,6 +753,107 @@ void test_split_matches_unsplit(TestContext& ctx) {
             "split path keeps row 0 identical at width 1 and width 3");
 }
 
+// A swap rewrites one device descriptor and nothing else, so the three properties it relies on
+// are worth pinning: the same descriptor must reproduce the by-value launch exactly, a rewrite
+// must change the result and a rewrite back must restore it, an empty descriptor must leave the
+// projection untouched, and the rank must travel with the descriptor rather than the launch.
+void test_slot_descriptor(TestContext& ctx) {
+    const int m = 3, k = 2048, n = 512, rank = 32, rank2 = 16;
+    std::vector<float> x(static_cast<std::size_t>(m) * k);
+    for (std::size_t i = 0; i < x.size(); ++i)
+        x[i] = sample(static_cast<int>(i / k), static_cast<int>(i % k), 0.6f);
+    auto factors = [](int r, int k_width, int n_width, int offset) {
+        std::pair<std::vector<float>, std::vector<float>> out;
+        out.first.resize(static_cast<std::size_t>(r) * k_width);
+        for (std::size_t i = 0; i < out.first.size(); ++i)
+            out.first[i] = sample(static_cast<int>(i % 89) + offset, static_cast<int>(i / 89), 0.03f);
+        out.second.resize(static_cast<std::size_t>(r) * n_width);
+        for (std::size_t i = 0; i < out.second.size(); ++i)
+            out.second[i] = sample(static_cast<int>(i) + offset, 29, 0.4f);
+        return out;
+    };
+    const auto first = factors(rank, k, n, 0);
+    const auto second = factors(rank2, k, n, 7);
+    std::vector<float> y0(static_cast<std::size_t>(m) * n);
+    for (std::size_t i = 0; i < y0.size(); ++i) y0[i] = sample(static_cast<int>(i), 31, 1.0f);
+
+    auto to_bf16 = [](const std::vector<float>& in) {
+        std::vector<std::uint16_t> out(in.size());
+        for (std::size_t i = 0; i < in.size(); ++i) out[i] = bf16(in[i]);
+        return out;
+    };
+    const auto xq = to_bf16(x);
+    const auto aq = to_bf16(first.first);
+    const auto btq = to_bf16(first.second);
+    const auto a2q = to_bf16(second.first);
+    const auto bt2q = to_bf16(second.second);
+    const auto yq = to_bf16(y0);
+
+    void* x_dev = ctx.upload(xq.data(), xq.size() * 2);
+    void* a_dev = ctx.upload(aq.data(), aq.size() * 2);
+    void* b_dev = ctx.upload(btq.data(), btq.size() * 2);
+    void* a2_dev = ctx.upload(a2q.data(), a2q.size() * 2);
+    void* b2_dev = ctx.upload(bt2q.data(), bt2q.size() * 2);
+    homeengine::lora::ProjectionSlot initial;
+    initial.a = a_dev;
+    initial.b_t = b_dev;
+    initial.rank = rank;
+    initial.scale = 1.0f;
+    void* slot_dev = ctx.upload(&initial, sizeof(initial));
+
+    float* scratch = nullptr;
+    cudaMalloc(&scratch, homeengine::lora::policy_scratch_floats() * sizeof(float));
+    ctx.adopt(scratch);
+
+    // The descriptor is read on the device, so writing it is an ordinary host-to-device copy:
+    // that is the whole mechanism a swap uses.
+    auto write_slot = [&](const homeengine::lora::ProjectionSlot& slot) {
+        read_back(ctx, &slot, slot_dev, sizeof(slot), false);
+    };
+    auto run_slot = [&]() {
+        void* y_dev = ctx.upload(yq.data(), yq.size() * 2);
+        homeengine::lora::launch_lora_delta_slot(x_dev, static_cast<const homeengine::lora::ProjectionSlot*>(slot_dev),
+                                                y_dev, m, n, k, false, scratch, ctx.stream());
+        cudaError_t error = cudaGetLastError();
+        if (error != cudaSuccess)
+            throw std::runtime_error(std::string("launch_lora_delta_slot: ") +
+                                     cudaGetErrorString(error));
+        std::vector<std::uint16_t> out(yq.size());
+        read_back(ctx, y_dev, out.data(), out.size() * 2, true);
+        return out;
+    };
+
+    const auto from_slot = run_slot();
+
+    void* y_dev = ctx.upload(yq.data(), yq.size() * 2);
+    homeengine::lora::launch_lora_delta(x_dev, a_dev, b_dev, y_dev, m, n, k, rank, 1.0f, false,
+                                        scratch, ctx.stream());
+    std::vector<std::uint16_t> from_values(yq.size());
+    read_back(ctx, y_dev, from_values.data(), from_values.size() * 2, true);
+    require(std::equal(from_slot.begin(), from_slot.end(), from_values.begin()),
+            "the descriptor launch reproduces the by-value launch byte for byte");
+
+    homeengine::lora::ProjectionSlot swapped;
+    swapped.a = a2_dev;
+    swapped.b_t = b2_dev;
+    swapped.rank = rank2;
+    swapped.scale = 1.0f;
+    write_slot(swapped);
+    const auto from_swap = run_slot();
+    require(!std::equal(from_slot.begin(), from_slot.end(), from_swap.begin()),
+            "a rewritten descriptor changes the delta, at a different rank and through the same launch");
+
+    write_slot(initial);
+    const auto restored = run_slot();
+    require(std::equal(from_slot.begin(), from_slot.end(), restored.begin()),
+            "rewriting the descriptor back restores the original bytes");
+
+    write_slot(homeengine::lora::ProjectionSlot{});
+    const auto empty = run_slot();
+    require(std::equal(yq.begin(), yq.end(), empty.begin()),
+            "an empty descriptor leaves the projection untouched, which is how base is served");
+}
+
 // The shipping adapter must load and plan against the real checkpoint geometry. Skipped when
 // the Harness Adapt export is not on this machine.
 void test_real_policy_adapter(const std::filesystem::path& adapter_dir) {
@@ -812,6 +913,7 @@ int main() {
         test_tensor_parallel_split(ctx);
         test_real_geometry(ctx);
         test_split_matches_unsplit(ctx);
+        test_slot_descriptor(ctx);
         const char* adapter_env = std::getenv("HOMEENGINE_POLICY_ADAPTER");
         test_real_policy_adapter(adapter_env != nullptr
                                      ? std::filesystem::path(adapter_env)
