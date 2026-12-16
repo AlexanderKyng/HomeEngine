@@ -110,11 +110,16 @@ public:
     // not. A `stream` of nullptr zeroes synchronously.
     int grow_row(int row, std::size_t bytes, cudaStream_t stream = nullptr);
 
-    // Unmaps `row` and returns its pages to the pool. The row then reads as mapped over
-    // [0, 0) bytes, which is what a row with no history should look like.
-    void release_row(int row);
+    // Unmaps `row` and returns its pages to the pool. The row then reads as mapped over [0, 0)
+    // bytes, which is what a row with no history should look like.
+    //
+    // Unmapping is a host-side driver call, so unlike a memset or a copy it cannot be ordered
+    // behind the stream: a `stream` that may still hold work touching this row is waited on
+    // first. Passing nullptr is a promise that nothing is in flight, which only a destructor or
+    // a never-used reservation can make.
+    void release_row(int row, cudaStream_t stream = nullptr);
 
-    void release_all();
+    void release_all(cudaStream_t stream = nullptr);
 
     [[nodiscard]] bool valid() const noexcept { return base_ != 0; }
     [[nodiscard]] int device() const noexcept { return device_; }

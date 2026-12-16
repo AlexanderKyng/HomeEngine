@@ -216,10 +216,10 @@ DeviceBufferPool::DeviceBufferPool(int device, const std::vector<std::size_t>& c
     if (device < 0 || device >= device_count) {
         throw std::invalid_argument("CUDA device ordinal is out of range");
     }
-    if (capacities.empty()) {
-        throw std::invalid_argument("a CUDA buffer pool requires at least one buffer");
-    }
-
+    // An empty pool reserves nothing and refuses every acquisition. That is the honest description
+    // of a state set whose families are all page-mapped: the pool still exists so the code that
+    // would have leased from it keeps one path, and an acquire that should not have happened fails
+    // with the message below instead of returning memory nobody backed.
     DeviceGuard guard(device);
     state_->blocks.reserve(capacities.size());
     for (const std::size_t capacity : capacities) {

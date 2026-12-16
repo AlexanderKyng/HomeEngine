@@ -5690,13 +5690,18 @@ void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream)
                                      &q.block_keys,    &q.valid_mask,   &q.d_past_len};
     for (auto* target : targets) {
         if (!*target) continue;
+        // A page-mapped family is skipped: its pages are released below and mapping them again
+        // zeroes them, so clearing them here would be a memset nothing reads, enqueued ahead of
+        // the unmap that has to wait for it.
+        if (q.paged.owns(*target)) continue;
         zero_tensor_row(target->data(), row_bytes_of(*target), row, stream, "reset qsa state row",
                         row_extent(q, *target, row));
     }
     // A row with no history has no bytes worth keeping, so its pages go back to the device pool
     // here. That is the reuse path: the next sequence admitted to this row takes the same chunks
-    // instead of asking the driver for new device memory.
-    q.release_row(row);
+    // instead of asking the driver for new device memory. The release waits on `stream` first,
+    // because the copy that retired this row and the memsets above are still addressed to it.
+    q.release_row(row, stream);
 }
 
 void grow_layer_state_for_step(LayerStateEntry& state, int tokens_per_row, int rows,

@@ -146,9 +146,11 @@ public:
     [[nodiscard]] std::size_t row_mapped_bytes(const cuda::DeviceTensor& tensor, int row) const;
 
     // Unmaps a row and hands its pages back to the device pool. The row reads as holding nothing
-    // afterwards, and the next sequence admitted to it takes the same chunks.
-    void release_row(int row);
-    void release_all();
+    // afterwards, and the next sequence admitted to it takes the same chunks. `stream` is waited
+    // on first: an unmap is a host-side driver call and a row is normally released while the
+    // work that retired it is still queued.
+    void release_row(int row, cudaStream_t stream = nullptr);
+    void release_all(cudaStream_t stream = nullptr);
 
     [[nodiscard]] std::size_t reserved_bytes() const noexcept;
     [[nodiscard]] std::size_t mapped_bytes() const noexcept;
@@ -264,8 +266,9 @@ struct QsaLayerState {
     // Materialises `row` up to `bytes` of a row. A no-op on an eager state.
     void grow_row_bytes(int row, std::size_t bytes, cudaStream_t stream);
 
-    // Unmaps `row`, returning its pages to the device pool.
-    void release_row(int row);
+    // Unmaps `row`, returning its pages to the device pool. `stream` is waited on first, for the
+    // reason QsaPagedArena::release_row gives.
+    void release_row(int row, cudaStream_t stream = nullptr);
 
     // Bytes this state holds in device memory right now: the pages its rows have mapped plus every
     // tensor that had to be allocated eagerly.

@@ -2150,15 +2150,15 @@ std::size_t QsaPagedArena::row_mapped_bytes(const cuda::DeviceTensor& tensor, in
     return 0;
 }
 
-void QsaPagedArena::release_row(int row) {
+void QsaPagedArena::release_row(int row, cudaStream_t stream) {
     for (auto& entry : entries_) {
-        entry.pages.release_row(row);
+        entry.pages.release_row(row, stream);
     }
 }
 
-void QsaPagedArena::release_all() {
+void QsaPagedArena::release_all(cudaStream_t stream) {
     for (auto& entry : entries_) {
-        entry.pages.release_all();
+        entry.pages.release_all(stream);
     }
 }
 
@@ -2226,6 +2226,13 @@ void QsaRopeTables::reset(cudaStream_t stream) {
         throw std::logic_error("QsaRopeTables::reset called on unallocated tables");
     }
     cuda::DeviceGuard guard(pos_cos.device());
+    if (paged.enabled()) {
+        // The tables are cleared by the same rule as a cache family: a page that is about to be
+        // unmapped does not need zeroing, and mapping it again zeroes it.
+        paged.release_all(stream);
+        written_ = false;
+        return;
+    }
     for (auto* table : {&pos_cos, &pos_sin}) {
         // A paged table is only backed where a row has got to, and touching the rest faults
         // rather than zeroing. Resetting a row's table from outside its cursor is the caller's
@@ -2339,8 +2346,12 @@ void QsaLayerState::reset(cudaStream_t stream) {
     }
     cuda::DeviceGuard guard(indexer_k_cache.device());
     auto zero_buf = [&](cuda::DeviceTensor& t, const char* name) {
-        // A page-mapped tensor is only backed where its rows have got to. Zeroing past that is not
-        // a no-op, it faults, so the extent comes from the mapping rather than from the shape.
+        // A page-mapped family is not cleared here: its pages are about to go back to the pool,
+        // and whatever maps them next zeroes them on the way in. Clearing a page nobody will read
+        // is work with no result, and the memset would have to complete before the unmap.
+        if (paged.owns(t)) return;
+        // An eager tensor is reused in place and is only backed where it was allocated, so the
+        // extent still comes from the mapping rather than from the shape.
         const std::size_t row_bytes = t.byte_size() / static_cast<std::size_t>(t.shape()[0]);
         for (int row = 0; row < batch_size; ++row) {
             const std::size_t bytes = row_mapped_bytes(t, row);
@@ -2355,8 +2366,9 @@ void QsaLayerState::reset(cudaStream_t stream) {
         }
     };
     // A reset is a state set going back to no history at all, so the pages a row holds go back to
-    // the pool here rather than at the next admit: that is the reuse path.
-    paged.release_all();
+    // the pool here rather than at the next admit: that is the reuse path. This waits on the
+    // stream, because the work queued against these rows may still be reading them.
+    paged.release_all(stream);
     if (k_cache) zero_buf(k_cache, "reset qsa k_cache");
     if (v_cache) zero_buf(v_cache, "reset qsa v_cache");
     zero_buf(indexer_k_cache, "reset qsa indexer_k_cache");
@@ -2432,8 +2444,8 @@ std::size_t QsaLayerState::row_mapped_bytes(const cuda::DeviceTensor& tensor, in
     return tensor.byte_size() / static_cast<std::size_t>(shape[0]);
 }
 
-void QsaLayerState::release_row(int row) {
-    if (paged.enabled()) paged.release_row(row);
+void QsaLayerState::release_row(int row, cudaStream_t stream) {
+    if (paged.enabled()) paged.release_row(row, stream);
 }
 
 std::size_t QsaLayerState::resident_bytes() const noexcept {

@@ -239,7 +239,7 @@ int PageMappedRows::grow_row(int row, std::size_t bytes, cudaStream_t stream) {
     return static_cast<int>(wanted - have);
 }
 
-void PageMappedRows::release_row(int row) {
+void PageMappedRows::release_row(int row, cudaStream_t stream) {
     if (base_ == 0) return;
     if (row < 0 || row >= rows_) {
         throw std::out_of_range("PageMappedRows::release_row: row out of range");
@@ -248,6 +248,18 @@ void PageMappedRows::release_row(int row) {
     const std::size_t mapped = row_pages_[row_index];
     if (mapped == 0) return;
     const std::size_t granularity = granularity_;
+
+    // Whatever the caller queued against this row -- the copy that retired it, the memset that
+    // cleared it -- is still addressed to these pages, and an unmap is not stream-ordered.
+    if (stream != nullptr) {
+        DeviceGuard guard(device_);
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        cuda_check(cudaStreamIsCapturing(stream, &capture), "release_row capture status");
+        if (capture != cudaStreamCaptureStatusNone) {
+            throw std::logic_error("cannot release mapped rows from a capturing stream");
+        }
+        cuda_check(cudaStreamSynchronize(stream), "release_row drain");
+    }
 
     DeviceGuard guard(device_);
     auto& pool = DevicePagePool::for_device(device_);
@@ -260,10 +272,10 @@ void PageMappedRows::release_row(int row) {
     row_pages_[row_index] = 0;
 }
 
-void PageMappedRows::release_all() {
+void PageMappedRows::release_all(cudaStream_t stream) {
     if (base_ == 0) return;
     for (int row = 0; row < rows_; ++row) {
-        release_row(row);
+        release_row(row, stream);
     }
 }
 
