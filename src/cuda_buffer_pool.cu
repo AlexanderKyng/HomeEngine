@@ -3,6 +3,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <iterator>
 #include <mutex>
@@ -245,6 +248,17 @@ DeviceBufferPool::DeviceBufferPool(int device, const std::vector<std::size_t>& c
         }
         state_->blocks.push_back({pointer, capacity, false, false, {}});
         state_->total_bytes += capacity;
+    }
+    // Attribution aid only: a residency claim has to say which pool holds the bytes, and the
+    // run under study builds one pool per layer. Off unless asked for.
+    static const bool trace = std::getenv("HOMEENGINE_POOL_TRACE") != nullptr;
+    if (trace) {
+        static std::atomic<std::size_t> sequence{0};
+        std::size_t largest = 0;
+        for (const auto& block : state_->blocks) largest = std::max(largest, block.capacity);
+        std::fprintf(stderr, "POOL seq=%zu device=%d buffers=%zu bytes=%zu largest=%zu\n",
+                     sequence.fetch_add(1), device, state_->blocks.size(), state_->total_bytes,
+                     largest);
     }
 }
 
