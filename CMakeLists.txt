@@ -270,6 +270,7 @@ add_library(homeengine_runtime STATIC
     src/lora_adapter.cpp
     src/lora_apply.cu
     src/lora_forward.cu
+    src/lora_policy.cu
     src/mock_backend.cpp
     src/chat_worker.cpp
     src/gpu_readout_sampler.cu

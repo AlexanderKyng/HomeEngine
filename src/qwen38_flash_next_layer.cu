@@ -30,6 +30,19 @@
 namespace homeengine::runtime {
 namespace {
 
+// One policy, one dispatch: a swappable slot region when the backend owns one, otherwise the
+// fixed adapter the layer uploaded at load. The slot path launches even for base, because a
+// captured graph must contain the same launches whichever policy replays through it.
+void apply_lora_delta(const lora::PolicyBinding& binding, const lora::DeviceAttentionLora& adapter,
+                      lora::AttentionProjection projection, const void* x, void* y, int m,
+                      bool y_is_f32, cudaStream_t stream) {
+    if (binding.active()) {
+        lora::apply_policy(binding, projection, x, y, m, y_is_f32, stream);
+        return;
+    }
+    if (adapter.enabled()) adapter.apply(projection, x, y, m, y_is_f32, stream);
+}
+
 bool qsa_prefill_tc_enabled() {
     const char* value = std::getenv("HOMEENGINE_QSA_PREFILL_TC");
     return !(value && value[0] == '0' && value[1] == '\0');
@@ -4966,14 +4979,12 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     // The adapter rides on top of whatever the quantised projection produced. q/k/v are
     // column-parallel, so each rank's delta covers exactly the output columns it computed
     // and needs no communication.
-    if (impl_->lora.enabled()) {
-        impl_->lora.apply(lora::AttentionProjection::Q, hc_s.branch_in.data(),
-                          qs.q_proj_out.data(), m, native_k8v8, stream);
-        impl_->lora.apply(lora::AttentionProjection::K, hc_s.branch_in.data(),
-                          qs.k_proj_out.data(), m, native_k8v8, stream);
-        impl_->lora.apply(lora::AttentionProjection::V, hc_s.branch_in.data(),
-                          qs.v_proj_out.data(), m, native_k8v8, stream);
-    }
+    apply_lora_delta(config_.policy, impl_->lora, lora::AttentionProjection::Q, hc_s.branch_in.data(),
+                     qs.q_proj_out.data(), m, native_k8v8, stream);
+    apply_lora_delta(config_.policy, impl_->lora, lora::AttentionProjection::K, hc_s.branch_in.data(),
+                     qs.k_proj_out.data(), m, native_k8v8, stream);
+    apply_lora_delta(config_.policy, impl_->lora, lora::AttentionProjection::V, hc_s.branch_in.data(),
+                     qs.v_proj_out.data(), m, native_k8v8, stream);
     run_linear_weight(impl_->idx_qk_proj, hc_s.branch_in, qs.idx_qk_out, m, lin_scratch, stream);
 
     // 4. QSA Indexer: prep normed+RoPE'd idx_q, cache unrotated idx_k, pool 4-token blocks, select Top-512.
@@ -5245,10 +5256,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     // partial. Adding it here, before the all-reduce below, lets the collective that already
     // reduces o_proj reduce the delta with it -- sum_t (h_t @ B^T) == (sum_t h_t) @ B^T -- so
     // the adapter introduces no extra communication and no second rounding of the sum.
-    if (impl_->lora.enabled()) {
-        impl_->lora.apply(lora::AttentionProjection::O, qs.attn_out.data(), hc_s.branch_out.data(),
-                          m, false, stream);
-    }
+    apply_lora_delta(config_.policy, impl_->lora, lora::AttentionProjection::O, qs.attn_out.data(),
+                     hc_s.branch_out.data(), m, false, stream);
     const bool fuse_qsa_inject = (tp_size > 1 && (m <= 4 || m > 16));
     if (tp_size > 1) {
         if (fuse_qsa_inject) {
@@ -5587,6 +5596,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 acfg.shared_exec_ctx = cfg.shared_exec_ctx;
                 acfg.nvlink_all_reduce = cfg.nvlink_all_reduce;
                 acfg.lora = cfg.lora;
+                if (cfg.policy) acfg.policy = cfg.policy->binding(l, cfg.tp_rank);
                 acfg.precision_mode = cfg.precision_mode;
                 acfg.enable_exl3_w8a8_qsa_dense = cfg.enable_exl3_w8a8_dense;
                 acfg.cpu_exl3_experts = std::move(cpu_files);

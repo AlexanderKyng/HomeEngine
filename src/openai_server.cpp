@@ -576,9 +576,69 @@ struct OpenaiServer::Impl {
         }
         if (req.method == "POST" && req.path == "/v1/chat/completions")
             return handle_chat_completions(req, nullptr);
+        if (req.path.rfind("/lora/", 0) == 0) return handle_lora(req);
         if (req.method == "GET" || req.method == "HEAD")
             return json_error(404, "not found: " + req.path, "not_found_error");
         return json_error(405, "method not allowed", "method_not_allowed_error");
+    }
+
+    // Runtime policy swap: load an adapter, install it, replace it, unload it, without
+    // rebuilding a layer or restarting the server. Only a backend that exposes a control plane
+    // answers here, so a deployment started without a policy set keeps the 404 it always had.
+    std::map<std::string, json::Value> lora_fields(const IPolicyControl& control) {
+        const IPolicyControl::Status status = control.status();
+        std::vector<json::Value> resident;
+        resident.reserve(status.resident.size());
+        for (const std::string& identity : status.resident)
+            resident.push_back(json::Value::string(identity));
+        std::map<std::string, json::Value> out;
+        out["active"] = json::Value::string(status.active);
+        out["active_name"] = json::Value::string(status.active_name);
+        out["generation"] = json::Value::integer(static_cast<long long>(status.generation));
+        out["resident"] = json::Value::array(std::move(resident));
+        out["pending"] = json::Value::string(status.pending);
+        out["rollouts_in_flight"] = json::Value::integer(status.rollouts_in_flight);
+        out["device_bytes"] = json::Value::integer(static_cast<long long>(status.device_bytes));
+        return out;
+    }
+
+    HttpResponse handle_lora(const HttpRequest& req) {
+        IPolicyControl* control = cfg.backend->policy_control();
+        if (control == nullptr) return json_error(404, "not found: " + req.path, "not_found_error");
+
+        HttpResponse response;
+        if (req.method == "GET" && req.path == "/lora/status") {
+            response.body = json::Value::object(lora_fields(*control)).dump();
+            return response;
+        }
+        if (req.method != "POST")
+            return json_error(405, "method not allowed", "method_not_allowed_error");
+
+        json::Value body = json::Value::object({});
+        if (!req.body.empty()) body = json::Value::parse(req.body);
+        if (!body.is_object()) throw std::runtime_error("request body must be a JSON object");
+
+        std::map<std::string, json::Value> out = lora_fields(*control);
+        if (req.path == "/lora/load") {
+            const bool activate = body.get_bool("activate", true);
+            std::string reason;
+            const std::string identity =
+                control->load(body.get_string("path", ""), activate, reason);
+            out["identity"] = json::Value::string(identity);
+            out["activated"] = json::Value::boolean(activate && reason.empty());
+            out["reason"] = json::Value::string(reason);
+        } else if (req.path == "/lora/activate") {
+            std::string reason;
+            const bool installed = control->activate(body.get_string("identity", ""), reason);
+            out["activated"] = json::Value::boolean(installed);
+            out["reason"] = json::Value::string(reason);
+        } else if (req.path == "/lora/unload") {
+            control->unload(body.get_string("identity", ""));
+        } else {
+            return json_error(404, "not found: " + req.path, "not_found_error");
+        }
+        response.body = json::Value::object(std::move(out)).dump();
+        return response;
     }
 
     HttpResponse handle_chat_completions(const HttpRequest& req,

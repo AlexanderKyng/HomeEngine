@@ -70,6 +70,8 @@ void print_usage(std::ostream& out) {
         << "      (8=H, 6=O, 4=M, 5=E -> HOME). Override with --port N.\n"
         << "      --backend qwen4: --checkpoint EXL3_DIR --tokenizer DIR [--adapter A.safetensors]\n"
         << "                       [--lora PEFT_DIR]  apply a PEFT LoRA to the self-attention projections\n"
+        << "                       [--lora-swap]      start a swappable policy set on base, ready for /lora/*\n"
+        << "                       [--lora-resident N] adapters held in VRAM at once (default 2)\n"
         << "      --loop-passes T (defaults to T=1 without an adapter; recurrent passes require one)\n"
         << "      --loop-cd-omega W (override LoopCD omega, e.g. 0.15; default from adapter JSON)\n"
         << "      --ple / --no-ple (enable/disable INT8 PLE/Engram layer; default enabled)\n"
@@ -1599,6 +1601,8 @@ int run_serve(int argc, char** argv) {
         else if (arg == "--checkpoint") checkpoint = next();
         else if (arg == "--adapter") adapter = next();
         else if (arg == "--lora") lora = next();
+        else if (arg == "--lora-swap") q4.lora_hot_swap = true;
+        else if (arg == "--lora-resident") q4.lora_resident = parse_int(next(), "--lora-resident");
         else if (arg == "--adapter-json") adapter_json = next();
         else if (arg == "--tokenizer") tokenizer = next();
         else if (arg == "--loop-passes") q4.loop_passes = parse_int(next(), "--loop-passes");
@@ -1634,6 +1638,11 @@ int run_serve(int argc, char** argv) {
             throw std::invalid_argument("serve --backend qwen4 --adapter-json requires --adapter");
         q4.checkpoint_dir = checkpoint;
         q4.lora_dir = lora;
+        // A startup adapter is itself a swappable policy: the same descriptor path serves it,
+        // so a server asked for an adapter can replace it without a restart.
+        if (!lora.empty()) q4.lora_hot_swap = true;
+        if (q4.lora_resident < 1 || q4.lora_resident > 2)
+            throw std::invalid_argument("--lora-resident must be 1 or 2");
         q4.adapter_path = adapter;
         q4.adapter_json = adapter_json;
         q4.tokenizer_dir = tokenizer;

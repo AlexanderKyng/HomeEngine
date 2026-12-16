@@ -41,6 +41,37 @@ struct SamplingParams {
 };
 
 // Backend interface implemented by the model (looped Qwen4 TP2 backend, mock, ...).
+// Optional control plane for swapping policy adapters while the server runs.
+//
+// A backend that can do it returns a non-null interface from IServingBackend::policy_control();
+// the server then exposes /lora/status, /lora/load, /lora/activate and /lora/unload. A backend
+// that cannot leaves it null and those paths keep answering 404, so a deployment that never
+// mentions a policy exposes nothing new. Every method may throw; the server turns a thrown
+// std::exception into a 400 with its message.
+class IPolicyControl {
+public:
+    struct Status {
+        std::string active;       // identity of the installed policy, empty when serving base
+        std::string active_name;  // adapter name, for operator-facing output
+        std::uint64_t generation = 0;       // bumped on every install
+        std::vector<std::string> resident;  // identities held in device memory
+        std::string pending;                // identity parked until the batch drains
+        int rollouts_in_flight = 0;
+        std::size_t device_bytes = 0;
+    };
+
+    virtual ~IPolicyControl() = default;
+
+    [[nodiscard]] virtual Status status() const = 0;
+    // Loads a PEFT directory and returns the identity now resident. With `activate_now` the
+    // policy is also installed; `reason` explains a parked activation.
+    virtual std::string load(const std::string& directory, bool activate_now, std::string& reason) = 0;
+    // Installs a resident policy; an empty identity installs base.
+    virtual bool activate(const std::string& identity, std::string& reason) = 0;
+    // Frees a non-active policy's device memory. Unloading the active one installs base first.
+    virtual void unload(const std::string& identity) = 0;
+};
+
 class IServingBackend {
 public:
     struct Session {
@@ -71,6 +102,9 @@ public:
     };
 
     virtual ~IServingBackend() = default;
+
+    // Non-null only when the backend can swap policy adapters without a restart.
+    [[nodiscard]] virtual IPolicyControl* policy_control() { return nullptr; }
 
     [[nodiscard]] virtual std::string model_id() const = 0;
     [[nodiscard]] virtual std::string backend_name() const = 0;

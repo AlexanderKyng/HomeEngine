@@ -11,14 +11,107 @@ extern "C" cudaError_t CUDARTAPI cudaProfilerStart(void);
 extern "C" cudaError_t CUDARTAPI cudaProfilerStop(void);
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace homeengine;
+
+namespace {
+
+// The one teacher-forced decode this binary has always run: prefill, then `steps` tokens taken
+// from `forced` while the list lasts and from argmax after. Shared so the swap sequence below
+// measures the same trajectory the paired-logits comparison already qualified.
+struct Phase0Run {
+    std::vector<std::int32_t> generated;
+    // One row per step, kept so a caller can compare two runs without re-reading a dump.
+    std::vector<std::vector<float>> logits;
+    double millis = 0.0;
+    bool ok = true;
+};
+
+Phase0Run run_phase0(server::IServingBackend& backend,
+                     const std::vector<std::int32_t>& prompt,
+                     int steps,
+                     const std::vector<std::int32_t>& forced,
+                     const std::string& logits_path) {
+    Phase0Run run;
+    auto argmax = [](const std::vector<float>& logits) {
+        return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                        logits.begin());
+    };
+    std::ofstream file;
+    if (!logits_path.empty()) {
+        file.open(logits_path, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            std::fprintf(stderr, "failed to create logits output: %s\n", logits_path.c_str());
+            run.ok = false;
+            return run;
+        }
+    }
+    const auto started = std::chrono::steady_clock::now();
+    auto session = backend.create_session();
+    auto logits = backend.forward_last_logits(*session, prompt);
+    for (int step = 0; step < steps; ++step) {
+        if (file.is_open()) {
+            file.write(reinterpret_cast<const char*>(logits.data()),
+                       static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        }
+        run.logits.push_back(logits);
+        const std::int32_t token =
+            static_cast<std::size_t>(step) < forced.size() ? forced[step] : argmax(logits);
+        run.generated.push_back(token);
+        if (step + 1 < steps) logits = backend.forward_last_logits(*session, {token});
+    }
+    backend.destroy_session(*session);
+    run.millis = std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - started).count();
+    if (file.is_open()) {
+        file.flush();
+        if (!file) {
+            std::fprintf(stderr, "failed while flushing logits output\n");
+            run.ok = false;
+        }
+    }
+    return run;
+}
+
+struct DeviceMemory {
+    std::size_t used_mib = 0;
+};
+
+DeviceMemory device_memory(int device) {
+    int previous = 0;
+    cudaGetDevice(&previous);
+    DeviceMemory out;
+    if (cudaSetDevice(device) == cudaSuccess) {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
+            out.used_mib = (total_bytes - free_bytes) / (1024 * 1024);
+    }
+    cudaSetDevice(previous);
+    return out;
+}
+
+long resident_kib() {
+    std::ifstream statm("/proc/self/statm");
+    long pages = 0;
+    long resident = 0;
+    if (statm >> pages >> resident)
+        return resident * static_cast<long>(sysconf(_SC_PAGESIZE) / 1024);
+    return 0;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     int passes = argc > 1 ? std::atoi(argv[1]) : 1;
@@ -57,6 +150,9 @@ int main(int argc, char** argv) {
     if (const char* prefill_chunk = std::getenv("QSA_PHASE0_PREFILL_CHUNK"); prefill_chunk && *prefill_chunk)
         cfg.prefill_chunk = std::atoi(prefill_chunk);
 
+    // A swap sequence starts on base and loads adapters at runtime, so the registry has to
+    // exist before the first install and cannot come from a startup adapter directory.
+    if (std::getenv("QSA_SWAP_SEQUENCE") != nullptr) cfg.lora_hot_swap = true;
     auto backend = server::create_qwen4_looped_backend(cfg);
     const int vocab = backend->vocab_size();
 
@@ -141,6 +237,205 @@ int main(int argc, char** argv) {
                 forced_ids.push_back(std::stoi(item));
             }
         }
+    }
+
+    // Policy swap sequence: '|' separated entries, each "base" or an adapter directory. The
+    // model is loaded once and every transition re-runs the same forced decode, which is what
+    // makes this the Base -> A -> B -> A -> Base qualification rather than a series of
+    // restarts. Identical input rows must come back bit for bit, and different policies must
+    // not.
+    if (const char* sequence = std::getenv("QSA_SWAP_SEQUENCE"); sequence && *sequence) {
+        server::IPolicyControl* control = backend->policy_control();
+        if (control == nullptr) {
+            std::fprintf(stderr, "QSA_SWAP_SEQUENCE: backend exposes no policy control plane\n");
+            return 2;
+        }
+        std::vector<std::string> entries;
+        {
+            std::stringstream ss(sequence);
+            std::string item;
+            while (std::getline(ss, item, '|')) entries.push_back(item);
+        }
+        if (entries.empty()) {
+            std::fprintf(stderr, "QSA_SWAP_SEQUENCE: no entries\n");
+            return 2;
+        }
+        const std::string out_dir = std::getenv("QSA_SWAP_OUTPUT_DIR") ? std::getenv("QSA_SWAP_OUTPUT_DIR") : "";
+        if (!out_dir.empty()) std::filesystem::create_directories(out_dir);
+
+        struct Row {
+            std::string label;
+            std::string identity;
+            unsigned long long generation = 0;
+            double load_ms = 0.0;
+            double activate_ms = 0.0;
+            double decode_ms = 0.0;
+            Phase0Run run;
+        };
+        std::vector<Row> rows;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const std::string& entry = entries[i];
+            Row row;
+            {
+                const auto started = std::chrono::steady_clock::now();
+                std::string reason;
+                if (entry == "base") {
+                    row.label = "base";
+                    control->activate(std::string{}, reason);
+                } else {
+                    row.label = std::filesystem::path(entry).filename().string();
+                    row.identity = control->load(entry, false, reason);
+                    row.load_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - started).count();
+                    const auto activated = std::chrono::steady_clock::now();
+                    const bool installed = control->activate(row.identity, reason);
+                    row.activate_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - activated).count();
+                    if (!installed) {
+                        std::fprintf(stderr, "swap entry %zu (%s) was parked: %s\n", i,
+                                     entry.c_str(), reason.c_str());
+                        return 3;
+                    }
+                }
+                row.load_ms = row.load_ms;
+                if (row.label == "base")
+                    row.activate_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - started).count();
+                row.generation = control->status().generation;
+            }
+            const std::string dump =
+                out_dir.empty() ? std::string{}
+                                : (std::filesystem::path(out_dir) /
+                                   (std::to_string(i) + "_" + row.label + ".f32")).string();
+            row.run = run_phase0(*backend, prompt, steps, forced_ids, dump);
+            if (!row.run.ok) return 2;
+            row.decode_ms = row.run.millis;
+            const auto memory = device_memory(0);
+            std::printf(
+                "swap index=%zu label=%s identity=%s generation=%llu load_ms=%.3f "
+                "activate_ms=%.3f decode_ms=%.3f vram_mib=%zu rss_kib=%ld dump=%s\n",
+                i, row.label.c_str(), row.identity.c_str(), row.generation, row.load_ms,
+                row.activate_ms, row.decode_ms, memory.used_mib, resident_kib(), dump.c_str());
+            std::fflush(stdout);
+            rows.push_back(std::move(row));
+        }
+
+        auto compare = [](const Phase0Run& a, const Phase0Run& b) {
+            double worst = 0.0;
+            bool identical = a.logits.size() == b.logits.size();
+            for (std::size_t i = 0; identical && i < a.logits.size(); ++i) {
+                if (a.logits[i].size() != b.logits[i].size()) {
+                    identical = false;
+                    break;
+                }
+                for (std::size_t j = 0; j < a.logits[i].size(); ++j) {
+                    const double delta = std::fabs(static_cast<double>(a.logits[i][j]) -
+                                                  static_cast<double>(b.logits[i][j]));
+                    if (delta != 0.0) {
+                        identical = false;
+                        if (delta > worst) worst = delta;
+                    }
+                }
+            }
+            return std::pair<bool, double>(identical, worst);
+        };
+
+        bool pass = true;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            for (std::size_t j = i + 1; j < rows.size(); ++j) {
+                const auto [identical, worst] = compare(rows[i].run, rows[j].run);
+                const bool same_policy = rows[i].label == rows[j].label;
+                const char* verdict = same_policy ? (identical ? "IDENTICAL" : "DIFFERS")
+                                                  : (identical ? "IDENTICAL" : "differs");
+                std::printf("swap compare %s#%zu vs %s#%zu: %s maxabs=%.6g\n",
+                            rows[i].label.c_str(), i, rows[j].label.c_str(), j, verdict, worst);
+                if (same_policy && !identical) pass = false;
+                if (!same_policy && identical) pass = false;
+            }
+        }
+
+        // The atomicity guarantee, stated as a test: an activation requested while a rollout is
+        // in flight must be refused and parked, and must land by itself at the next admission
+        // rather than under the sequence that was already running.
+        if (std::getenv("QSA_SWAP_BARRIER") != nullptr) {
+            std::string target;
+            for (const std::string& entry : entries)
+                if (entry != "base") {
+                    target = entry;
+                    break;
+                }
+            if (!target.empty()) {
+                std::string reason;
+                const std::string identity = control->load(target, false, reason);
+                auto held = backend->create_session();
+                std::string parked_reason;
+                const bool installed_under_load = control->activate(identity, parked_reason);
+                const bool parked = control->status().pending == identity;
+                std::printf("swap barrier under load: activated=%d parked=%d pending=%s reason=%s\n",
+                            installed_under_load ? 1 : 0, parked ? 1 : 0,
+                            control->status().pending.c_str(), parked_reason.c_str());
+                backend->destroy_session(*held);
+                // The next admission is the drain point: the parked policy installs before the
+                // new sequence runs, so no sequence ever sees two of them.
+                auto next = backend->create_session();
+                const bool landed = control->status().active == identity;
+                std::printf("swap barrier after drain: active=%s landed=%d\n",
+                            control->status().active == identity ? "target" : "other",
+                            landed ? 1 : 0);
+                backend->destroy_session(*next);
+                if (installed_under_load || !parked || !landed) pass = false;
+            }
+        }
+
+        // Repeated load/unload: every iteration frees both adapters and re-uploads them, so a
+        // leak in the factor path shows up as growth against the previous iteration.
+        if (const char* churn_env = std::getenv("QSA_SWAP_CHURN"); churn_env && *churn_env) {
+            const int churn = std::atoi(churn_env);
+            std::vector<std::string> adapters;
+            for (const std::string& entry : entries)
+                if (entry != "base" &&
+                    std::find(adapters.begin(), adapters.end(), entry) == adapters.end())
+                    adapters.push_back(entry);
+            if (adapters.empty()) {
+                std::fprintf(stderr, "QSA_SWAP_CHURN: the sequence names no adapter\n");
+                return 2;
+            }
+            std::vector<std::size_t> vram;
+            std::vector<long> rss;
+            for (int cycle = 0; cycle < churn; ++cycle) {
+                std::string reason;
+                control->activate(std::string{}, reason);
+                for (std::string& directory : adapters) {
+                    // Unloading the resident copy forces the next load to allocate again.
+                    std::string identity = control->load(directory, false, reason);
+                    control->unload(identity);
+                }
+                for (const std::string& directory : adapters) {
+                    const std::string identity = control->load(directory, false, reason);
+                    (void)identity;
+                }
+                control->activate(control->load(adapters.front(), false, reason), reason);
+                const auto memory = device_memory(0);
+                vram.push_back(memory.used_mib);
+                rss.push_back(resident_kib());
+                std::printf("swap churn cycle=%d adapters=%zu vram_mib=%zu rss_kib=%ld\n", cycle,
+                            adapters.size(), memory.used_mib, resident_kib());
+                std::fflush(stdout);
+            }
+            std::size_t low = vram.front();
+            std::size_t high = vram.front();
+            for (std::size_t value : vram) {
+                low = std::min(low, value);
+                high = std::max(high, value);
+            }
+            const bool flat = (high - low) <= 8;
+            std::printf("swap churn verdict: %s spread=%zu MiB over %zu cycles\n",
+                        flat ? "FLAT" : "GROWING", high - low, vram.size());
+            if (!flat) pass = false;
+        }
+
+        std::printf("SWAP_CHECK: %s\n", pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
     }
 
     if (argc > 3 && std::string(argv[3]) == "phase0") {

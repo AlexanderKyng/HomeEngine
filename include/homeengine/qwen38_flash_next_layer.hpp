@@ -3,6 +3,7 @@
 #include "homeengine/cuda_buffer_pool.hpp"
 #include "homeengine/hybrid_moe.hpp"
 #include "homeengine/lora_forward.hpp"
+#include "homeengine/lora_policy.hpp"
 #include "homeengine/model_loader.hpp"
 #include "homeengine/nvlink_all_reduce.hpp"
 #include "homeengine/ops.hpp"
@@ -271,8 +272,13 @@ struct FullAttentionConfig {
     std::shared_ptr<SharedLayerExecutionContext> shared_exec_ctx;
     std::shared_ptr<cuda::NvlinkAllReduceBf16> nvlink_all_reduce;
     // Optional LoRA contribution on self_attn.{q,k,v,o}_proj. Shared, so a plan built once can
-    // be attached to every layer and to both tensor-parallel ranks.
+    // be attached to every layer and to both tensor-parallel ranks. Fixed for the lifetime of
+    // the layer: swapping the contribution without a rebuild is what `policy` is for.
     std::shared_ptr<const lora::AttentionPlan> lora;
+    // Swappable contribution. When `policy.active()`, the layer reads the four descriptors this
+    // layer owns and launches the delta unconditionally, so installing, replacing or clearing a
+    // policy leaves every captured launch graph untouched.
+    lora::PolicyBinding policy;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::OfficialBf16;
     // Signed-W8A8 path for direct QSA layer use; MultiLayerConfig enables it by default.
     // Requires EXL3 precision mode and can be disabled for reference comparisons.
@@ -376,6 +382,10 @@ struct MultiLayerConfig {
     // Optional LoRA contribution on self_attn.{q,k,v,o}_proj; null means the layer runs
     // exactly as it did before the adapter existed.
     std::shared_ptr<const lora::AttentionPlan> lora;
+    // When set, every full-attention layer takes its contribution from this registry's device
+    // descriptors instead of from the fixed plan above, which is what makes the policy
+    // swappable without a rebuild.
+    std::shared_ptr<lora::PolicyRegistry> policy;
     LayerPrecisionMode precision_mode = LayerPrecisionMode::Exl3;
     bool enable_exl3_w8a8_dense = true;
     std::size_t gpu_memory_limit_bytes = 0;  // 0 keeps the runtime's available-memory policy.

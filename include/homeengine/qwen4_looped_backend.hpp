@@ -29,9 +29,17 @@ struct Qwen4LoopedBackendConfig {
     std::filesystem::path tokenizer_dir;   // Qwen4 checkpoint (tokenizer-compat)
     // Optional PEFT LoRA directory (adapter_config.json + .safetensors). Applied to the four
     // self-attention projections of the full-attention layers, on top of the EXL3 W8A8
-    // projection the backbone already computes. Empty keeps the forward bit-identical to the
-    // run without an adapter.
+    // projection the backbone already computes. The adapter is installed as the startup
+    // policy of a swappable set, so it can be replaced at runtime without a restart.
     std::filesystem::path lora_dir;
+    // Start a swappable policy set with base installed, ready to receive adapters. Implied by
+    // a non-empty `lora_dir`. Without either, no policy set exists, the delta launch never
+    // enters a graph, and the forward is bit-identical to the run without an adapter.
+    bool lora_hot_swap = false;
+    // Adapters that can be held in device memory at once. A swap needs the outgoing and the
+    // incoming one, so two is the useful default; each costs about 9.5 MiB per rank for a
+    // rank-32 attention adapter.
+    int lora_resident = 2;
     std::string model_id;
     int loop_passes = 0;                   // 0 uses adapter default or vanilla T=1
     int max_context = 16384;               // server-side context cap (model: 1M); sizes QSA state pools

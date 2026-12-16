@@ -81,33 +81,23 @@ __device__ __forceinline__ float lora_store<float>(float value) {
     return value;
 }
 
-// The reduction splits k across kRankSplit blocks so a decode step's delta uses
-// kRankSplit * nsplit CTAs instead of one per row. Each block computes a partial rank
-// vector for its own k slice, with the same strided loop and the same butterfly as the
-// unsplit form, and the second phase sums those partials in a fixed slice order. Both
-// halves depend only on (k, n, rank) and the row's own data, so a row's bytes still do not
-// depend on how many rows are in flight -- which is what keeps a batched step and a mono
-// step identical.
-constexpr int kRankSplit = 16;
-// Rows per split launch. Large enough that a prefill chunk costs a handful of launches
-// rather than one per eight rows, small enough that the rank staging stays at 128 KiB per
-// layer instead of scaling with the prompt. The reduction tree does not depend on it.
-constexpr int kRowBlock = 64;
-
+// One row's delta: reduce x_row against A into h[rank], then spread h over B_t onto y_row.
+// Single-sourced so the by-value launch and the slot launch below cannot drift apart, which
+// is what lets the slot path be qualified as byte-identical to the one already validated.
 template <typename OutT>
-__global__ void lora_delta_kernel(const __nv_bfloat16* __restrict__ x,
-                                  const __nv_bfloat16* __restrict__ a,
-                                  const __nv_bfloat16* __restrict__ b_t,
-                                  const float* __restrict__ rank_partial,
-                                  OutT* __restrict__ y,
-                                  int row_begin,
-                                  int rows,
-                                  int k,
-                                  int n,
-                                  int rank,
-                                  int k_split,
-                                  float scale) {
-    extern __shared__ float h[];
+__device__ __forceinline__ void lora_row_delta(const __nv_bfloat16* __restrict__ x,
+                                               const __nv_bfloat16* __restrict__ a,
+                                               const __nv_bfloat16* __restrict__ b_t,
+                                               const float* __restrict__ rank_partial,
+                                               OutT* __restrict__ y,
+                                               float* h,
+                                               int row_begin,
+                                               int rows,
+                                               int k,
+                                               int n,
+                                               int rank,
+                                               int k_split,
+                                               float scale) {
     const int row = static_cast<int>(blockIdx.y);
     if (row >= rows) return;
     const int nsplit = static_cast<int>(gridDim.x);
@@ -153,16 +143,55 @@ __global__ void lora_delta_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+template <typename OutT>
+__global__ void lora_delta_kernel(const __nv_bfloat16* __restrict__ x,
+                                  const __nv_bfloat16* __restrict__ a,
+                                  const __nv_bfloat16* __restrict__ b_t,
+                                  const float* __restrict__ rank_partial,
+                                  OutT* __restrict__ y,
+                                  int row_begin,
+                                  int rows,
+                                  int k,
+                                  int n,
+                                  int rank,
+                                  int k_split,
+                                  float scale) {
+    extern __shared__ float h[];
+    lora_row_delta<OutT>(x, a, b_t, rank_partial, y, h, row_begin, rows, k, n, rank, k_split,
+                         scale);
+}
+
+// Same delta, factors read from the descriptor at block entry. The pointer is the only thing
+// the launch captures, so a policy change is a write into the record and the captured graph
+// replays unchanged. Shared staging is fixed at kSlotMaxRank floats for the same reason.
+template <typename OutT>
+__global__ void lora_delta_slot_kernel(const __nv_bfloat16* __restrict__ x,
+                                       const ProjectionSlot* __restrict__ slot,
+                                       const float* __restrict__ rank_partial,
+                                       OutT* __restrict__ y,
+                                       int row_begin,
+                                       int rows,
+                                       int k,
+                                       int n,
+                                       int k_split) {
+    extern __shared__ float h[];
+    const ProjectionSlot factors = *slot;
+    if (factors.b_t == nullptr || factors.rank <= 0) return;
+    lora_row_delta<OutT>(x, static_cast<const __nv_bfloat16*>(factors.a),
+                         static_cast<const __nv_bfloat16*>(factors.b_t), rank_partial, y, h,
+                         row_begin, rows, k, n, factors.rank, k_split, factors.scale);
+}
+
 // Partial rank vector for one k slice of one row: grid (k_split, rows), one warp per rank
 // column with a fixed butterfly, exactly the reduction the unsplit kernel performed.
-__global__ void lora_rank_partial_kernel(const __nv_bfloat16* __restrict__ x,
-                                         const __nv_bfloat16* __restrict__ a,
-                                         float* __restrict__ rank_partial,
-                                         int row_begin,
-                                         int rows,
-                                         int k,
-                                         int rank,
-                                         int k_split) {
+__device__ __forceinline__ void lora_rank_partial_row(const __nv_bfloat16* __restrict__ x,
+                                                     const __nv_bfloat16* __restrict__ a,
+                                                     float* __restrict__ rank_partial,
+                                                     int row_begin,
+                                                     int rows,
+                                                     int k,
+                                                     int rank,
+                                                     int k_split) {
     const int row = static_cast<int>(blockIdx.y);
     if (row >= rows) return;
     const int slice = static_cast<int>(blockIdx.x);
@@ -186,6 +215,30 @@ __global__ void lora_rank_partial_kernel(const __nv_bfloat16* __restrict__ x,
             acc += __shfl_down_sync(0xffffffffu, acc, offset);
         if (lane == 0) out[j] = acc;
     }
+}
+
+__global__ void lora_rank_partial_kernel(const __nv_bfloat16* __restrict__ x,
+                                         const __nv_bfloat16* __restrict__ a,
+                                         float* __restrict__ rank_partial,
+                                         int row_begin,
+                                         int rows,
+                                         int k,
+                                         int rank,
+                                         int k_split) {
+    lora_rank_partial_row(x, a, rank_partial, row_begin, rows, k, rank, k_split);
+}
+
+__global__ void lora_rank_partial_slot_kernel(const __nv_bfloat16* __restrict__ x,
+                                              const ProjectionSlot* __restrict__ slot,
+                                              float* __restrict__ rank_partial,
+                                              int row_begin,
+                                              int rows,
+                                              int k,
+                                              int k_split) {
+    const ProjectionSlot factors = *slot;
+    if (factors.a == nullptr || factors.rank <= 0) return;
+    lora_rank_partial_row(x, static_cast<const __nv_bfloat16*>(factors.a), rank_partial, row_begin,
+                          rows, k, factors.rank, k_split);
 }
 
 void release(void*& pointer) {
@@ -520,6 +573,26 @@ void DeviceAttentionLora::apply(AttentionProjection projection,
                       y_is_f32, static_cast<float*>(rank_scratch_), stream);
 }
 
+ProjectionSlot DeviceAttentionLora::descriptor(AttentionProjection projection) const {
+    ProjectionSlot slot;
+    if (!enabled_) return slot;
+    const auto index = static_cast<std::size_t>(projection);
+    if (index >= kAttentionProjectionCount) return slot;
+    const Projection& factors = projections_[index];
+    if (factors.b_t == nullptr) return slot;
+    // A swappable slot fixes the shared staging, so an adapter wider than that cannot be
+    // served through one. Failing here beats serving base while reporting a policy.
+    if (rank_ > kSlotMaxRank)
+        throw std::runtime_error("LoRA slot: adapter rank " + std::to_string(rank_) +
+                                 " exceeds the swappable slot limit " +
+                                 std::to_string(kSlotMaxRank));
+    slot.a = factors.a;
+    slot.b_t = factors.b_t;
+    slot.rank = rank_;
+    slot.scale = scale_;
+    return slot;
+}
+
 // Writes <dir>/l<NN>-<proj>.bin once per projection per layer:
 //   int32 m, n, k, y_is_f32
 //   m*k  BF16 x
@@ -641,6 +714,72 @@ void launch_lora_delta(const void* x,
                 x_row, static_cast<const __nv_bfloat16*>(a),
                 static_cast<const __nv_bfloat16*>(b_t), rank_scratch,
                 static_cast<__nv_bfloat16*>(y_row), row_begin, rows, k, n, rank, k_split, scale);
+        }
+    }
+}
+
+void apply_policy(const PolicyBinding& binding,
+                  AttentionProjection projection,
+                  const void* x,
+                  void* y,
+                  int m,
+                  bool y_is_f32,
+                  cudaStream_t stream) {
+    if (binding.slots == nullptr || m <= 0) return;
+    const auto index = static_cast<std::size_t>(projection);
+    if (index >= kAttentionProjectionCount) return;
+    const auto& shape = binding.shape[index];
+    if (shape.k <= 0 || shape.n <= 0) return;
+    launch_lora_delta_slot(x, binding.slots + index, y, m, shape.n, shape.k, y_is_f32,
+                           binding.rank_scratch, stream);
+}
+
+void launch_lora_delta_slot(const void* x,
+                            const ProjectionSlot* slot,
+                            void* y,
+                            int m,
+                            int n,
+                            int k,
+                            bool y_is_f32,
+                            float* rank_scratch,
+                            cudaStream_t stream) {
+    if (slot == nullptr || m <= 0 || n <= 0 || k <= 0) return;
+
+    // Identical split rule to launch_lora_delta: the tree is a function of k alone here, since
+    // the rank it walks lives in the descriptor.
+    const bool split = rank_scratch != nullptr && k >= 32 * kRankSplit;
+    const int k_split = split ? kRankSplit : 0;
+    const int nsplit = std::max(1, (n + DeviceAttentionLora::kThreads - 1) /
+                                       DeviceAttentionLora::kThreads);
+    // Fixed: the descriptor decides the rank, so a captured launch must not.
+    const std::size_t shared = static_cast<std::size_t>(DeviceAttentionLora::kSlotMaxRank) *
+                               sizeof(float);
+
+    for (int row_begin = 0; row_begin < m; row_begin += kRowBlock) {
+        const int rows = std::min(kRowBlock, m - row_begin);
+        if (split) {
+            const dim3 grid(static_cast<unsigned int>(k_split), static_cast<unsigned int>(rows));
+            lora_rank_partial_slot_kernel<<<grid, DeviceAttentionLora::kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x), slot, rank_scratch, row_begin, rows, k,
+                k_split);
+        }
+        const dim3 grid(static_cast<unsigned int>(nsplit), static_cast<unsigned int>(rows));
+        const dim3 block(DeviceAttentionLora::kThreads);
+        const auto* x_row = static_cast<const __nv_bfloat16*>(x) +
+                            static_cast<std::size_t>(row_begin) * k;
+        void* y_row = y_is_f32
+                          ? static_cast<void*>(static_cast<float*>(y) +
+                                               static_cast<std::size_t>(row_begin) * n)
+                          : static_cast<void*>(static_cast<__nv_bfloat16*>(y) +
+                                               static_cast<std::size_t>(row_begin) * n);
+        if (y_is_f32) {
+            lora_delta_slot_kernel<float><<<grid, block, shared, stream>>>(
+                x_row, slot, rank_scratch, static_cast<float*>(y_row), row_begin, rows, k, n,
+                k_split);
+        } else {
+            lora_delta_slot_kernel<__nv_bfloat16><<<grid, block, shared, stream>>>(
+                x_row, slot, rank_scratch, static_cast<__nv_bfloat16*>(y_row), row_begin, rows, k,
+                n, k_split);
         }
     }
 }
