@@ -172,6 +172,10 @@ public:
     void reset_state(int state_id, cudaStream_t stream) override { local_->reset_state(state_id, stream); }
     [[nodiscard]] std::size_t state_bytes(int state_id) const override { return local_->state_bytes(state_id); }
 
+    void swap_row(int state_id, int row_a, int row_b, cudaStream_t stream) override {
+        local_->swap_row(state_id, row_a, row_b, stream);
+    }
+
     void forward(int state_id, const void* in, void* out, int batch, int seq, cudaStream_t stream) override {
         (void)in;  // input arrives via the channel slot, not via this pointer
         const int peer = 1 - rank_;
@@ -670,6 +674,18 @@ void LoopedQwen4Tp2Executor::copy_row(State& dst, int dst_row, const State& src,
         cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
         impl.exec[rank]->copy_row(dst.rank[rank], dst_row, src.rank[rank], src_row, s);
         cuda_check(cudaStreamSynchronize(s), "copy_row drain");
+    }
+    cudaSetDevice(impl.devices[0]);
+}
+
+void LoopedQwen4Tp2Executor::swap_row(State& state, int row_a, int row_b) {
+    if (row_a == row_b) return;
+    Impl& impl = *impl_;
+    for (int rank = 0; rank < 2; ++rank) {
+        cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]);
+        cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
+        impl.exec[rank]->swap_row(state.rank[rank], row_a, row_b, s);
+        cuda_check(cudaStreamSynchronize(s), "swap_row drain");
     }
     cudaSetDevice(impl.devices[0]);
 }

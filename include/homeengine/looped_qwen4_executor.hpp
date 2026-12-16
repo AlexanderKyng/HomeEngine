@@ -52,6 +52,11 @@ public:
     // prefilled sequence into a batch slot and to compact slots when one retires.
     virtual void copy_row(int /*dst_state*/, int /*dst_row*/, int /*src_state*/, int /*src_row*/,
                           cudaStream_t /*stream*/) {}
+    // Exchanges two rows of one state set. A scheduler that moves an idle sequence out of the
+    // way of a decoding one trades two rows that both carry live state, so it needs an exchange
+    // rather than a copy -- and an exchange can be done in place, which is what keeps it from
+    // reserving a row of its own.
+    virtual void swap_row(int /*state_id*/, int /*row_a*/, int /*row_b*/, cudaStream_t /*stream*/) {}
     virtual void reset_row(int /*state_id*/, int /*row*/, cudaStream_t /*stream*/) {}
 };
 
@@ -116,6 +121,8 @@ public:
     // sequence can be placed into or cleared out of a batch slot.
     void copy_row(LoopedSequenceState& dst, int dst_row, const LoopedSequenceState& src,
                   int src_row, cudaStream_t stream);
+    // Trades two rows of one sequence state set across the same ranges.
+    void swap_row(LoopedSequenceState& state, int row_a, int row_b, cudaStream_t stream);
     void reset_row(LoopedSequenceState& state, int row, cudaStream_t stream);
 
     // HUAM registry of per-pass state ownership for all live sequences.

@@ -103,6 +103,8 @@ public:
     void prefetch_decode_rows(State& state, const std::int32_t* token_ids, int rows);
     // Moves/clears one batch row's persistent state on both ranks.
     void copy_row(State& dst, int dst_row, const State& src, int src_row);
+    // Exchanges two batch rows of one state on both ranks.
+    void swap_row(State& state, int row_a, int row_b);
     void reset_row(State& state, int row);
 
     [[nodiscard]] cudaStream_t stream(int rank) const noexcept;

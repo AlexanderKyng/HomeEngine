@@ -1,4 +1,5 @@
 #include "homeengine/qwen4_looped_backend.hpp"
+#include "homeengine/state_row_exchange.hpp"
 
 #include "homeengine/lora_adapter.hpp"
 #include "homeengine/lora_forward.hpp"
@@ -1414,6 +1415,32 @@ public:
         discard_prefetch();
     }
 
+    // Trades two rows of the PLE state, conv history and n-gram history included. A scheduler
+    // that moves an idle sequence out of the way of a decoding one needs both sides to survive,
+    // so this is an exchange and not a copy, and it needs no row of its own.
+    void swap_row(int state_id, int row_a, int row_b, cudaStream_t stream) override {
+        if (row_a == row_b) return;
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) return;
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        if (row_a < 0 || row_a >= st.rows || row_b < 0 || row_b >= st.rows) return;
+        cuda_check(cudaSetDevice(device_), "ple swap_row setDevice");
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(ple_->hc_dim()) * static_cast<std::size_t>(ple_->conv_hist()) *
+            sizeof(std::uint16_t);
+        runtime::exchange_state_rows(st.conv_state.data(), row_bytes, row_a, row_b, stream,
+                                     "ple swap_row conv_state");
+        for (int i = 0; i < 2; ++i) {
+            std::swap(st.row_history[static_cast<std::size_t>(row_a) * 2 + i],
+                      st.row_history[static_cast<std::size_t>(row_b) * 2 + i]);
+        }
+        std::swap(st.row_initialized[static_cast<std::size_t>(row_a)],
+                  st.row_initialized[static_cast<std::size_t>(row_b)]);
+        layer0_->swap_row(st.s0, row_a, row_b, stream);
+        rest_->swap_row(st.s1, row_a, row_b, stream);
+        discard_prefetch();
+    }
+
     void reset_row(int state_id, int row, cudaStream_t stream) override {
         if (state_id < 0 || state_id >= static_cast<int>(states_.size()) ||
             !states_[static_cast<std::size_t>(state_id)]) return;
@@ -1713,6 +1740,16 @@ public:
         cuda_check(cudaSetDevice(device_), "ple peer copy_row setDevice");
         layer0_->copy_row(dst.s0, dst_row, src.s0, src_row, stream);
         rest_->copy_row(dst.s1, dst_row, src.s1, src_row, stream);
+    }
+
+    void swap_row(int state_id, int row_a, int row_b, cudaStream_t stream) override {
+        if (row_a == row_b) return;
+        if (state_id < 0 || state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) return;
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        cuda_check(cudaSetDevice(device_), "ple peer swap_row setDevice");
+        layer0_->swap_row(st.s0, row_a, row_b, stream);
+        rest_->swap_row(st.s1, row_a, row_b, stream);
     }
 
     void reset_row(int state_id, int row, cudaStream_t stream) override {
@@ -2121,16 +2158,17 @@ public:
         // memory policy has to know about them or it plans against VRAM that is already gone.
         base.additional_gpu_reserve_bytes =
             policy_registry_ ? policy_registry_->device_bytes(0) : 0;
-        // The batch keeps one row more than it hands out: a sequence that stops decoding is
-        // moved out of the way by exchanging it with a decoding one, and an exchange needs a
-        // row that belongs to no sequence. Single-sequence is unchanged.
-        const int batch_rows = multi_sequence_ ? rows_ + 1 : rows_;
+        // The batch state holds exactly the rows the batch hands out. A sequence that stops
+        // decoding is moved out of the way by exchanging it with a decoding one, and an exchange
+        // trades the two rows in place, so it needs no row of its own: the extra row this
+        // scheduler used to reserve was a whole extra context of KV, indexer keys and recurrent
+        // state, which is the largest block a long-context batch could not afford.
+        const int batch_rows = rows_;
         base.max_batch_size = batch_rows;
         base.max_seq_len = std::max(cfg_.max_context, max_m);
         base.max_forward_seq_len = max_m;
-        // Multi-sequence keeps two state sets: the shared batch, which carries one row more
-        // than the batch holds so the scheduler can exchange two sequences through it, and the
-        // single-row prefill lane. Single-sequence keeps the historical per-session slots.
+        // Multi-sequence keeps two state sets: the shared batch and the single-row prefill lane.
+        // Single-sequence keeps the historical per-session slots.
         const int max_sessions = multi_sequence_ ? 2 : std::max(1, cfg_.max_sessions);
         const int requested_passes = cfg_.loop_passes > 0 ? cfg_.loop_passes : loop.num_passes;
         if (!adapter_ && requested_passes != 1)
@@ -2734,17 +2772,15 @@ private:
         return expected;
     }
 
-    // Row-for-row exchange of two sequences through the batch's spare row. Both states are
-    // live and neither may be lost, so the move needs a row that belongs to no sequence; the
-    // state travels whole -- caches, cursors, recurrent state, host length mirror -- which is
-    // what lets a parked sequence come back on exactly the state it left, and what keeps a
-    // row's numbers independent of its index.
+    // Row-for-row exchange of two sequences. Both states are live and neither may be lost, so
+    // this is an exchange and not a copy; it is done in place, one element at a time, which is
+    // what lets it run without a row that belongs to no sequence. The state travels whole --
+    // caches, cursors, recurrent state, host length mirror -- which is what lets a parked
+    // sequence come back on exactly the state it left, and what keeps a row's numbers
+    // independent of its index.
     void swap_rows_locked(int a, int b) {
         if (a == b) return;
-        const int scratch = rows_;
-        executor_->copy_row(ms_batch_, scratch, ms_batch_, a);
-        executor_->copy_row(ms_batch_, a, ms_batch_, b);
-        executor_->copy_row(ms_batch_, b, ms_batch_, scratch);
+        executor_->swap_row(ms_batch_, a, b);
         std::swap(ms_slots_[static_cast<std::size_t>(a)], ms_slots_[static_cast<std::size_t>(b)]);
         if (auto* moved = ms_slots_[static_cast<std::size_t>(a)]) moved->slot = a;
         if (auto* moved = ms_slots_[static_cast<std::size_t>(b)]) moved->slot = b;

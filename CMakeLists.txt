@@ -264,6 +264,7 @@ add_library(homeengine_runtime STATIC
     src/looped_qwen4_executor.cu
     src/looped_qwen4_tp2.cu
     src/looped_qwen4_runtime.cu
+    src/state_row_exchange.cu
     src/json.cpp
     src/openai_server.cpp
     src/training_actor.cpp
@@ -496,6 +497,15 @@ if(BUILD_TESTING)
         PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
         TIMEOUT 60
     )
+    add_executable(state_row_exchange_test tests/state_row_exchange_test.cu)
+    target_include_directories(state_row_exchange_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(state_row_exchange_test PRIVATE homeengine_runtime CUDA::cudart)
+    add_test(NAME state_row_exchange COMMAND state_row_exchange_test)
+    set_tests_properties(state_row_exchange PROPERTIES
+        PASS_REGULAR_EXPRESSION "STATE_ROW_EXCHANGE_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_test(NAME cuda_buffer_pool_async COMMAND cuda_buffer_pool_test async)
     set_tests_properties(cuda_buffer_pool_async PROPERTIES
         PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"

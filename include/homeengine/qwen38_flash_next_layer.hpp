@@ -489,6 +489,11 @@ struct MultiLayerState {
 // compaction both go through these instead of re-running the sequence.
 void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
                           const LayerStateEntry& src, int src_row, cudaStream_t stream);
+// Exchanges two rows of one layer state in place. Both rows are live -- a scheduler that moves
+// an idle sequence out of the way of a decoding one trades two sequences that both have state to
+// keep -- so the move needs somewhere to hold one side. It holds it in registers, which is why
+// an exchange costs no persistent memory at all.
+void swap_layer_state_row(LayerStateEntry& state, int row_a, int row_b, cudaStream_t stream);
 void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream);
 
 struct MultiLayerMemoryReport {

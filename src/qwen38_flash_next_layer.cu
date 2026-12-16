@@ -1,4 +1,5 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
+#include "homeengine/state_row_exchange.hpp"
 #include "homeengine/runtime_profile.hpp"
 #include "homeengine/qsa_k8v8.hpp"
 #include "homeengine/qsa_block_union.hpp"
@@ -5539,6 +5540,45 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
         }
         copy_tensor_row(targets[i]->data(), sources[i]->data(), row_bytes, dst_row, src_row, stream,
                         "copy qsa state row");
+    }
+}
+
+// Trades two rows of one state. Every tensor a row owns is exchanged, and the host bookkeeping
+// that describes a row is traded with it -- which is what lets a sequence that changed rows keep
+// decoding on exactly the state it left. A swap permutes the rows, so current_seq_len, which is
+// the longest row, and GDN's has_previous_state, which the state set carries once, do not move.
+void swap_layer_state_row(LayerStateEntry& state, int row_a, int row_b, cudaStream_t stream) {
+    if (row_a == row_b) return;
+    if (state.kind == LayerKind::Gdn) {
+        auto& g = state.gdn;
+        exchange_state_rows(g.conv_state.data(), row_bytes_of(g.conv_state), row_a, row_b, stream,
+                            "swap gdn conv state row");
+        exchange_state_rows(g.recurrent_state.data(), row_bytes_of(g.recurrent_state), row_a,
+                            row_b, stream, "swap gdn recurrent state row");
+        return;
+    }
+    auto& q = state.qsa;
+    const auto a = static_cast<std::size_t>(row_a);
+    const auto b = static_cast<std::size_t>(row_b);
+    if (a < q.row_all_valid.size() && b < q.row_all_valid.size()) {
+        // Sized only when the state carries more than one row: a lone layer keeps the historical
+        // single length, and there is no second row to trade it with.
+        if (!q.row_seq_len.empty()) std::swap(q.row_seq_len[a], q.row_seq_len[b]);
+        std::swap(q.row_all_valid[a], q.row_all_valid[b]);
+        std::swap(q.row_cursor_synced[a], q.row_cursor_synced[b]);
+        std::swap(q.row_pooled_blocks[a], q.row_pooled_blocks[b]);
+    }
+    // The M-RoPE table is absent on purpose, for the same reason it is absent from the copy: it
+    // is shared by a whole state set, a swap permutes rows rather than positions, and the forward
+    // that reads it rewrites it.
+    cuda::DeviceTensor* tensors[] = {&q.k_cache,       &q.v_cache,       &q.k8_cache,
+                                     &q.k8_scales,     &q.v8_cache,      &q.v8_scales,
+                                     &q.k_bf16_prefix, &q.v_bf16_prefix, &q.indexer_k_cache,
+                                     &q.block_keys,    &q.valid_mask,    &q.d_past_len};
+    for (auto* tensor : tensors) {
+        if (!*tensor) continue;
+        exchange_state_rows(tensor->data(), row_bytes_of(*tensor), row_a, row_b, stream,
+                            "swap qsa state row");
     }
 }
 
