@@ -6,9 +6,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <vector>
 
 namespace homeengine::cuda {
+
+// The device refused to back a page. Derives from std::bad_alloc so a caller that only treats it
+// as an allocation failure already handles it, and carries a message so a caller that has to
+// report which reservation lost the device can say so.
+class DeviceOutOfMemory : public std::bad_alloc {
+public:
+    explicit DeviceOutOfMemory(std::string what) : what_(std::move(what)) {}
+    explicit DeviceOutOfMemory(const char* what) : what_(what) {}
+    [[nodiscard]] const char* what() const noexcept override { return what_.c_str(); }
+
+private:
+    std::string what_;
+};
 
 // Driver page granularity of a device. A virtual range can only be mapped in whole pages of
 // this size, and the driver decides it: 2 MiB on Ampere, queried rather than assumed so the
@@ -29,7 +43,17 @@ struct PagePoolStats {
     std::size_t live_chunks = 0;
     std::size_t idle_chunks = 0;
     std::size_t live_bytes = 0;
+    // Live split by where the bytes are: behind a reservation, or retained for the next one.
+    // A capacity figure wants the first, a footprint figure wants the sum.
+    std::size_t mapped_bytes = 0;
+    std::size_t idle_bytes = 0;
     std::size_t peak_live_bytes = 0;
+    // Chunks the driver refused. Non-zero means a reservation asked for more device memory
+    // than the device had, which is the event an admission has to survive.
+    std::uint64_t chunks_denied = 0;
+    // Address space every live reservation holds. This is what a declared window costs before
+    // anybody maps a page of it.
+    std::size_t reserved_bytes = 0;
 };
 
 // Device memory handed out in whole driver pages, kept alive after it is unmapped so the next
@@ -51,12 +75,23 @@ public:
 
     // One chunk of chunk_bytes(). Served from the idle list when the pool has one.
     [[nodiscard]] CUmemGenericAllocationHandle acquire();
+    // The same, reporting a device that has no memory left as a zero handle instead of an
+    // exception. A reservation that runs out of VRAM has to unwind the pages it already mapped
+    // before anything observes the row, so the failure is a value it can carry back rather than
+    // an exception thrown out of a driver call three frames down.
+    [[nodiscard]] CUmemGenericAllocationHandle try_acquire();
     // Takes a chunk back. It stays resident until `trim`.
     void recycle(CUmemGenericAllocationHandle handle);
     // Hands every idle chunk back to the driver. Mapped chunks are untouched.
     void trim();
     // Releases every chunk the pool holds. The owning reservations must already be unmapped.
     void release_all();
+
+    // Address-space bookkeeping for the reservations this pool backs. A reservation reports the
+    // range it takes and the range it gives back, so the pool can say what the declared windows
+    // cost in address space without anyone walking the state.
+    void note_address_reserved(std::size_t bytes);
+    void note_address_released(std::size_t bytes);
 
     [[nodiscard]] PagePoolStats stats() const;
 
@@ -70,9 +105,11 @@ private:
     std::uint64_t chunks_reused_ = 0;
     std::uint64_t pages_mapped_ = 0;
     std::uint64_t pages_unmapped_ = 0;
+    std::uint64_t chunks_denied_ = 0;
     std::size_t live_chunks_ = 0;
     std::size_t peak_live_chunks_ = 0;
     std::vector<CUmemGenericAllocationHandle> idle_;
+    std::size_t reserved_bytes_ = 0;
 };
 
 // A [rows, row_bytes] device array whose virtual extent is reserved once and whose physical
@@ -108,6 +145,10 @@ public:
     // recycled page still holds the bytes of the sequence that used it before. Returns the
     // number of pages this call mapped, so a caller can tell a step that grew from one that did
     // not. A `stream` of nullptr zeroes synchronously.
+    //
+    // Throws `std::bad_alloc` when the device cannot back the pages the call needs, and unwinds
+    // every page it mapped before it throws: the row is left exactly as it was, so a caller that
+    // loses the device mid-batch can drop the step and keep the state it already had.
     int grow_row(int row, std::size_t bytes, cudaStream_t stream = nullptr);
 
     // Unmaps `row` and returns its pages to the pool. The row then reads as mapped over [0, 0)
@@ -125,6 +166,9 @@ public:
     [[nodiscard]] int device() const noexcept { return device_; }
     [[nodiscard]] int rows() const noexcept { return rows_; }
     [[nodiscard]] std::size_t row_bytes() const noexcept { return row_bytes_; }
+    // Address space this reservation holds, which is what a declared window costs before any of
+    // it is backed.
+    [[nodiscard]] std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
     [[nodiscard]] std::size_t pages_per_row() const noexcept { return pages_per_row_; }
     [[nodiscard]] void* data() const noexcept { return reinterpret_cast<void*>(base_); }
     [[nodiscard]] void* row_base(int row) const noexcept;

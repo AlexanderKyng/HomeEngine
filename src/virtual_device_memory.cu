@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -85,7 +86,7 @@ DevicePagePool& DevicePagePool::for_device(int device) {
 DevicePagePool::DevicePagePool(int device)
     : device_(device), chunk_bytes_(device_page_granularity(device)) {}
 
-CUmemGenericAllocationHandle DevicePagePool::acquire() {
+CUmemGenericAllocationHandle DevicePagePool::try_acquire() {
     DeviceGuard guard(device_);
     if (!idle_.empty()) {
         const auto handle = idle_.back();
@@ -96,11 +97,24 @@ CUmemGenericAllocationHandle DevicePagePool::acquire() {
     }
     auto prop = allocation_prop(device_);
     CUmemGenericAllocationHandle handle = 0;
-    driver_check(cuMemCreate(&handle, chunk_bytes_, &prop, 0), "cuMemCreate");
+    if (cuMemCreate(&handle, chunk_bytes_, &prop, 0) != CUDA_SUCCESS) {
+        // Out of device memory. Not an error a driver call can report usefully: the caller asked
+        // for a page it cannot have, and retrying the same request will fail the same way.
+        ++chunks_denied_;
+        return 0;
+    }
     ++chunks_created_;
     ++live_chunks_;
     peak_live_chunks_ = std::max(peak_live_chunks_, live_chunks_);
     ++pages_mapped_;
+    return handle;
+}
+
+CUmemGenericAllocationHandle DevicePagePool::acquire() {
+    const auto handle = try_acquire();
+    if (handle == 0) {
+        throw DeviceOutOfMemory("DevicePagePool: the device has no memory left for a page");
+    }
     return handle;
 }
 
@@ -125,6 +139,12 @@ void DevicePagePool::release_all() {
     live_chunks_ = 0;
 }
 
+void DevicePagePool::note_address_reserved(std::size_t bytes) { reserved_bytes_ += bytes; }
+
+void DevicePagePool::note_address_released(std::size_t bytes) {
+    reserved_bytes_ = bytes >= reserved_bytes_ ? 0 : reserved_bytes_ - bytes;
+}
+
 PagePoolStats DevicePagePool::stats() const {
     PagePoolStats out;
     out.chunk_bytes = chunk_bytes_;
@@ -136,7 +156,11 @@ PagePoolStats DevicePagePool::stats() const {
     out.live_chunks = live_chunks_;
     out.idle_chunks = idle_.size();
     out.live_bytes = live_chunks_ * chunk_bytes_;
+    out.idle_bytes = idle_.size() * chunk_bytes_;
+    out.mapped_bytes = out.live_bytes - out.idle_bytes;
+    out.chunks_denied = chunks_denied_;
     out.peak_live_bytes = peak_live_chunks_ * chunk_bytes_;
+    out.reserved_bytes = reserved_bytes_;
     return out;
 }
 
@@ -194,6 +218,9 @@ PageMappedRows PageMappedRows::reserve(int device, int rows, std::size_t row_byt
     driver_check(cuInit(0), "cuInit");
     driver_check(cuMemAddressReserve(&out.base_, out.reserved_bytes_, granularity, 0, 0),
                  "cuMemAddressReserve");
+    // The range is the pool's to report: it is the one place that can say what a set of declared
+    // windows costs in address space without anything walking the state that owns them.
+    DevicePagePool::for_device(device).note_address_reserved(out.reserved_bytes_);
     out.row_pages_.assign(static_cast<std::size_t>(rows), 0);
     out.handles_.assign(static_cast<std::size_t>(rows) * out.pages_per_row_, 0);
     return out;
@@ -213,11 +240,32 @@ int PageMappedRows::grow_row(int row, std::size_t bytes, cudaStream_t stream) {
 
     DeviceGuard guard(device_);
     auto& pool = DevicePagePool::for_device(device_);
+    const std::size_t handle_base = row_index * pages_per_row_;
+    // Everything this call maps is undoable until it returns: a row whose mapping stops half way
+    // claims an extent it cannot back, and the next kernel to walk it faults on a page that is
+    // not there. A device that runs out mid-row therefore gets its pages back, not a partial row.
+    auto unwind = [&](std::size_t mapped_here) {
+        for (std::size_t undo = 0; undo < mapped_here; ++undo) {
+            const CUdeviceptr address =
+                base_ + row_index * row_bytes_ + (have + undo) * granularity;
+            (void)cuMemUnmap(address, granularity);
+            pool.recycle(handles_[handle_base + have + undo]);
+            handles_[handle_base + have + undo] = 0;
+        }
+    };
     for (std::size_t page = have; page < wanted; ++page) {
         const CUdeviceptr address = base_ + row_index * row_bytes_ + page * granularity;
-        const auto handle = pool.acquire();
-        driver_check(cuMemMap(address, granularity, 0, handle, 0), "cuMemMap");
-        handles_[row_index * pages_per_row_ + page] = handle;
+        const auto handle = pool.try_acquire();
+        if (handle == 0) {
+            unwind(page - have);
+            throw DeviceOutOfMemory("PageMappedRows::grow_row: the device has no memory left");
+        }
+        if (cuMemMap(address, granularity, 0, handle, 0) != CUDA_SUCCESS) {
+            pool.recycle(handle);
+            unwind(page - have);
+            throw std::runtime_error("PageMappedRows::grow_row: cuMemMap failed");
+        }
+        handles_[handle_base + page] = handle;
     }
     // One access window for the whole run: a page the driver will not let a kernel touch is not
     // a mapped page, and setting it per page triples the driver calls for no benefit.
@@ -311,6 +359,9 @@ void PageMappedRows::reset() noexcept {
         // A destructor cannot report this, and nothing downstream can act on it: the address
         // space is gone with the process either way.
     }
+    // The pool already exists: `reserve` is what creates it, and only a reservation that
+    // succeeded reaches here.
+    DevicePagePool::for_device(device_).note_address_released(reserved_bytes_);
     base_ = 0;
     device_ = -1;
     rows_ = 0;

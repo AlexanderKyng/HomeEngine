@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <string>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -204,6 +206,46 @@ int main() {
     auto moved = std::move(mapping);
     expect(moved.data() == base, "moving a reservation changed its address");
     expect(moved.row_mapped_bytes(1) == 0, "moving a reservation kept a stale extent");
+
+    // Address space is what a declared window costs, and the pool is where that has to be
+    // visible: nothing else knows the sum of the reservations a state set holds.
+    {
+        const std::size_t reserved_before = pool.stats().reserved_bytes;
+        const std::size_t want = static_cast<std::size_t>(rows) * pages_per_row * granularity;
+        auto accounting = PageMappedRows::reserve(device, rows, row_bytes);
+        expect(accounting.reserved_bytes() == want, "reservation reports the wrong address space");
+        expect(pool.stats().reserved_bytes == reserved_before + want,
+               "the pool does not report the address space a reservation takes");
+        // Nothing was mapped, so the two must not be confused: a report that read `reserved` as
+        // committed memory would claim a 512K window costs VRAM.
+        expect(pool.stats().mapped_bytes + pool.stats().idle_bytes == pool.stats().live_bytes,
+               "pool live bytes are not mapped plus idle");
+        accounting = PageMappedRows{};
+        expect(pool.stats().reserved_bytes == reserved_before,
+               "the pool kept the address space of a reservation that is gone");
+    }
+
+    // A page request the device cannot serve has to be a value, not an exception out of a driver
+    // call: the reservation unwinds what it mapped and leaves the row as it found it.
+    {
+        auto& pool = DevicePagePool::for_device(device);
+        const auto pages_before = pool.stats().pages_mapped;
+        const auto handle = pool.try_acquire();
+        expect(handle != 0, "try_acquire returned no chunk on a device with memory");
+        expect(pool.stats().pages_mapped == pages_before + 1, "try_acquire did not count a page");
+        pool.recycle(handle);
+        const auto reused_before = pool.stats().chunks_reused;
+        const auto again = pool.try_acquire();
+        expect(again == handle, "a recycled chunk was not the one handed back");
+        expect(pool.stats().chunks_reused == reused_before + 1,
+               "a recycled chunk was reported as a fresh allocation");
+        pool.recycle(again);
+        // The typed failure is a bad_alloc, so a caller that only handles allocation failure
+        // already survives an exhausted device.
+        const homeengine::cuda::DeviceOutOfMemory oom("test");
+        const std::bad_alloc& as_alloc = oom;
+        expect(std::string(as_alloc.what()) == "test", "the out-of-memory exception lost its message");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
