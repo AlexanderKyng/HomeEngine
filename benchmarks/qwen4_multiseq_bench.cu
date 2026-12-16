@@ -105,6 +105,46 @@ long rss_mib() {
     return 0;
 }
 
+// Resident bytes per device, in MiB, one entry per visible GPU. The engine switches devices
+// freely inside a TP2 step, so a single cudaMemGetInfo reports whichever device happened to be
+// current and never the sum: capacity claims have to read every card.
+std::vector<long> vram_used_mib_per_device() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) return {};
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess) current = -1;
+    std::vector<long> used(static_cast<std::size_t>(std::max(0, count)), -1);
+    for (int device = 0; device < count; ++device) {
+        if (cudaSetDevice(device) != cudaSuccess) continue;
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            used[static_cast<std::size_t>(device)] =
+                static_cast<long>((total_bytes - free_bytes) / (1024 * 1024));
+        }
+    }
+    if (current >= 0) (void)cudaSetDevice(current);
+    return used;
+}
+
+std::string format_per_device(const std::vector<long>& used) {
+    std::string text;
+    for (std::size_t i = 0; i < used.size(); ++i) {
+        if (!text.empty()) text += ",";
+        text += std::to_string(used[i]);
+    }
+    return text;
+}
+
+std::string json_per_device(const std::vector<long>& used) {
+    std::string text = "[";
+    for (std::size_t i = 0; i < used.size(); ++i) {
+        if (i) text += ",";
+        text += std::to_string(used[i]);
+    }
+    text += "]";
+    return text;
+}
+
 struct Config {
     int context = 0;
     int concurrency = 0;
@@ -173,6 +213,9 @@ int main(int argc, char** argv) {
 
     auto backend = server::create_qwen4_looped_backend(cfg);
     const bool batching = backend->concurrent_forward();
+    std::printf("resident_after_construction_mib=%s\n",
+                format_per_device(vram_used_mib_per_device()).c_str());
+    std::fflush(stdout);
     std::printf("backend batched=%d provisioned_rows=%d vocab=%d context_window=%d\n",
                 batching ? 1 : 0, qwen4_multi_sequence_rows(*backend), backend->vocab_size(),
                 backend->context_window());
@@ -325,16 +368,18 @@ int main(int argc, char** argv) {
                 if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
                     free_bytes = total_bytes = 0;
                 }
+                const std::vector<long> per_device = vram_used_mib_per_device();
                 std::printf(
                     "ctx=%d conc=%d prefill_tok_s=%.1f ttft_p50=%.1f ttft_p95=%.1f "
                     "decode_tok_s=%.2f per_req_tok_s=%.2f itl_p50=%.2f itl_p95=%.2f "
-                    "itl_p99=%.2f vram_used_mib=%zu rss_mib=%ld\n",
+                    "itl_p99=%.2f vram_used_mib=%zu vram_per_gpu_mib=%s rss_mib=%ld\n",
                     context, concurrency, config.prefill_tokens_per_s,
                     percentile(config.ttft_ms, 0.50), percentile(config.ttft_ms, 0.95),
                     config.decode_tokens_per_s, config.per_request_tokens_per_s,
                     percentile(config.itl_ms, 0.50), percentile(config.itl_ms, 0.95),
                     percentile(config.itl_ms, 0.99),
-                    (total_bytes - free_bytes) / (1024 * 1024), rss_mib());
+                    (total_bytes - free_bytes) / (1024 * 1024),
+                    format_per_device(per_device).c_str(), rss_mib());
                 std::fflush(stdout);
                 if (jsonl) {
                     jsonl << "{\"config\":\"" << (multi ? "C" : "B") << "\",\"rows\":" << rows
@@ -349,6 +394,7 @@ int main(int argc, char** argv) {
                           << ",\"itl_p95_ms\":" << percentile(config.itl_ms, 0.95)
                           << ",\"itl_p99_ms\":" << percentile(config.itl_ms, 0.99)
                           << ",\"vram_used_mib\":" << (total_bytes - free_bytes) / (1024 * 1024)
+                          << ",\"vram_per_gpu_mib\":" << json_per_device(per_device)
                           << ",\"rss_mib\":" << rss_mib() << "}\n";
                     jsonl.flush();
                 }
