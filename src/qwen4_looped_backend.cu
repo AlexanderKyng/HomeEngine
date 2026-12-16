@@ -3038,18 +3038,27 @@ private:
         // The executor's own two-worker dispatch is the validated single-thread entry point
         // (it is what prefill uses), so the first step at a new width reuses it.
         ms_trace("eager begin", n);
+        // Each rank looks up only its own vocabulary shard and writes zeros outside it, so the
+        // embedding a rank holds is a half until the two shards are summed. Every other route
+        // that walks this path -- prefill, mono decode, the captured batch step -- reduces here;
+        // without it a token outside rank 0's shard enters the model as a zero row, which is
+        // silent because it only happens when the drawn token lands in the other shard.
         cuda_check(cudaSetDevice(cfg_.devices[0]), "multi eager setDevice");
         embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, executor_->stream(0)>>>(
             embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
             token_ids_.data_as<const std::int32_t>(), embed_out_.data_as<__nv_bfloat16>(), n,
             hidden, 0, embed_split_0_);
         cuda_check(cudaGetLastError(), "multi eager embed rank0");
+        nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), n,
+                                            executor_->stream(0));
         cuda_check(cudaSetDevice(cfg_.devices[1]), "multi eager setDevice rank1");
         embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, executor_->stream(1)>>>(
             embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
             token_ids_1_.data_as<const std::int32_t>(), embed_out_1_.data_as<__nv_bfloat16>(), n,
             hidden, embed_split_0_, vocab_);
         cuda_check(cudaGetLastError(), "multi eager embed rank1");
+        nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), n,
+                                            executor_->stream(1));
         cuda_check(cudaSetDevice(cfg_.devices[0]), "multi eager restore setDevice");
         ms_trace("eager embed launched", n);
         // The executor's entry point takes the repeated Hyper-Connection streams, not the
