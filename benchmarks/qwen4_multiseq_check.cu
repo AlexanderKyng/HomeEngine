@@ -155,7 +155,193 @@ std::vector<std::int32_t> make_prompt(server::IServingBackend& backend, int leng
     return ids;
 }
 
+double mib(std::size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
+
+// A declared limit is a contract, not a hint. Both refusals happen before any GPU work -- the
+// ceiling check when the session is created, the prompt check before the first chunk is
+// dispatched -- so probing them costs two host calls and no VRAM. A run that silently accepted
+// either would be reporting on an engine that did not enforce what it promised.
+void probe_window_contract(server::IServingBackend& backend, const std::vector<int>& windows,
+                           int ceiling, bool& ok) {
+    struct Owned {
+        server::IServingBackend& b;
+        server::IServingBackend::Session* s;
+        ~Owned() {
+            if (s) {
+                b.destroy_session(*s);
+                delete s;
+            }
+        }
+    };
+    try {
+        auto* over = backend.create_session(ceiling + 1).release();
+        Owned guard{backend, over};
+        std::printf("window contract: a limit above the ceiling (%d) was ACCEPTED (FAIL)\n",
+                    ceiling + 1);
+        ok = false;
+    } catch (const std::invalid_argument& e) {
+        std::printf("window contract: limit above the ceiling refused: %s\n", e.what());
+    }
+    const int smallest = *std::min_element(windows.begin(), windows.end());
+    try {
+        auto* session = backend.create_session(smallest).release();
+        Owned guard{backend, session};
+        std::vector<std::int32_t> too_long(static_cast<std::size_t>(smallest) + 8, 1000);
+        (void)backend.forward_last_logits(*session, too_long);
+        std::printf("window contract: a prompt above the smallest limit (%d) was ACCEPTED (FAIL)\n",
+                    smallest);
+        ok = false;
+    } catch (const std::length_error& e) {
+        std::printf("window contract: prompt above the smallest limit refused: %s\n", e.what());
+    }
+    std::fflush(stdout);
+}
+
+// The other half of the contract: a limit is what stops a sequence, not what it is measured
+// against. One session is admitted with just enough room to draw a handful of tokens, decoded
+// until it cannot be, and retired. What the probe is looking for is that the stop is the
+// sequence's own limit reported as a length error -- not a device fault, and not a step that
+// silently advanced past the declaration.
+bool probe_limit_stops_generation(server::IServingBackend& backend,
+                                  const std::vector<std::int32_t>& prompt, int room) {
+    const int window = static_cast<int>(prompt.size()) + room;
+    auto* session = backend.create_session(window).release();
+    struct Owned {
+        server::IServingBackend& b;
+        server::IServingBackend::Session* s;
+        ~Owned() {
+            b.destroy_session(*s);
+            delete s;
+        }
+    } guard{backend, session};
+    const int granted = session->context_limit();
+    std::vector<float> logits = backend.forward_last_logits(*session, prompt);
+    std::int32_t token = argmax(logits);
+    int drawn = 0;
+    bool stopped = false;
+    for (int step = 0; step < room + 4; ++step) {
+        server::IServingBackend::NextTokenRequest request;
+        request.temperature = 0.0f;
+        server::IServingBackend::NextTokenResult result;
+        try {
+            if (!backend.forward_next_token_ex(*session, {token}, request, result)) break;
+        } catch (const std::length_error& e) {
+            stopped = true;
+            std::printf("limit probe: window=%d granted=%d prompt=%zu drawn=%d stopped: %s\n",
+                        window, granted, prompt.size(), drawn, e.what());
+            break;
+        }
+        token = result.token_id;
+        ++drawn;
+    }
+    if (!stopped) {
+        std::printf("limit probe: window=%d prompt=%zu drew %d tokens without stopping (FAIL)\n",
+                    window, prompt.size(), drawn);
+        return false;
+    }
+    // A limit that stopped generation one token early would be as wrong as one that never did.
+    const bool exact = drawn == room;
+    std::printf("limit probe: %s (drew %d of the %d tokens the declaration allowed)\n",
+                exact ? "EXACT" : "OFF BY ONE OR MORE", drawn, room);
+    return exact;
+}
+
+// A device that runs out has to refuse, not corrupt. Two attempts with the same prompt: the first
+// runs against whatever the device will give it, the second after the first session retired and
+// handed its pages back. What is being checked is that the stop is a typed allocation failure
+// carrying a message, that nothing else escaped, that the tokens produced before the stop are the
+// ones the mono reference produced, and that the session that follows gets at least as far -- a
+// refusal that left the pool unable to serve the next row would be a leak dressed as a guard.
+void probe_exhaustion(server::IServingBackend& backend, const std::vector<std::int32_t>& prompt,
+                      const PromptRun& reference, bool& ok) {
+    struct Owned {
+        server::IServingBackend& b;
+        server::IServingBackend::Session* s;
+        ~Owned() {
+            if (s) {
+                b.destroy_session(*s);
+                delete s;
+            }
+        }
+    };
+    int reached[2] = {0, 0};
+    bool denied[2] = {false, false};
+    bool escaped[2] = {false, false};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto* session = backend.create_session(0).release();
+        Owned guard{backend, session};
+        try {
+            const std::vector<float> logits = backend.forward_last_logits(*session, prompt);
+            std::int32_t token = argmax(logits);
+            // The prefill supplies the first token of the stream and each step supplies the one
+            // after it, so the drawn token at `step` is the reference's token at `step + 1`.
+            if (!reference.tokens.empty() && token != reference.tokens[0]) {
+                std::printf("exhaustion probe: attempt %d first token diverged from mono (%d vs %d)\n",
+                            attempt, token, reference.tokens[0]);
+                ok = false;
+            }
+            for (int step = 0; step + 1 < static_cast<int>(reference.tokens.size()); ++step) {
+                server::IServingBackend::NextTokenRequest request;
+                request.temperature = 0.0f;
+                server::IServingBackend::NextTokenResult result;
+                if (!backend.forward_next_token_ex(*session, {token}, request, result)) break;
+                token = result.token_id;
+                if (token != reference.tokens[static_cast<std::size_t>(step + 1)]) {
+                    std::printf(
+                        "exhaustion probe: attempt %d token %d diverged from mono (%d vs %d)\n",
+                        attempt, step, token, reference.tokens[static_cast<std::size_t>(step + 1)]);
+                    ok = false;
+                }
+                ++reached[attempt];
+            }
+        } catch (const std::bad_alloc& e) {
+            denied[attempt] = true;
+            std::printf("exhaustion probe: attempt %d stopped after %d tokens: %s\n", attempt,
+                        reached[attempt], e.what());
+        } catch (const std::exception& e) {
+            escaped[attempt] = true;
+            std::printf("exhaustion probe: attempt %d threw an untyped failure: %s\n", attempt,
+                        e.what());
+        }
+    }
+    std::printf("exhaustion probe: attempt0 reached=%d denied=%d attempt1 reached=%d denied=%d\n",
+                reached[0], denied[0] ? 1 : 0, reached[1], denied[1] ? 1 : 0);
+    if (escaped[0] || escaped[1]) ok = false;
+    if (reached[1] < reached[0]) {
+        std::printf("exhaustion probe: the pages a refusal took were not available again\n");
+        ok = false;
+    }
+    std::fflush(stdout);
+}
+
+// What the page-mapped state holds, per rank: a declared window costs address space, and these
+// are the bytes the device is actually backing.
+void print_page_memory(const server::IServingBackend& backend, const char* tag, bool& ok) {
+    const auto mem = server::qwen4_multi_sequence_memory(backend);
+    for (std::size_t rank = 0; rank < mem.size(); ++rank) {
+        const auto& m = mem[rank];
+        std::printf("page_memory %s rank=%zu reserved_mib=%.1f mapped_mib=%.1f idle_mib=%.1f "
+                    "peak_mib=%.1f created=%llu reused=%llu pages_mapped=%llu denied=%llu\n",
+                    tag, rank, mib(m.reserved_bytes), mib(m.mapped_bytes), mib(m.idle_bytes),
+                    mib(m.peak_bytes), static_cast<unsigned long long>(m.chunks_created),
+                    static_cast<unsigned long long>(m.chunks_reused),
+                    static_cast<unsigned long long>(m.pages_mapped),
+                    static_cast<unsigned long long>(m.chunks_denied));
+        // A run that stayed inside the device must not have been cut short by it. The count is
+        // the only difference between "this batch fits" and "this batch fits because nothing
+        // asked for more".
+        if (m.chunks_denied != 0) {
+            std::printf("page_memory %s rank=%zu DENIED PAGES: the device was exhausted\n", tag,
+                        rank);
+        }
+    }
+    std::printf("page_memory %s step_denials=%d\n", tag,
+                server::qwen4_multi_sequence_denials(backend));
+    std::fflush(stdout);
+}
+
 }  // namespace
+
 
 int main(int argc, char** argv) {
     // Below kPrefixBf16Cap the single-sequence path attends to a BF16 K/V prefix while a
@@ -201,6 +387,32 @@ int main(int argc, char** argv) {
                                 ? std::max(256, std::atoi(std::getenv("MULTISEQ_CHECK_MAX_CONTEXT")))
                                 : 4096;
 
+    // Per-session logical capacity, one entry per batch row. Absent, every session gets the
+    // ceiling, which is the homogeneous engine this build replaces. A shorter limit is a limit on
+    // that sequence, not on the batch: with two windows differing, both rows share every step and
+    // each stops where its own declaration says.
+    std::vector<int> windows;
+    if (const char* env = std::getenv("MULTISEQ_CHECK_WINDOWS"); env && *env) {
+        std::string spec = env;
+        std::size_t start = 0;
+        while (start <= spec.size()) {
+            const std::size_t comma = spec.find(',', start);
+            const std::string piece =
+                spec.substr(start, comma == std::string::npos ? comma : comma - start);
+            if (!piece.empty()) windows.push_back(std::atoi(piece.c_str()));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
+    if (windows.empty()) windows.assign(static_cast<std::size_t>(batch), max_context);
+    windows.resize(static_cast<std::size_t>(batch), windows.front());
+    for (auto& w : windows) {
+        if (w < 8) w = 8;
+        if (w > max_context)
+            std::fprintf(stderr, "window %d clamps to max_context %d\n", w, max_context);
+        w = std::min(w, max_context);
+    }
+
     // Transition mode drives the batch through 1 -> 2 -> 4 -> 2 -> 1 with a resident session
     // that survives every change of composition.
     //
@@ -239,6 +451,8 @@ int main(int argc, char** argv) {
 
     std::printf("multiseq_check batch=%d steps=%d max_context=%d lengths=", batch, steps, max_context);
     for (int i = 0; i < batch; ++i) std::printf("%s%d", i ? "," : "", lengths[static_cast<std::size_t>(i)]);
+    std::printf(" windows=");
+    for (int i = 0; i < batch; ++i) std::printf("%s%d", i ? "," : "", windows[static_cast<std::size_t>(i)]);
     std::printf("\n");
 
     std::vector<PromptRun> reference(static_cast<std::size_t>(batch));
@@ -417,6 +631,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "multi-sequence backend not enabled\n");
             return 2;
         }
+        // Probed once per walk, on the backend the walk will use, before any sequence exists.
+        bool contract_ok = true;
+        probe_window_contract(*backend, windows, max_context, contract_ok);
         using Session = server::IServingBackend::Session;
         // The tool-call walk retires one sequence and admits a newcomer into the row it frees,
         // so it needs one session more than the batch holds; every other walk needs `batch`.
@@ -438,7 +655,9 @@ int main(int argc, char** argv) {
 
         bool ok = true;
         const auto admit = [&](int i) {
-            live[i] = backend->create_session().release();
+            live[i] = backend->create_session(
+                          windows[static_cast<std::size_t>(std::min(i, batch - 1))])
+                          .release();
             prefill[i] = backend->forward_last_logits(*live[i], prompts[i]);
             feed[i].assign(1, argmax(prefill[i]));
             // The prompt goes through the same single-sequence prefill lane as the reference,
@@ -742,6 +961,8 @@ int main(int argc, char** argv) {
                         "the scheduler\n");
             ok = false;
         }
+        print_page_memory(*backend, "transitions", ok);
+        ok = ok && contract_ok;
         std::printf("continuous_batching transitions %s\n", ok ? "PASS" : "FAIL");
         std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
         for (int i = 0; i < planned; ++i) {
@@ -751,6 +972,9 @@ int main(int argc, char** argv) {
     }
 
     std::vector<PromptRun> batched(static_cast<std::size_t>(batch));
+    // The window contract is probed inside the batched block, on the backend that will serve the
+    // batch, so its verdict has to outlive that block to reach the final PASS/FAIL.
+    bool window_contract_ok = true;
     {
         std::printf("loading multi-sequence backend\n");
         std::fflush(stdout);
@@ -759,10 +983,36 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "multi-sequence backend not enabled\n");
             return 2;
         }
+        // Probed once per walk, on the backend the walk will use, before any sequence exists.
+        probe_window_contract(*backend, windows, max_context, window_contract_ok);
+        if (std::getenv("MULTISEQ_CHECK_LIMIT_PROBE") != nullptr) {
+            // A short prompt with barely enough room to generate. The probe admits, draws what
+            // the declaration allows, and is stopped by the limit itself; the batch is empty
+            // again by the time it returns, so the walk below starts from a clean state.
+            const auto probe_prompt = make_prompt(*backend, std::min(lengths[0], 256), 1);
+            if (!probe_limit_stops_generation(*backend, probe_prompt, /*room=*/6)) {
+                window_contract_ok = false;
+            }
+        }
+        // The logits dump is a flat list of every batched step the backend ran, and the probe
+        // above ran some of its own. Every index below is relative to where the walk starts, or
+        // a row would be compared against another sequence's step.
+        const int logits_base = qwen4_multi_sequence_step_logits_count(*backend);
         std::vector<std::vector<std::int32_t>> prompts;
         for (int i = 0; i < batch; ++i) {
             prompts.push_back(make_prompt(*backend, lengths[static_cast<std::size_t>(i)],
                                           same_prompt ? 1 : i + 1));
+        }
+        if (std::getenv("MULTISEQ_CHECK_OOM_PROBE") != nullptr) {
+            // Its own mode: the point of the run is what happens when the device refuses, and a
+            // walk that keeps asking afterwards would report the refusal as a failure of the
+            // walk. `HOMEENGINE_PAGE_POOL_LIMIT_MIB` decides how much the paged state may take,
+            // so the same binary covers "it fits" and "it does not".
+            probe_exhaustion(*backend, prompts[0], reference[0], window_contract_ok);
+            std::printf("exhaustion probe: %s\n",
+                        window_contract_ok ? "PASS" : "FAIL");
+            std::printf("MULTISEQ_CHECK: %s\n", window_contract_ok ? "PASS" : "FAIL");
+            return window_contract_ok ? 0 : 1;
         }
         std::vector<server::IServingBackend::Session*> sessions;
         std::vector<std::vector<std::int32_t>> next(static_cast<std::size_t>(batch));
@@ -776,7 +1026,8 @@ int main(int argc, char** argv) {
             std::vector<std::thread> workers;
             workers.reserve(static_cast<std::size_t>(batch));
             for (int i = 0; i < batch; ++i) {
-                sessions.push_back(backend->create_session().release());
+                sessions.push_back(
+                    backend->create_session(windows[static_cast<std::size_t>(i)]).release());
                 workers.emplace_back([&, i] {
                     std::this_thread::sleep_for(std::chrono::milliseconds(i * stagger_ms));
                     std::vector<float> logits = backend->forward_last_logits(
@@ -887,7 +1138,8 @@ int main(int argc, char** argv) {
             return ok ? 0 : 1;
         }
         for (int i = 0; i < batch; ++i) {
-            sessions.push_back(backend->create_session().release());
+            sessions.push_back(
+                backend->create_session(windows[static_cast<std::size_t>(i)]).release());
             std::vector<float> logits = backend->forward_last_logits(
                 *sessions[static_cast<std::size_t>(i)], prompts[static_cast<std::size_t>(i)]);
             PromptRun& run = batched[static_cast<std::size_t>(i)];
@@ -932,7 +1184,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        const int recorded = qwen4_multi_sequence_step_logits_count(*backend);
+        const int recorded = qwen4_multi_sequence_step_logits_count(*backend) - logits_base;
         std::printf("batched steps recorded=%d expected=%d\n", recorded, steps - 1);
         std::fflush(stdout);
         for (int i = 0; i < batch; ++i) {
@@ -940,9 +1192,18 @@ int main(int argc, char** argv) {
             run.tokens = produced[static_cast<std::size_t>(i)];
             for (int step = 0; step < recorded; ++step) {
                 run.step_logits.push_back(
-                    qwen4_multi_sequence_take_step_logits(*backend, step, i));
+                    qwen4_multi_sequence_take_step_logits(*backend, logits_base + step, i));
             }
         }
+        // What each sequence was actually granted, and what the device is holding for the batch
+        // while every one of them is still resident.
+        for (int i = 0; i < batch; ++i) {
+            std::printf("session %d declared_window=%d granted_window=%d prompt=%d steps=%d\n", i,
+                        windows[static_cast<std::size_t>(i)],
+                        server::qwen4_session_context_limit(*sessions[static_cast<std::size_t>(i)]),
+                        lengths[static_cast<std::size_t>(i)], steps - 1);
+        }
+        print_page_memory(*backend, "batched", window_contract_ok);
         for (auto* session : sessions) {
             backend->destroy_session(*session);
             delete session;
@@ -1048,6 +1309,7 @@ int main(int argc, char** argv) {
     }
     std::printf("greedy_tokens %d/%d identical\n", matching_tokens, total_tokens);
     if (total_tokens > 0 && matching_tokens != total_tokens) ok = false;
+    ok = ok && window_contract_ok;
     std::printf("MULTISEQ_CHECK: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

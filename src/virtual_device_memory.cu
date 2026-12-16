@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -84,7 +85,12 @@ DevicePagePool& DevicePagePool::for_device(int device) {
 }
 
 DevicePagePool::DevicePagePool(int device)
-    : device_(device), chunk_bytes_(device_page_granularity(device)) {}
+    : device_(device), chunk_bytes_(device_page_granularity(device)) {
+    if (const char* limit = std::getenv("HOMEENGINE_PAGE_POOL_LIMIT_MIB"); limit && *limit) {
+        const long mib = std::atol(limit);
+        chunk_limit_ = mib > 0 ? static_cast<std::size_t>(mib) * 1024 * 1024 : 0;
+    }
+}
 
 CUmemGenericAllocationHandle DevicePagePool::try_acquire() {
     DeviceGuard guard(device_);
@@ -94,6 +100,14 @@ CUmemGenericAllocationHandle DevicePagePool::try_acquire() {
         ++chunks_reused_;
         ++pages_mapped_;
         return handle;
+    }
+    // A qualification control: a ceiling on how much the paged state may take from the driver,
+    // so the path a full device takes can be exercised on a card that is not full. It bounds
+    // allocation, not occupation: a chunk a retired row gave back is still handed out, exactly
+    // as a real device would hand it out. Nothing in production sets it.
+    if (chunk_limit_ != 0 && live_chunks_ * chunk_bytes_ >= chunk_limit_) {
+        ++chunks_denied_;
+        return 0;
     }
     auto prop = allocation_prop(device_);
     CUmemGenericAllocationHandle handle = 0;

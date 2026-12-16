@@ -110,6 +110,8 @@ private:
     std::size_t peak_live_chunks_ = 0;
     std::vector<CUmemGenericAllocationHandle> idle_;
     std::size_t reserved_bytes_ = 0;
+    // 0 disables it. Set from HOMEENGINE_PAGE_POOL_LIMIT_MIB.
+    std::size_t chunk_limit_ = 0;
 };
 
 // A [rows, row_bytes] device array whose virtual extent is reserved once and whose physical

@@ -113,18 +113,29 @@ long rss_mib() {
 // What the device page pool did on each GPU: how many 2 MiB chunks the driver was asked for, how
 // many of those requests were served from a chunk a retired row had given back, and how much is
 // mapped right now. A paged state that never reuses is a paged state that never pays off.
-void print_page_pools() {
+//
+// Three byte figures, because they answer three different questions and a report that conflates
+// them overstates what a batch costs: `mapped` is what the sequences hold, `idle` is what the pool
+// retains for the next row without giving it back, and `reserved` is the address space the
+// declared windows take -- the number a 512K window makes large and VRAM does not.
+void print_page_pools(const char* tag) {
     for (int device = 0; device < 2; ++device) {
         const auto stats = cuda::DevicePagePool::for_device(device).stats();
         std::printf(
-            "page_pool device=%d chunk_mib=%.2f created=%llu reused=%llu released=%llu "
-            "mapped_bytes=%zu live_mib=%.1f peak_mib=%.1f\n",
-            device, static_cast<double>(stats.chunk_bytes) / 1048576.0,
+            "page_pool %s device=%d chunk_mib=%.2f reserved_mib=%.1f mapped_mib=%.1f idle_mib=%.1f "
+            "live_mib=%.1f peak_mib=%.1f created=%llu reused=%llu released=%llu pages=%llu "
+            "denied=%llu\n",
+            tag, device, static_cast<double>(stats.chunk_bytes) / 1048576.0,
+            static_cast<double>(stats.reserved_bytes) / 1048576.0,
+            static_cast<double>(stats.mapped_bytes) / 1048576.0,
+            static_cast<double>(stats.idle_bytes) / 1048576.0,
+            static_cast<double>(stats.live_bytes) / 1048576.0,
+            static_cast<double>(stats.peak_live_bytes) / 1048576.0,
             static_cast<unsigned long long>(stats.chunks_created),
             static_cast<unsigned long long>(stats.chunks_reused),
-            static_cast<unsigned long long>(stats.chunks_released), stats.live_bytes,
-            static_cast<double>(stats.live_bytes) / 1048576.0,
-            static_cast<double>(stats.peak_live_bytes) / 1048576.0);
+            static_cast<unsigned long long>(stats.chunks_released),
+            static_cast<unsigned long long>(stats.pages_mapped),
+            static_cast<unsigned long long>(stats.chunks_denied));
     }
     std::fflush(stdout);
 }
@@ -237,13 +248,31 @@ int main(int argc, char** argv) {
         std::printf("%s%d", i ? "," : "", concurrencies[i]);
     }
     std::printf("\n");
+    // Per-session logical capacity, one entry per concurrent request. Unset, every session asks
+    // for the ceiling, which is the homogeneous engine. A list shorter than the widest
+    // concurrency repeats its last entry, so `BENCH_WINDOWS=524288` followed by
+    // `131072,131072,131072` describes one main sequence and three subagents in one batch.
+    std::vector<int> windows;
+    if (const char* env = std::getenv("BENCH_WINDOWS"); env && *env) windows = parse_list(env);
+    if (!windows.empty()) {
+        std::printf("windows=");
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            std::printf("%s%d", i ? "," : "", windows[i]);
+        }
+        std::printf("\n");
+    }
+    const auto window_for = [&](int row) {
+        if (windows.empty()) return max_context;
+        const int index = std::min<int>(row, static_cast<int>(windows.size()) - 1);
+        return std::clamp(windows[static_cast<std::size_t>(index)], 8, max_context);
+    };
     std::fflush(stdout);
 
     auto backend = server::create_qwen4_looped_backend(cfg);
     const bool batching = backend->concurrent_forward();
     std::printf("resident_after_construction_mib=%s\n",
                 format_per_device(vram_used_mib_per_device()).c_str());
-    print_page_pools();
+    print_page_pools("after_build");
     std::fflush(stdout);
     std::printf("backend batched=%d provisioned_rows=%d vocab=%d context_window=%d\n",
                 batching ? 1 : 0, qwen4_multi_sequence_rows(*backend), backend->vocab_size(),
@@ -267,7 +296,14 @@ int main(int argc, char** argv) {
                 prompts.reserve(static_cast<std::size_t>(concurrency));
                 first_logits.reserve(static_cast<std::size_t>(concurrency));
                 for (int i = 0; i < concurrency; ++i) {
-                    sessions.push_back(backend->create_session());
+                    if (context + steps + 1 > window_for(i)) {
+                        throw std::runtime_error(
+                            "row " + std::to_string(i) + " declares " +
+                            std::to_string(window_for(i)) + " tokens, which cannot hold a " +
+                            std::to_string(context) + "-token prompt plus " +
+                            std::to_string(steps) + " steps");
+                    }
+                    sessions.push_back(backend->create_session(window_for(i)));
                     prompts.push_back(
                         make_prompt(*backend, context, i + 1 + 64 * concurrency));
                 }
@@ -289,6 +325,20 @@ int main(int argc, char** argv) {
                 config.prefill_tokens_per_s =
                     static_cast<double>(context) * concurrency /
                     (config.prefill_ms_total / 1000.0);
+
+                // The window each sequence was actually granted, and what the device holds once
+                // every prompt is materialised. This is the sample the pre-decode footprint comes
+                // from: after retirement the rows have given their pages back, so a report built
+                // only from that instant understates what a live batch costs.
+                std::printf("ctx=%d conc=%d granted_windows=", context, concurrency);
+                for (int i = 0; i < concurrency; ++i) {
+                    std::printf("%s%d", i ? "," : "",
+                                server::qwen4_session_context_limit(
+                                    *sessions[static_cast<std::size_t>(i)]));
+                }
+                std::printf("\n");
+                print_page_pools("after_prefill");
+                std::fflush(stdout);
 
                 std::vector<std::int32_t> next_token(static_cast<std::size_t>(concurrency), -1);
                 for (int i = 0; i < concurrency; ++i) {
@@ -434,7 +484,7 @@ int main(int argc, char** argv) {
                 // reuse counts move or fail to.
                 std::printf("ctx=%d conc=%d retired: ", context, concurrency);
                 std::fflush(stdout);
-                print_page_pools();
+                print_page_pools("after_retire");
             } catch (const std::exception& error) {
                 std::printf("ctx=%d conc=%d: %s\n", context, concurrency, error.what());
                 std::fflush(stdout);
