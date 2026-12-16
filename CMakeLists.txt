@@ -149,6 +149,13 @@ target_include_directories(qwen4_multiseq_check PRIVATE include)
 target_link_libraries(qwen4_multiseq_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_multiseq_check PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(qwen4_context_pressure
+    benchmarks/qwen4_context_pressure.cu
+)
+target_include_directories(qwen4_context_pressure PRIVATE include)
+target_link_libraries(qwen4_context_pressure PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
+set_target_properties(qwen4_context_pressure PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(qwen4_multiseq_bench
     benchmarks/qwen4_multiseq_bench.cu
 )

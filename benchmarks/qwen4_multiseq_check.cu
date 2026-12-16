@@ -246,6 +246,123 @@ bool probe_limit_stops_generation(server::IServingBackend& backend,
     return exact;
 }
 
+// The same contract at the scale the declarations are for. A windup phase leaves every session
+// holding exactly the tokens its own window allows, at four different absolute positions, so the
+// next draw has to be refused by each session's declaration and by nothing else. What separates
+// that from an allocation failure landing in the same place is that nothing is launched: the step
+// dump does not grow, no page is asked for, and no byte is mapped.
+bool probe_declared_limits(server::IServingBackend& backend,
+                           const std::vector<server::IServingBackend::Session*>& sessions,
+                           const std::vector<int>& declared, const std::vector<int>& draws_left) {
+    bool ok = true;
+    for (std::size_t i = 0; i < sessions.size(); ++i) {
+        const int allowed = draws_left[i];
+        int drawn = 0;
+        bool stopped = false;
+        bool device = false;
+        bool unexpected = false;
+        // The draws the declaration still allows are taken here, one at a time, and the draw after
+        // them is the one that has to be refused. Taking them rather than assuming the phase already
+        // did is what makes the count below the session's own arithmetic instead of the harness's.
+        for (int attempt = 0; attempt <= allowed; ++attempt) {
+            const auto mem_before = server::qwen4_multi_sequence_memory(backend);
+            const int steps_before = server::qwen4_multi_sequence_step_logits_count(backend);
+            server::IServingBackend::NextTokenRequest request;
+            request.temperature = 0.0f;
+            server::IServingBackend::NextTokenResult result;
+            try {
+                if (!backend.forward_next_token_ex(*sessions[i], {1000 + static_cast<int>(i)},
+                                                  request, result)) {
+                    std::printf("declared limit: session %zu was not served and not refused\n", i);
+                    unexpected = true;
+                    break;
+                }
+                ++drawn;
+            } catch (const std::length_error& e) {
+                stopped = true;
+                // Nothing may have run for this attempt: a refused draw that still launched, mapped
+                // or recorded would be a draw the sequence paid for and did not get.
+                const auto mem_after = server::qwen4_multi_sequence_memory(backend);
+                if (server::qwen4_multi_sequence_step_logits_count(backend) != steps_before) {
+                    std::printf("declared limit: session %zu recorded a step while refusing (FAIL)\n",
+                                i);
+                    ok = false;
+                }
+                for (std::size_t rank = 0; rank < mem_after.size(); ++rank) {
+                    if (mem_after[rank].chunks_denied != mem_before[rank].chunks_denied) {
+                        std::printf("declared limit: session %zu asked the device for a page while "
+                                    "refusing (FAIL)\n", i);
+                        ok = false;
+                    }
+                    if (mem_after[rank].mapped_bytes != mem_before[rank].mapped_bytes) {
+                        std::printf("declared limit: session %zu mapped bytes while refusing (FAIL)\n",
+                                    i);
+                        ok = false;
+                    }
+                }
+                std::printf("declared limit: session %zu stopped by its own declaration (%d tokens) "
+                            "after drawing the %d it still had: %s\n", i, declared[i], drawn,
+                            e.what());
+                break;
+            } catch (const std::bad_alloc& e) {
+                device = true;
+                std::printf("declared limit: session %zu was stopped by the DEVICE, not by its "
+                            "declaration: %s\n", i, e.what());
+                break;
+            } catch (const std::exception& e) {
+                unexpected = true;
+                std::printf("declared limit: session %zu threw an unexpected failure: %s\n", i,
+                            e.what());
+                break;
+            }
+        }
+        if (device || unexpected) ok = false;
+        if (!stopped) {
+            if (!device && !unexpected) {
+                std::printf("declared limit: session %zu drew past its declaration (FAIL)\n", i);
+            }
+            ok = false;
+        } else if (drawn != allowed) {
+            std::printf("declared limit: session %zu drew %d where its declaration allowed %d "
+                        "(FAIL)\n", i, drawn, allowed);
+            ok = false;
+        }
+    }
+    std::printf("declared limit: %s\n", ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return ok;
+}
+
+// A prompt that fills a declaration exactly cannot also draw a token, so the prefill lane has to
+// refuse it -- again before a chunk runs. This is the end of the contract the batched probe cannot
+// reach: the session that would have been legal one token shorter.
+bool probe_prompt_fills_declaration(server::IServingBackend& backend, int window) {
+    auto* session = backend.create_session(window).release();
+    struct Owned {
+        server::IServingBackend& b;
+        server::IServingBackend::Session* s;
+        ~Owned() {
+            b.destroy_session(*s);
+            delete s;
+        }
+    } guard{backend, session};
+    std::vector<std::int32_t> prompt(static_cast<std::size_t>(window), 1000);
+    try {
+        (void)backend.forward_last_logits(*session, prompt);
+    } catch (const std::length_error& e) {
+        std::printf("prefill contract: a %d-token prompt on a %d-token window was refused: %s\n",
+                    window, window, e.what());
+        return true;
+    } catch (const std::exception& e) {
+        std::printf("prefill contract: a full-window prompt threw an unexpected failure: %s\n",
+                    e.what());
+        return false;
+    }
+    std::printf("prefill contract: a %d-token prompt on a %d-token window was ACCEPTED (FAIL)\n",
+                window, window);
+    return false;
+}
+
 // A device that runs out has to refuse, not corrupt. Two attempts with the same prompt: the first
 // runs against whatever the device will give it, the second after the first session retired and
 // handed its pages back. What is being checked is that the stop is a typed allocation failure
@@ -413,6 +530,34 @@ int main(int argc, char** argv) {
         w = std::min(w, max_context);
     }
 
+    // Windup: stop approaching the declarations and reach them. A steady phase runs the same number
+    // of draws for every row, so a prompt set to `window - phase_steps` leaves each session exactly
+    // its own limit at the last step and one draw short of it before -- and the rows then sit at
+    // four different absolute positions, which is the mix a per-session limit exists for. A run that
+    // only ever approached the limit never put a sequence at it, and a reduction claimed from such a
+    // run is a bound rather than a measurement.
+    const bool windup = std::getenv("MULTISEQ_CHECK_WINDUP") != nullptr;
+    const int windup_steps = 3 * std::max(1, (steps - 2) / 3);
+    if (windup) {
+        if (std::getenv("MULTISEQ_CHECK_WINDOWS") == nullptr) {
+            std::fprintf(stderr, "MULTISEQ_CHECK_WINDUP needs an explicit MULTISEQ_CHECK_WINDOWS\n");
+            return 2;
+        }
+        for (int i = 0; i < batch; ++i) {
+            const int window = windows[static_cast<std::size_t>(i)];
+            if (window <= windup_steps + 8) {
+                std::fprintf(stderr,
+                             "MULTISEQ_CHECK_WINDUP: window %d leaves no room for a %d-step "
+                             "windup\n", window, windup_steps);
+                return 2;
+            }
+            // One token short of `window - windup_steps`: the single-sequence route reserves a token
+            // of headroom to draw in, so it can only feed `limit - 1` tokens and the reference has
+            // to reach the row the walk reads last.
+            lengths[static_cast<std::size_t>(i)] = window - windup_steps - 1;
+        }
+    }
+
     // Transition mode drives the batch through 1 -> 2 -> 4 -> 2 -> 1 with a resident session
     // that survives every change of composition.
     //
@@ -438,7 +583,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "MULTISEQ_CHECK_TRANSITIONS needs batch=4, got %d\n", batch);
             return 2;
         }
-        if (!ragged) {
+        // A windup walk is heterogeneous by construction: each row is set to its own window's
+        // limit, so equalising the lengths would give four rows the same prompt and only the widest
+        // window would ever be reached.
+        if (!ragged && !windup) {
             for (auto& len : lengths) len = lengths[0];
         }
     }
@@ -455,6 +603,10 @@ int main(int argc, char** argv) {
     for (int i = 0; i < batch; ++i) std::printf("%s%d", i ? "," : "", windows[static_cast<std::size_t>(i)]);
     std::printf("\n");
 
+    // A windup walk reads reference rows 0..windup_steps and tokens 0..windup_steps-1, which is one
+    // forward more than the draws it makes. Running the whole `steps` would push the widest window
+    // one token past its own declaration -- the reference is a mono session and is held to it too.
+    const int ref_steps = windup ? windup_steps + 1 : steps;
     std::vector<PromptRun> reference(static_cast<std::size_t>(batch));
     std::string spec;
     for (int i = 0; i < batch; ++i) {
@@ -473,7 +625,7 @@ int main(int argc, char** argv) {
     // their slot. Identical logits across rows are then a hard requirement, and a per-row
     // kernel bug shows up without any reference run.
     const bool same_prompt = std::getenv("MULTISEQ_CHECK_SAME_PROMPT") != nullptr ||
-                             (transitions && !ragged);
+                             (transitions && !ragged && !windup);
     // Continuous-batching mode: requests are admitted *while* others decode and retire at
     // different steps, so slots are freed and reused under load. Combined with identical
     // prompts the acceptance test is exact -- greedy decoding of the same prompt in the same
@@ -567,7 +719,7 @@ int main(int argc, char** argv) {
             run.step_logits.push_back(logits);
             std::int32_t token = argmax(logits);
             run.tokens.push_back(token);
-            for (int step = 1; step < steps; ++step) {
+            for (int step = 1; step < ref_steps; ++step) {
                 logits = backend->forward_last_logits(*session, {token});
                 run.step_logits.push_back(logits);
                 token = argmax(logits);
@@ -878,6 +1030,33 @@ int main(int argc, char** argv) {
             for (int i = 0; i < batch; ++i) all[static_cast<std::size_t>(i)] = i;
             run_phase("S", all);
             for (auto& count : expect) count = phase_steps;
+            if (windup) {
+                if (phase_steps != windup_steps) {
+                    std::fprintf(stderr, "windup scheduled %d steps but the phase runs %d\n",
+                                 windup_steps, phase_steps);
+                    return 2;
+                }
+                std::printf("windup: every row has drawn to its own limit, at positions ");
+                for (int i = 0; i < batch; ++i) {
+                    std::printf("%s%d", i ? "," : "", windows[static_cast<std::size_t>(i)]);
+                }
+                std::printf(" tokens\n");
+                std::vector<Session*> reached;
+                std::vector<int> declared;
+                std::vector<int> draws_left;
+                for (int index : all) {
+                    if (live[index] == nullptr) continue;
+                    const int window = windows[static_cast<std::size_t>(index)];
+                    const int held = lengths[static_cast<std::size_t>(index)] + phase_steps;
+                    reached.push_back(live[index]);
+                    declared.push_back(window);
+                    draws_left.push_back(window - held);
+                }
+                if (!probe_declared_limits(*backend, reached, declared, draws_left)) ok = false;
+                // The ceiling itself, not a session below it: one token more than the widest
+                // declaration can hold is refused before a chunk runs.
+                if (!probe_prompt_fills_declaration(*backend, max_context)) ok = false;
+            }
         } else if (toolcall) {
             // Full batch first, then one pair stops submitting for a whole phase -- a request
             // waiting on a tool result -- while the other pair decodes, and then the roles
