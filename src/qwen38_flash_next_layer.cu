@@ -5010,7 +5010,18 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         throw std::invalid_argument(
             "multi-sequence QSA requires contiguous per-row caches and no step mask");
     }
-    if (state.current_seq_len + seq_len > state.max_seq_len) {
+    // In a multi-sequence batch every row has its own cache and its own cursor, so what a step has to
+    // fit is the longest row *it* advances, not the longest row in the batch. A sequence that has
+    // reached the ceiling stops itself and the rows below it keep drawing; bounding the step by the
+    // batch's longest row would stop them too, at a length none of them is at.
+    int past_len = state.current_seq_len;
+    if (per_row && batch_size < state.batch_size) {
+        past_len = 0;
+        for (int row = 0; row < batch_size; ++row) {
+            past_len = std::max(past_len, state.row_length(row));
+        }
+    }
+    if (past_len + seq_len > state.max_seq_len) {
         throw std::out_of_range("forward: sequence length exceeds QsaLayerState::max_seq_len");
     }
 
@@ -5026,7 +5037,6 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
                                   capture == cudaStreamCaptureStatusNone);
     }
     cuda::DeviceGuard guard(config_.device_id);
-    const int past_len = state.current_seq_len;
     const int total_kv_len = past_len + seq_len;
     const int m = batch_size * seq_len;
     const int H = config_.hidden_size;

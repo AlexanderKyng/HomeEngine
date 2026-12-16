@@ -2570,6 +2570,10 @@ public:
         return out;
     }
 
+    [[nodiscard]] int prefill_lane_tokens() const {
+        return ms_prefill_session_ ? ms_prefill_session_->sequence_len : 0;
+    }
+
     // Hands every idle chunk back to the driver. Mapped pages belong to a live reservation and are
     // not touched.
     std::size_t release_idle_pages() {
@@ -2712,8 +2716,17 @@ private:
         }
         if (slot < 0) throw std::runtime_error("qwen4 multi-sequence: no free batch row");
         cuda::DeviceGuard guard(cfg_.devices[0]);
-        executor_->copy_row(ms_batch_, slot, ms_prefill_session_->state, 0);
-        executor_->reset_row(ms_prefill_session_->state, 0);
+        // The prompt is on the lane until the row it becomes holds it. A device that refuses the
+        // copy leaves the row as it found it -- grow_row unwinds what it mapped -- but it also
+        // leaves the lane holding a whole prompt, and the next sequence to prefill would build on
+        // top of a prefix that belongs to nobody. The lane is dropped before the failure travels.
+        try {
+            executor_->copy_row(ms_batch_, slot, ms_prefill_session_->state, 0);
+            executor_->reset_row(ms_prefill_session_->state, 0);
+        } catch (...) {
+            reset_prefill_lane_locked();
+            throw;
+        }
         ms_slots_[static_cast<std::size_t>(slot)] = &session;
         session.slot = slot;
         // A freshly admitted row counts as decoding from this instant: the batching window
@@ -3217,8 +3230,13 @@ private:
         } else {
             const bool captured_now = !captured;
             std::array<cudaGraphExec_t, 2> graphs{nullptr, nullptr};
-            bool replay = captured;
-            if (captured_now && ms_eager_widths_.count(n) == 0) {
+            bool replay = false;
+            if (captured) {
+                // The width already has a graph: the lookup is a map read, and it is what makes this
+                // a replay rather than a capture.
+                graphs = decode_graph_for(n);
+                replay = true;
+            } else if (ms_eager_widths_.count(n) == 0) {
                 ms_trace("capturing width", n);
                 try {
                     graphs = decode_graph_for(n);
@@ -3492,6 +3510,20 @@ private:
             (void)cudaGraphDestroy(g0);
             (void)cudaGraphDestroy(g1);
         } catch (...) {
+            // A capture that failed after `cudaStreamBeginCapture` leaves its stream recording, and
+            // every later call on that stream that is illegal inside a capture fails -- a row swap,
+            // an allocation, a plain kernel launch -- long after this frame is gone. The half-built
+            // capture is closed here whether or not there is anything to keep.
+            cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+            for (cudaStream_t each : {stream, stream1}) {
+                if (cudaStreamIsCapturing(each, &capturing) == cudaSuccess &&
+                    capturing != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t discarded = nullptr;
+                    (void)cudaStreamEndCapture(each, &discarded);
+                    if (discarded) (void)cudaGraphDestroy(discarded);
+                }
+            }
+            cudaGetLastError();
             if (g0) (void)cudaGraphDestroy(g0);
             if (g1) (void)cudaGraphDestroy(g1);
             for (auto* e : exec) {
@@ -4072,6 +4104,11 @@ int qwen4_session_context_limit(const IServingBackend::Session& session) {
 std::array<Qwen4PageMemory, 2> qwen4_multi_sequence_memory(const IServingBackend& backend) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
     return qwen4 == nullptr ? std::array<Qwen4PageMemory, 2>{} : qwen4->page_memory();
+}
+
+int qwen4_prefill_lane_tokens(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : qwen4->prefill_lane_tokens();
 }
 
 std::size_t qwen4_release_idle_pages(IServingBackend& backend) {
