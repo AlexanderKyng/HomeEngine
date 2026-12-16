@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace homeengine::runtime {
@@ -86,6 +87,44 @@ struct QsaAttentionConfig {
     }
 };
 
+// Interleaved M-RoPE cos/sin tables.
+//
+// The table is a pure function of the position and the RoPE parameters, so every QSA layer that
+// attends to the same positions reads the same bytes. One owner per *state set* therefore
+// replaces one copy per layer, which is what the ten QSA layers used to hold. It is not one
+// owner per rank: the shared batch and the single-row prefill lane both index row 0 with their
+// own sequence's positions, so they cannot read one table.
+struct QsaRopeTables {
+    cuda::DeviceTensor pos_cos;  // [B, max_seq_len, half_rotary_dim] BF16
+    cuda::DeviceTensor pos_sin;  // [B, max_seq_len, half_rotary_dim] BF16
+    int batch_size = 0;
+    int max_seq_len = 0;
+
+    [[nodiscard]] static std::shared_ptr<QsaRopeTables> make(cuda::DeviceBufferPool& pool,
+                                                             int batch,
+                                                             int max_seq,
+                                                             const QsaAttentionConfig& cfg);
+
+    // The table is only zeroed when something has written it since the last reset: a state set
+    // holds one table shared by ten layers, and each layer resetting it would repeat the same
+    // memset ten times.
+    void reset(cudaStream_t stream = nullptr);
+
+    // A step hands every QSA layer of a state set the same positions with the same parameters,
+    // so the second layer through would recompute exactly what the first one wrote. The owner of
+    // the step clears this before the layers run and the first one to arrive sets it.
+    void begin_step() noexcept { step_written_ = false; }
+    [[nodiscard]] bool step_written() const noexcept { return step_written_; }
+    void note_written() noexcept {
+        written_ = true;
+        step_written_ = true;
+    }
+
+private:
+    bool written_ = false;
+    bool step_written_ = false;
+};
+
 struct QsaLayerState {
     cuda::DeviceTensor k_cache;          // [B, max_seq_len, num_kv_heads, head_dim] BF16
     cuda::DeviceTensor v_cache;          // [B, max_seq_len, num_kv_heads, head_dim] BF16
@@ -97,8 +136,8 @@ struct QsaLayerState {
     cuda::DeviceTensor v_bf16_prefix;    // [B, 256, num_kv_heads, head_dim] BF16 (native K8V8 only)
     cuda::DeviceTensor indexer_k_cache;  // [B, max_seq_len, indexer_head_dim] BF16 (unrotated raw)
     cuda::DeviceTensor block_keys;       // [B, max_blocks, indexer_head_dim] BF16 (cached pooled indexer keys)
-    cuda::DeviceTensor pos_cos;          // [B, max_seq_len, half_rotary_dim] BF16
-    cuda::DeviceTensor pos_sin;          // [B, max_seq_len, half_rotary_dim] BF16
+    // M-RoPE tables this state reads. One table per state set, not per layer: see QsaRopeTables.
+    std::shared_ptr<QsaRopeTables> rope;
     cuda::DeviceTensor valid_mask;       // [B, max_seq_len] U8 (1 = valid, 0 = masked/padding)
     // Per-row device-side past length. Shape is [B]: batch row b owns the KV prefix
     // [0, d_past_len[b]) of its own cache slab, so rows may sit at different lengths.
@@ -134,11 +173,19 @@ struct QsaLayerState {
     // authoritative length and the kernels read the device cursor per row.
     [[nodiscard]] bool multi_sequence() const noexcept { return batch_size > 1; }
 
+    // Adopts `shared` when the caller owns one table for a whole state set, and otherwise
+    // allocates a private table from `pool` so a lone layer keeps the previous behaviour.
     void allocate(cuda::DeviceBufferPool& pool,
                   int batch,
                   int max_seq,
-                  const QsaAttentionConfig& cfg);
+                  const QsaAttentionConfig& cfg,
+                  std::shared_ptr<QsaRopeTables> shared = nullptr);
     void reset(cudaStream_t stream = nullptr);
+
+    [[nodiscard]] cuda::DeviceTensor& pos_cos() noexcept { return rope->pos_cos; }
+    [[nodiscard]] cuda::DeviceTensor& pos_sin() noexcept { return rope->pos_sin; }
+    [[nodiscard]] const cuda::DeviceTensor& pos_cos() const noexcept { return rope->pos_cos; }
+    [[nodiscard]] const cuda::DeviceTensor& pos_sin() const noexcept { return rope->pos_sin; }
 };
 
 // Selects the INT8-only QSA cache and attention path at startup (default on;

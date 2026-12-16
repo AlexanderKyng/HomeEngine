@@ -2077,10 +2077,46 @@ bool qsa_kv_k8v8_enabled() noexcept {
     return enabled;
 }
 
+std::shared_ptr<QsaRopeTables> QsaRopeTables::make(cuda::DeviceBufferPool& pool,
+                                                   int batch,
+                                                   int max_seq,
+                                                   const QsaAttentionConfig& cfg) {
+    if (batch <= 0 || max_seq <= 0) {
+        throw std::invalid_argument("QsaRopeTables::make requires batch > 0 and max_seq > 0");
+    }
+    auto tables = std::make_shared<QsaRopeTables>();
+    tables->batch_size = batch;
+    tables->max_seq_len = max_seq;
+    tables->pos_cos = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::BF16, {batch, max_seq, cfg.half_rotary_dim()});
+    tables->pos_sin = cuda::DeviceTensor::allocate(
+        pool, safetensors::DType::BF16, {batch, max_seq, cfg.half_rotary_dim()});
+    return tables;
+}
+
+void QsaRopeTables::reset(cudaStream_t stream) {
+    if (!written_) return;
+    if (!pos_cos || !pos_sin) {
+        throw std::logic_error("QsaRopeTables::reset called on unallocated tables");
+    }
+    cuda::DeviceGuard guard(pos_cos.device());
+    for (auto* table : {&pos_cos, &pos_sin}) {
+        if (stream != nullptr) {
+            cuda::cuda_check(cudaMemsetAsync(table->data(), 0, table->byte_size(), stream),
+                             "reset shared rope table");
+        } else {
+            cuda::cuda_check(cudaMemset(table->data(), 0, table->byte_size()),
+                             "reset shared rope table");
+        }
+    }
+    written_ = false;
+}
+
 void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
                              int batch,
                              int max_seq,
-                             const QsaAttentionConfig& cfg) {
+                             const QsaAttentionConfig& cfg,
+                             std::shared_ptr<QsaRopeTables> shared) {
     if (batch <= 0 || max_seq <= 0) {
         throw std::invalid_argument("QsaLayerState::allocate requires batch > 0 and max_seq > 0");
     }
@@ -2098,6 +2134,13 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
                         cfg.indexer_block_size != 4 || cfg.indexer_topk_blocks != 512)) {
         throw std::invalid_argument("native QSA K8V8 requires Qwen4 TP=2 attention geometry");
     }
+    // The tables are taken after the configuration is validated, so a rejected geometry still
+    // allocates nothing, and a shared table is checked before the pool hands anything out.
+    rope = shared ? std::move(shared) : QsaRopeTables::make(pool, batch, max_seq, cfg);
+    if (rope->batch_size != batch || rope->max_seq_len != max_seq) {
+        throw std::invalid_argument(
+            "QsaLayerState::allocate: shared RoPE table geometry does not match the state");
+    }
     if (!native_k8v8) {
         k_cache = cuda::DeviceTensor::allocate(
             pool, safetensors::DType::BF16,
@@ -2113,12 +2156,6 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
     block_keys = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::BF16,
         {batch, max_blocks, cfg.indexer_head_dim});
-    pos_cos = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16,
-        {batch, max_seq, cfg.half_rotary_dim()});
-    pos_sin = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16,
-        {batch, max_seq, cfg.half_rotary_dim()});
     valid_mask = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::U8, {batch, max_seq});
     // One cursor per batch row so sequences of different lengths share a launch.
@@ -2152,7 +2189,7 @@ void QsaLayerState::reset(cudaStream_t stream) {
     if ((!qsa_kv_k8v8_enabled() && (!k_cache || !v_cache)) ||
         (qsa_kv_k8v8_enabled() && (!k8_cache || !k8_scales || !v8_cache || !v8_scales)) ||
         (qsa_kv_k8v8_enabled() && (!k_bf16_prefix || !v_bf16_prefix)) ||
-        !indexer_k_cache || !block_keys || !pos_cos || !pos_sin ||
+        !indexer_k_cache || !block_keys || !rope ||
         !valid_mask || !d_past_len) {
         throw std::logic_error("QsaLayerState::reset called on unallocated state");
     }
@@ -2168,8 +2205,7 @@ void QsaLayerState::reset(cudaStream_t stream) {
     if (v_cache) zero_buf(v_cache, "reset qsa v_cache");
     zero_buf(indexer_k_cache, "reset qsa indexer_k_cache");
     zero_buf(block_keys, "reset qsa block_keys");
-    zero_buf(pos_cos, "reset qsa pos_cos");
-    zero_buf(pos_sin, "reset qsa pos_sin");
+    rope->reset(stream);
     zero_buf(valid_mask, "reset qsa valid_mask");
     zero_buf(d_past_len, "reset qsa d_past_len");
     std::fill(row_seq_len.begin(), row_seq_len.end(), 0);

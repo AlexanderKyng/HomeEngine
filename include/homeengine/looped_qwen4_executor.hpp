@@ -5,6 +5,8 @@
 // by reference across passes; only the per-pass recurrent/KV state is duplicated.
 
 #include "homeengine/looped_qwen4.hpp"
+#include "homeengine/qsa_attention.hpp"
+#include "homeengine/qwen38_flash_next_layer.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -23,8 +25,11 @@ public:
     [[nodiscard]] virtual int start_layer() const = 0;
     [[nodiscard]] virtual int layer_count() const = 0;
     // Creates a per-sequence persistent state (GDN recurrent/conv state, QSA KV and
-    // indexer cache owned by this range); returns a state id >= 0.
-    [[nodiscard]] virtual int create_state(int batch_size) = 0;
+    // indexer cache owned by this range); returns a state id >= 0. `rope` is the M-RoPE table of
+    // the state set this range belongs to, shared with every other range of it, so the full
+    // attention layers read one copy instead of one each.
+    [[nodiscard]] virtual int create_state(
+        int batch_size, const std::shared_ptr<runtime::QsaRopeTables>& rope = nullptr) = 0;
     virtual void destroy_state(int state_id) = 0;
     virtual void reset_state(int state_id, cudaStream_t stream) = 0;
     // Persistent state bytes for HUAM accounting.
@@ -55,6 +60,10 @@ struct LoopedQwen4ExecutorConfig {
     int requested_passes = 0;  // 0 -> loop.num_passes; clamped to max_trained_passes
     double loop_cd_omega_override = -1.0;  // < 0 -> use adapter loop_cd_omega
     int device_id = 0;
+    // M-RoPE tables of this rank. create_state() takes one pair per state set and hands it to
+    // every range, which is what makes the ten QSA layers share it. Null keeps the historical
+    // per-layer allocation.
+    std::shared_ptr<runtime::SharedRopeTables> shared_rope;
     // Builds a range covering [start, start+count). Required.
     std::function<std::unique_ptr<ILoopRange>(int start, int count)> range_factory;
 };

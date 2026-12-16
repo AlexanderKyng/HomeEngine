@@ -114,13 +114,16 @@ void LoopedQwen4Executor::ensure_scratch(int batch_size, int seq_len) {
 
 LoopedSequenceState LoopedQwen4Executor::create_state(int batch_size) {
     LoopedSequenceState state;
-    state.prelude_state = prelude_->create_state(batch_size);
-    state.coda_state = coda_->create_state(batch_size);
+    // One M-RoPE table for this state set, taken once here: the ranges of this rank each hold a
+    // single full-attention layer, so a per-range table would restore the ten copies.
+    const auto rope = config_.shared_rope ? config_.shared_rope->take(batch_size) : nullptr;
+    state.prelude_state = prelude_->create_state(batch_size, rope);
+    state.coda_state = coda_->create_state(batch_size, rope);
     state.pass_core_states.resize(schedule_.passes);
     std::size_t per_pass_bytes = 0;
     for (int p = 0; p < schedule_.passes; ++p) {
         for (const auto& seg : core_segments_) {
-            int id = seg->create_state(batch_size);
+            int id = seg->create_state(batch_size, rope);
             state.pass_core_states[p].push_back(id);
             per_pass_bytes += seg->state_bytes(id);
         }

@@ -24,6 +24,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/resource.h>
@@ -1476,6 +1477,7 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
     report.layer_device_ids = impl_->layer_devices;
     if (state) {
         report.ple_state_bytes = state->ple_conv_state.byte_size();
+        std::set<const QsaRopeTables*> shared_rope;
         for (const auto& layer : state->layers) {
             if (layer.kind == LayerKind::Gdn) {
                 report.recurrent_state_bytes += layer.gdn.conv_state.byte_size() +
@@ -1486,8 +1488,13 @@ Qwen38FlashNextTextMemoryReport Qwen38FlashNextTextModel::memory_report(
                     layer.qsa.v8_cache.byte_size() + layer.qsa.v8_scales.byte_size() +
                     layer.qsa.k_bf16_prefix.byte_size() + layer.qsa.v_bf16_prefix.byte_size() +
                     layer.qsa.indexer_k_cache.byte_size() + layer.qsa.block_keys.byte_size() +
-                    layer.qsa.pos_cos.byte_size() + layer.qsa.pos_sin.byte_size() +
                     layer.qsa.valid_mask.byte_size() + layer.qsa.d_past_len.byte_size();
+                // One table serves every QSA layer of a state set, so counting it per layer would
+                // bill the same bytes ten times.
+                if (layer.qsa.rope && shared_rope.insert(layer.qsa.rope.get()).second) {
+                    report.qsa_state_bytes +=
+                        layer.qsa.pos_cos().byte_size() + layer.qsa.pos_sin().byte_size();
+                }
             }
         }
     }

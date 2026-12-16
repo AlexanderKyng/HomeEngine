@@ -1330,10 +1330,11 @@ public:
     [[nodiscard]] int start_layer() const override { return 0; }
     [[nodiscard]] int layer_count() const override { return total_layers_; }
 
-    [[nodiscard]] int create_state(int batch_size) override {
+    [[nodiscard]] int create_state(
+        int batch_size, const std::shared_ptr<runtime::QsaRopeTables>& rope = nullptr) override {
         auto st = std::make_unique<State>();
-        st->s0 = layer0_->create_state(batch_size);
-        st->s1 = rest_->create_state(batch_size);
+        st->s0 = layer0_->create_state(batch_size, rope);
+        st->s1 = rest_->create_state(batch_size, rope);
         st->rows = batch_size;
         st->conv_row_elems = ple_->conv_row_stride();
         st->conv_state = cuda::DeviceTensor::allocate(
@@ -1656,10 +1657,11 @@ public:
     [[nodiscard]] int start_layer() const override { return 0; }
     [[nodiscard]] int layer_count() const override { return total_layers_; }
 
-    [[nodiscard]] int create_state(int batch_size) override {
+    [[nodiscard]] int create_state(
+        int batch_size, const std::shared_ptr<runtime::QsaRopeTables>& rope = nullptr) override {
         auto st = std::make_unique<State>();
-        st->s0 = layer0_->create_state(batch_size);
-        st->s1 = rest_->create_state(batch_size);
+        st->s0 = layer0_->create_state(batch_size, rope);
+        st->s1 = rest_->create_state(batch_size, rope);
         for (int i = 0; i < static_cast<int>(states_.size()); ++i) {
             if (!states_[static_cast<std::size_t>(i)]) {
                 states_[static_cast<std::size_t>(i)] = std::move(st);
@@ -2197,12 +2199,24 @@ public:
         tcfg.max_tokens = max_m;
         tcfg.tensor_parallel = true;
         tcfg.nvlink_all_reduce = nvlink_all_reduce_;
+        // One set of M-RoPE tables per rank. The ten QSA layers live in ten ranges because the
+        // executor starts a range at every mixer, so the tables have to belong to the rank; owned
+        // per layer they were ten copies of bytes that only differ by position.
+        std::array<std::shared_ptr<runtime::SharedRopeTables>, 2> rank_ropes{};
+        for (int rank = 0; rank < 2; ++rank) {
+            MultiLayerConfig rc = base;
+            rc.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
+            rank_ropes[static_cast<std::size_t>(rank)] =
+                std::make_shared<runtime::SharedRopeTables>(rc.device_id, rc);
+        }
+        tcfg.shared_rope = rank_ropes;
         const int ple_eos_id = read_ple_eos_id(probe.resolved_dir, 248044);
-        tcfg.range_factory = [&, base, ple_eos_id, max_sessions, effective_passes](
+        tcfg.range_factory = [&, base, rank_ropes, ple_eos_id, max_sessions, effective_passes](
                                  int rank, int start, int count) -> std::unique_ptr<ILoopRange> {
             MultiLayerConfig rc = base;
             rc.device_id = cfg_.devices[static_cast<std::size_t>(rank)];
             rc.shared_exec_ctx = shared_exec_ctxs_[static_cast<std::size_t>(rank)];
+            rc.shared_rope = rank_ropes[static_cast<std::size_t>(rank)];
             rc.nvlink_all_reduce = nvlink_all_reduce_;
             rc.tp_rank = rank;
             rc.tp_size = 2;

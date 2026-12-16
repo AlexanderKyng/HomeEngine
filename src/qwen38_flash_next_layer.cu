@@ -4226,8 +4226,12 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
         }
         caps.push_back(idx_k_bytes);
         caps.push_back(idx_blk_bytes);
-        caps.push_back(pos_bytes);
-        caps.push_back(pos_bytes);
+        // The two M-RoPE tables are provisioned by the caller when it shares them across the
+        // ten QSA layers of a state set; reserving them here as well would keep the copies.
+        if (!cfg.share_rope_tables) {
+            caps.push_back(pos_bytes);
+            caps.push_back(pos_bytes);
+        }
         caps.push_back(mask_bytes);
         caps.push_back(B * sizeof(std::int32_t));  // per-row cursor, one int per batch row
         if (k8v8) {
@@ -4240,6 +4244,24 @@ std::vector<std::size_t> build_full_attn_state_pool_capacities(const FullAttenti
             caps.push_back(prefix_bf16_bytes);
             caps.push_back(prefix_bf16_bytes);
         }
+    }
+    return caps;
+}
+
+// One M-RoPE table pair per state set, sized for the rows that set carries. The multi-layer
+// forward allocates them once per state set instead of once per QSA layer, so this is the whole
+// RoPE reservation of a layer range: two tables per slot, not two per slot per layer.
+std::vector<std::size_t> build_rope_pool_capacities(const MultiLayerConfig& cfg) {
+    const std::size_t S = static_cast<std::size_t>(cfg.max_seq_len);
+    const std::size_t pos_bytes =
+        S * static_cast<std::size_t>(cfg.attn.half_rotary_dim()) * sizeof(std::uint16_t);
+    const auto slot_rows = state_slot_rows(cfg);
+    std::vector<std::size_t> caps;
+    caps.reserve(slot_rows.size() * 2);
+    for (const int rows : slot_rows) {
+        const std::size_t table_bytes = static_cast<std::size_t>(rows) * pos_bytes;
+        caps.push_back(table_bytes);
+        caps.push_back(table_bytes);
     }
     return caps;
 }
@@ -4297,6 +4319,23 @@ void qwen35_gdn_delta_rule(const void* q_bf16,
                           recurrent_state_f32, out_bf16, batch_size, seq_len,
                           num_k_heads, num_v_heads, head_dim,
                           has_previous_state, stream);
+}
+
+std::vector<std::size_t> qwen38_shared_rope_pool_capacities(const MultiLayerConfig& config) {
+    return build_rope_pool_capacities(config);
+}
+
+SharedRopeTables::SharedRopeTables(int device, const MultiLayerConfig& cfg)
+    : device_(device),
+      max_seq_len_(cfg.max_seq_len),
+      attn_(cfg.attn),
+      slot_rows_(state_slot_rows(cfg)),
+      pool_(cuda::DeviceBufferPool(device, build_rope_pool_capacities(cfg))) {
+    tables_.reserve(slot_rows_.size());
+    leased_.assign(slot_rows_.size(), false);
+    for (const int rows : slot_rows_) {
+        tables_.push_back(QsaRopeTables::make(*pool_, rows, max_seq_len_, attn_));
+    }
 }
 
 Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footprints(
@@ -4887,7 +4926,8 @@ void Qwen38FlashNextFullAttentionLayer::release_execution_buffers() {
     impl_->loaded = false;
 }
 
-QsaLayerState Qwen38FlashNextFullAttentionLayer::create_state(int batch_size) const {
+QsaLayerState Qwen38FlashNextFullAttentionLayer::create_state(
+    int batch_size, const std::shared_ptr<QsaRopeTables>& rope) const {
     if (batch_size <= 0 || batch_size > config_.max_batch_size) {
         throw std::invalid_argument("create_state: batch_size exceeds FullAttentionConfig::max_batch_size");
     }
@@ -4896,7 +4936,7 @@ QsaLayerState Qwen38FlashNextFullAttentionLayer::create_state(int batch_size) co
     local_attn.num_attention_heads /= tp_size;
     local_attn.num_key_value_heads /= tp_size;
     QsaLayerState state;
-    state.allocate(state_pool_, batch_size, config_.max_seq_len, local_attn);
+    state.allocate(state_pool_, batch_size, config_.max_seq_len, local_attn, rope);
     return state;
 }
 
@@ -4979,18 +5019,24 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     }
 
     // 2. Precompute M-RoPE cos/sin and update valid position mask for [past_len .. total_kv_len - 1].
-    launch_compute_mrope_cos_sin(
-        position_ids_3bt,
-        state.pos_cos.data(),
-        state.pos_sin.data(),
-        batch_size,
-        seq_len,
-        past_len,
-        config_.max_seq_len,
-        config_.attn.rotary_dim(),
-        config_.attn.rope_theta,
-        stream,
-        d_past_ptr);
+    // Ten QSA layers of a state set read one table and are handed the same positions with the
+    // same parameters in a step, so the second one through would recompute exactly what the first
+    // one wrote. A layer that owns its table alone writes unconditionally.
+    if (!config_.share_rope_tables || !state.rope->step_written()) {
+        launch_compute_mrope_cos_sin(
+            position_ids_3bt,
+            state.pos_cos().data(),
+            state.pos_sin().data(),
+            batch_size,
+            seq_len,
+            past_len,
+            config_.max_seq_len,
+            config_.attn.rotary_dim(),
+            config_.attn.rope_theta,
+            stream,
+            d_past_ptr);
+        state.rope->note_written();
+    }
 
     launch_update_valid_mask(
         state.valid_mask.data_as<std::uint8_t>(),
@@ -5031,8 +5077,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     launch_qsa_indexer_prep_q_cache_k(
         qs.idx_qk_out.data(),
         impl_->idx_q_norm_w.data(),
-        state.pos_cos.data(),
-        state.pos_sin.data(),
+        state.pos_cos().data(),
+        state.pos_sin().data(),
         qs.idx_q_out.data(),
         state.indexer_k_cache.data(),
         batch_size,
@@ -5069,8 +5115,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         launch_qsa_pool_block_m1(
             state.indexer_k_cache.data(),
             impl_->idx_k_norm_w.data(),
-            state.pos_cos.data(),
-            state.pos_sin.data(),
+            state.pos_cos().data(),
+            state.pos_sin().data(),
             block_keys_ptr,
             d_past_ptr,
             config_.max_seq_len,
@@ -5087,8 +5133,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         launch_qsa_pool_blocks(
             state.indexer_k_cache.data(),
             impl_->idx_k_norm_w.data(),
-            state.pos_cos.data(),
-            state.pos_sin.data(),
+            state.pos_cos().data(),
+            state.pos_sin().data(),
             vis_pos_ptr,
             total_vis_ptr,
             block_keys_ptr,
@@ -5135,7 +5181,7 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
         launch_qsa_k8v8_prepare(
             qs.q_proj_out.data_as<const float>(), qs.k_proj_out.data_as<const float>(),
             qs.v_proj_out.data_as<const float>(),
-            impl_->q_norm_w.data(), impl_->k_norm_w.data(), state.pos_cos.data(), state.pos_sin.data(),
+            impl_->q_norm_w.data(), impl_->k_norm_w.data(), state.pos_cos().data(), state.pos_sin().data(),
             qs.q8.data(), qs.q8_scales.data(), qs.gate_states.data_as<float>(),
             state.k8_cache.data(), state.k8_scales.data(), state.v8_cache.data(), state.v8_scales.data(),
             batch_size, seq_len, past_len, state.max_seq_len, state.max_seq_len,
@@ -5180,8 +5226,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             qs.v_proj_out.data(),
             impl_->q_norm_w.data(),
             impl_->k_norm_w.data(),
-            state.pos_cos.data(),
-            state.pos_sin.data(),
+            state.pos_cos().data(),
+            state.pos_sin().data(),
             qs.q_states.data(),
             qs.gate_states.data(),
             state.k_cache.data(),
@@ -5473,16 +5519,18 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
         d.row_cursor_synced[static_cast<std::size_t>(dst_row)] = s.row_cursor_synced[src_idx];
         d.row_pooled_blocks[static_cast<std::size_t>(dst_row)] = s.row_pooled_blocks[src_idx];
     }
+    // The M-RoPE table is absent from this list on purpose. It is a pure function of the
+    // position and the RoPE parameters, it is rewritten by the same forward that reads it, and
+    // the ten QSA layers of a state set now share one copy, so copying it row for row moved
+    // 2 x max_seq x half_rotary BF16 per layer ten times to land the same bytes.
     const cuda::DeviceTensor* sources[] = {&s.k_cache,       &s.v_cache,      &s.k8_cache,
                                            &s.k8_scales,     &s.v8_cache,     &s.v8_scales,
                                            &s.k_bf16_prefix, &s.v_bf16_prefix, &s.indexer_k_cache,
-                                           &s.block_keys,    &s.pos_cos,      &s.pos_sin,
-                                           &s.valid_mask,    &s.d_past_len};
+                                           &s.block_keys,    &s.valid_mask,   &s.d_past_len};
     cuda::DeviceTensor* targets[] = {&d.k_cache,       &d.v_cache,      &d.k8_cache,
                                      &d.k8_scales,     &d.v8_cache,     &d.v8_scales,
                                      &d.k_bf16_prefix, &d.v_bf16_prefix, &d.indexer_k_cache,
-                                     &d.block_keys,    &d.pos_cos,      &d.pos_sin,
-                                     &d.valid_mask,    &d.d_past_len};
+                                     &d.block_keys,    &d.valid_mask,   &d.d_past_len};
     for (std::size_t i = 0; i < std::size(sources); ++i) {
         if (!*sources[i] || !*targets[i]) continue;
         const std::size_t row_bytes = row_bytes_of(*sources[i]);
@@ -5518,11 +5566,12 @@ void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream)
         q.row_all_valid[static_cast<std::size_t>(row)] = 1;
         q.row_cursor_synced[static_cast<std::size_t>(row)] = 0;
     }
+    // Same reason as in copy_layer_state_row: the shared M-RoPE table carries no sequence
+    // state, and zeroing it once per layer repeated one memset ten times per state set.
     cuda::DeviceTensor* targets[] = {&q.k_cache,       &q.v_cache,      &q.k8_cache,
                                      &q.k8_scales,     &q.v8_cache,     &q.v8_scales,
                                      &q.k_bf16_prefix, &q.v_bf16_prefix, &q.indexer_k_cache,
-                                     &q.block_keys,    &q.pos_cos,      &q.pos_sin,
-                                     &q.valid_mask,    &q.d_past_len};
+                                     &q.block_keys,    &q.valid_mask,   &q.d_past_len};
     for (auto* target : targets) {
         if (!*target) continue;
         zero_tensor_row(target->data(), row_bytes_of(*target), row, stream, "reset qsa state row");
@@ -5568,6 +5617,19 @@ struct Qwen38FlashNextMultiLayer::Impl {
             inter_layer_pool.emplace(cfg.device_id, std::vector<std::size_t>{buf, buf});
         }
         layers.reserve(static_cast<std::size_t>(cfg.num_layers));
+        bool has_full_attention = false;
+        for (int offset = 0; offset < cfg.num_layers; ++offset) {
+            if (cfg.layer_kind(cfg.start_layer + offset) == LayerKind::FullAttention) {
+                has_full_attention = true;
+                break;
+            }
+        }
+        // A range of GDN layers shares no M-RoPE table, so it provisions none. When the caller
+        // owns the tables it feeds them to create_state, and this multi-layer reserves nothing.
+        if (has_full_attention && !cfg.shared_rope) {
+            rope_pool.emplace(cfg.device_id, build_rope_pool_capacities(cfg));
+            owns_rope = true;
+        }
         for (int offset = 0; offset < cfg.num_layers; ++offset) {
             const int l = cfg.start_layer + offset;
             const LayerKind kind = cfg.layer_kind(l);
@@ -5646,6 +5708,7 @@ struct Qwen38FlashNextMultiLayer::Impl {
                 acfg.max_forward_seq_len = cfg.effective_max_forward_seq_len();
                 acfg.max_state_slots = cfg.max_state_slots;
                 acfg.state_slot_batch_sizes = cfg.state_slot_batch_sizes;
+                acfg.share_rope_tables = has_full_attention;
                 acfg.tp_rank = cfg.tp_rank;
                 acfg.tp_size = cfg.tp_size;
                 acfg.layer_idx = l;
@@ -5670,6 +5733,13 @@ struct Qwen38FlashNextMultiLayer::Impl {
     std::shared_ptr<SharedLayerExecutionContext> shared_ctx;
     std::shared_ptr<cuda::CublasBf16Gemm> shared_gemm;
     std::optional<cuda::DeviceBufferPool> inter_layer_pool;
+    // M-RoPE tables, one pair per state set. Owned here because a table belongs to the set of
+    // layers that advance together, not to one of them and not to the rank: the shared batch and
+    // the prefill lane each index row 0 with their own sequence's positions.
+    mutable std::optional<cuda::DeviceBufferPool> rope_pool;
+    // True when this multi-layer bought the tables itself, which also makes it the owner of the
+    // step its layers run in.
+    bool owns_rope = false;
     cuda::DeviceTensor ping;
     cuda::DeviceTensor pong;
     std::vector<LayerSlot> layers;
@@ -5731,7 +5801,8 @@ void Qwen38FlashNextMultiLayer::release_execution_buffers() {
     impl_->loaded = false;
 }
 
-MultiLayerState Qwen38FlashNextMultiLayer::create_state(int batch_size) const {
+MultiLayerState Qwen38FlashNextMultiLayer::create_state(
+    int batch_size, const std::shared_ptr<QsaRopeTables>& shared_rope) const {
     if (batch_size <= 0 || batch_size > config_.max_batch_size) {
         throw std::invalid_argument("MultiLayerState::create_state: batch_size exceeds max_batch_size");
     }
@@ -5739,6 +5810,18 @@ MultiLayerState Qwen38FlashNextMultiLayer::create_state(int batch_size) const {
     state.start_layer = config_.start_layer;
     state.batch_size = batch_size;
     state.layers.reserve(impl_->layers.size());
+    // One table for the whole state set: every QSA layer in it attends to the same positions.
+    // The caller's table wins, so a range that spans several of these multi-layers owns one table
+    // for all of its layers instead of one per layer.
+    std::shared_ptr<QsaRopeTables> rope = shared_rope;
+    if (!rope && impl_->rope_pool) {
+        rope = QsaRopeTables::make(*impl_->rope_pool, batch_size, config_.max_seq_len, config_.attn);
+    }
+    if (!rope && config_.shared_rope) {
+        throw std::invalid_argument(
+            "create_state: this multi-layer was told its caller owns the M-RoPE tables, so the "
+            "caller has to take one from that provider and pass it in");
+    }
     for (const auto& slot : impl_->layers) {
         LayerStateEntry entry;
         entry.layer_idx = slot.layer_idx;
@@ -5746,12 +5829,26 @@ MultiLayerState Qwen38FlashNextMultiLayer::create_state(int batch_size) const {
         if (slot.kind == LayerKind::Gdn) {
             entry.gdn = slot.gdn->create_state(batch_size);
         } else {
-            entry.qsa = slot.qsa->create_state(batch_size);
+            entry.qsa = slot.qsa->create_state(batch_size, rope);
         }
         state.layers.push_back(std::move(entry));
     }
     return state;
 }
+
+namespace {
+
+// Opens a step for the M-RoPE table a state set shares, so its first QSA layer writes the
+// positions and the other nine read them. A range of GDN layers owns no table and does nothing.
+void begin_qsa_rope_step(MultiLayerState& state) {
+    for (auto& entry : state.layers) {
+        if (entry.kind == LayerKind::FullAttention && entry.qsa.rope) {
+            entry.qsa.rope->begin_step();
+        }
+    }
+}
+
+}  // namespace
 
 void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
                                         void* output_hyper_bf16,
@@ -5784,6 +5881,12 @@ void Qwen38FlashNextMultiLayer::forward(const void* input_hyper_bf16,
     cuda::DeviceGuard guard(config_.device_id);
     const std::size_t num_layers = impl_->layers.size();
     const void* cur_in = input_hyper_bf16;
+
+    // One M-RoPE table serves every QSA layer of this state set. When this multi-layer bought the
+    // table it also owns the step: the first layer through writes the positions, the rest read
+    // them. A multi-layer whose caller owns the table is one layer of a larger group and must not
+    // reopen the step the caller opened.
+    if (impl_->owns_rope) begin_qsa_rope_step(state);
 
     for (std::size_t i = 0; i < num_layers; ++i) {
         auto& slot = impl_->layers[i];
@@ -5886,6 +5989,11 @@ MultiLayerMemoryReport Qwen38FlashNextMultiLayer::memory_report() const {
     }
     rep.inter_layer_pool_reserved_bytes =
         impl_->inter_layer_pool ? impl_->inter_layer_pool->reserved_bytes() : 0;
+    // The shared M-RoPE tables are state, not scratch: they belong with the per-layer state pools
+    // they used to live in, so the state total still answers "what does the KV state cost".
+    if (impl_->rope_pool) {
+        rep.state_pool_reserved_bytes += impl_->rope_pool->reserved_bytes();
+    }
     rep.shared_cublas_workspace_bytes = impl_->shared_gemm->workspace_bytes();
     rep.cuda_vram_used_bytes = total_bytes - free_bytes;
     rep.cuda_vram_total_bytes = total_bytes;

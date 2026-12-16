@@ -47,7 +47,8 @@ public:
     [[nodiscard]] int start_layer() const override { return config_.start_layer; }
     [[nodiscard]] int layer_count() const override { return config_.num_layers; }
 
-    [[nodiscard]] int create_state(int batch_size) override;
+    [[nodiscard]] int create_state(
+        int batch_size, const std::shared_ptr<runtime::QsaRopeTables>& rope = nullptr) override;
     void destroy_state(int state_id) override;
     void reset_state(int state_id, cudaStream_t stream) override;
     [[nodiscard]] std::size_t state_bytes(int state_id) const override;
@@ -68,6 +69,10 @@ public:
 private:
     struct RangeState {
         std::vector<std::unique_ptr<MultiLayerState>> per_layer;
+        // The M-RoPE tables of this state set. Every full-attention layer of the range attends to
+        // the same positions in a step, so one table serves all of them; a second state, such as
+        // the single-row prefill lane, keeps its own because it indexes row 0 with other positions.
+        std::shared_ptr<runtime::QsaRopeTables> rope;
     };
 
     MultiLayerConfig config_;
@@ -78,6 +83,9 @@ private:
     std::optional<cuda::DeviceBufferPool> io_pool_;
     cuda::DeviceTensor io_a_;
     cuda::DeviceTensor io_b_;
+    // One pair of M-RoPE tables per state the range creates, bought here because the table belongs
+    // to the layers that advance together rather than to any single layer's pool.
+    mutable std::optional<cuda::DeviceBufferPool> rope_pool_;
     std::vector<std::unique_ptr<RangeState>> states_;
 };
 

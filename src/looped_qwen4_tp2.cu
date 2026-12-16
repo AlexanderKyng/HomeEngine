@@ -164,7 +164,10 @@ public:
 
     [[nodiscard]] int start_layer() const override { return local_->start_layer(); }
     [[nodiscard]] int layer_count() const override { return local_->layer_count(); }
-    [[nodiscard]] int create_state(int batch_size) override { return local_->create_state(batch_size); }
+    [[nodiscard]] int create_state(
+        int batch_size, const std::shared_ptr<runtime::QsaRopeTables>& rope = nullptr) override {
+        return local_->create_state(batch_size, rope);
+    }
     void destroy_state(int state_id) override { local_->destroy_state(state_id); }
     void reset_state(int state_id, cudaStream_t stream) override { local_->reset_state(state_id, stream); }
     [[nodiscard]] std::size_t state_bytes(int state_id) const override { return local_->state_bytes(state_id); }
@@ -213,7 +216,10 @@ public:
     [[nodiscard]] int start_layer() const override { return start_; }
     [[nodiscard]] int layer_count() const override { return count_; }
     // Recurrent state lives on the owning rank; the proxy holds a dummy id.
-    [[nodiscard]] int create_state(int) override { return -1; }
+    [[nodiscard]] int create_state(
+        int, const std::shared_ptr<runtime::QsaRopeTables>& = nullptr) override {
+        return -1;
+    }
     void destroy_state(int) override {}
     void reset_state(int, cudaStream_t) override {}
     [[nodiscard]] std::size_t state_bytes(int) const override { return 0; }
@@ -397,6 +403,7 @@ struct LoopedQwen4Tp2Executor::Impl {
             ec.requested_passes = cfg.requested_passes;
             ec.loop_cd_omega_override = cfg.loop_cd_omega_override;
             ec.device_id = devices[static_cast<std::size_t>(r)];
+            ec.shared_rope = cfg.shared_rope[static_cast<std::size_t>(r)];
             const int rank = r;
             if (cfg.tensor_parallel) {
                 ec.range_factory = [this, rank](int start, int count) -> std::unique_ptr<ILoopRange> {
@@ -527,6 +534,10 @@ void LoopedQwen4Tp2Executor::forward(const void* input_bf16,
                                      State& state) {
     Impl& impl = *impl_;
     impl.ensure_io(batch_size, seq_len);
+    // One step: both ranks' QSA layers see the same positions, so each rank writes its table once.
+    for (auto& rope : impl.cfg.shared_rope) {
+        if (rope) rope->begin_step();
+    }
     const std::size_t bytes = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(seq_len) *
                               static_cast<std::size_t>(impl.ch.hc_hidden) * 2;
 
@@ -612,6 +623,9 @@ void LoopedQwen4Tp2Executor::forward_rank(int rank,
     }
     cuda_check(cudaSetDevice(impl.devices[static_cast<std::size_t>(rank)]), "forward_rank setDevice");
     impl.ensure_io(batch_size, seq_len);
+    if (impl.cfg.shared_rope[static_cast<std::size_t>(rank)]) {
+        impl.cfg.shared_rope[static_cast<std::size_t>(rank)]->begin_step();
+    }
     cudaStream_t s = impl.streams[static_cast<std::size_t>(rank)];
     if (rank == 0) {
         impl.last_out0 = output_bf16;

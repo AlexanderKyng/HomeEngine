@@ -23,6 +23,9 @@ MultiLayerLoopRange::MultiLayerLoopRange(MultiLayerConfig config, bool resident)
         MultiLayerConfig layer_cfg = config_;
         layer_cfg.start_layer = config_.start_layer + offset;
         layer_cfg.num_layers = 1;
+        // The tables belong to the whole rank, not to this range: the rank's ten QSA layers sit in
+        // ten different ranges, so a range that owned one would rebuild the duplication.
+        layer_cfg.shared_rope = config_.shared_rope;
         layers_.push_back(std::make_unique<Qwen38FlashNextMultiLayer>(std::move(layer_cfg)));
     }
 }
@@ -33,11 +36,16 @@ void MultiLayerLoopRange::load() {
     for (auto& layer : layers_) layer->load();
 }
 
-int MultiLayerLoopRange::create_state(int batch_size) {
+int MultiLayerLoopRange::create_state(
+    int batch_size, const std::shared_ptr<runtime::QsaRopeTables>& rope) {
     auto state = std::make_unique<RangeState>();
+    // One table for every full-attention layer of this state set. The executor takes it once from
+    // the rank's provider and hands the same pair to every range, so the ten layers share it.
+    state->rope = rope;
     state->per_layer.reserve(layers_.size());
     for (auto& layer : layers_)
-        state->per_layer.push_back(std::make_unique<MultiLayerState>(layer->create_state(batch_size)));
+        state->per_layer.push_back(
+            std::make_unique<MultiLayerState>(layer->create_state(batch_size, state->rope)));
     states_.push_back(std::move(state));
     return static_cast<int>(states_.size()) - 1;
 }
@@ -45,6 +53,9 @@ int MultiLayerLoopRange::create_state(int batch_size) {
 void MultiLayerLoopRange::destroy_state(int state_id) {
     if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id])
         throw std::runtime_error("looped_qwen4: invalid state id");
+    // The table goes back to the rank so the next state set can lease it; the states that read it
+    // die first, so nothing is still pointing at it.
+    if (config_.shared_rope) config_.shared_rope->release(states_[state_id]->rope);
     states_[state_id].reset();
 }
 
@@ -64,6 +75,10 @@ std::size_t MultiLayerLoopRange::state_bytes(int state_id) const {
         auto report = layer->memory_report();
         for (const auto& l : report.per_layer) bytes += l.state_pool_reserved_bytes;
     }
+    // The M-RoPE tables belong to the state set and sit outside every layer's pool, and the whole
+    // range reads them, so they are counted once rather than once per layer.
+    const auto& rope = states_[state_id]->rope;
+    if (rope) bytes += rope->pos_cos.byte_size() + rope->pos_sin.byte_size();
     return bytes;
 }
 
@@ -78,6 +93,8 @@ void MultiLayerLoopRange::forward(int state_id,
     auto& state = *states_[state_id];
     const int n = static_cast<int>(layers_.size());
     const void* current = input_hyper_bf16;
+    // The step is opened by whoever drives every layer of the rank: this range holds one
+    // full-attention layer, so it cannot tell on its own that a step has begun.
     for (int i = 0; i < n; ++i) {
         void* ping_ptr = config_.shared_exec_ctx ? config_.shared_exec_ctx->ping_data() : io_a_.data();
         void* pong_ptr = config_.shared_exec_ctx ? config_.shared_exec_ctx->pong_data() : io_b_.data();

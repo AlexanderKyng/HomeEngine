@@ -17,11 +17,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace homeengine::runtime {
+
+class SharedRopeTables;
 
 enum class LayerPrecisionMode {
     OfficialBf16,
@@ -302,6 +306,11 @@ struct FullAttentionConfig {
     int max_state_slots = 2;
     // See Layer0Config::state_slot_batch_sizes.
     std::vector<int> state_slot_batch_sizes;
+    // True when the caller owns one M-RoPE table for each state set, which is what the
+    // multi-layer forward does: the table is identical across the ten QSA layers, so reserving
+    // it per layer provisioned ten copies where one is read. The layer's own state pool then
+    // drops the two tables, and create_state() has to be handed the shared one.
+    bool share_rope_tables = false;
 
     // Reserved for upcoming TP=2 and multi-layer integration.
     int tp_rank = 0;
@@ -342,7 +351,8 @@ public:
     void load();
     void release_execution_buffers();
 
-    [[nodiscard]] QsaLayerState create_state(int batch_size) const;
+    [[nodiscard]] QsaLayerState create_state(
+        int batch_size, const std::shared_ptr<QsaRopeTables>& rope = nullptr) const;
 
     // Execute one complete Full Attention layer forward pass (causal prefill or decode step):
     //   input_hyper_bf16:    [batch_size, seq_len, hc_count * hidden_size] BF16 on GPU
@@ -437,6 +447,12 @@ struct MultiLayerConfig {
     // Qwen3.8-Flash-Next interleaving: [GDN, GDN, GDN, QSA] (full attention every 4th layer).
     int full_attention_period = 4;
 
+    // Set by a caller that owns the M-RoPE tables of the whole layer group. The layers then stop
+    // reserving their own copies and this multi-layer provisions none; the tables come from the
+    // provider, one pair per state set. Null means this multi-layer is its own state set and buys
+    // them itself.
+    std::shared_ptr<SharedRopeTables> shared_rope;
+
     [[nodiscard]] int effective_max_forward_seq_len() const noexcept {
         return (max_forward_seq_len > 0) ? max_forward_seq_len : max_seq_len;
     }
@@ -509,7 +525,8 @@ public:
     // by the next layer context. The context, config, and persistent state live on.
     void release_execution_buffers();
 
-    [[nodiscard]] MultiLayerState create_state(int batch_size) const;
+    [[nodiscard]] MultiLayerState create_state(
+        int batch_size, const std::shared_ptr<QsaRopeTables>& shared_rope = nullptr) const;
 
     void forward(const void* input_hyper_bf16,
                  void* output_hyper_bf16,
@@ -560,6 +577,74 @@ Qwen38FlashNextTextLayerFootprints estimate_qwen38_flash_next_text_layer_footpri
 // layer among the complete 48-layer text model.
 Qwen38FlashNextTextLayerPools make_qwen38_flash_next_text_layer_pools(
     const MultiLayerConfig& config);
+
+// Capacities of a pool that holds the M-RoPE tables of one layer group: one pair per state slot,
+// sized for the rows that slot carries. A caller driving several layers through one forward buys
+// the tables once here and hands them to each create_state().
+std::vector<std::size_t> qwen38_shared_rope_pool_capacities(const MultiLayerConfig& config);
+
+// M-RoPE tables of one rank, provisioned once and handed out one pair per state set.
+//
+// The layer ranges of a rank each hold a single full-attention layer, so the ten QSA layers that
+// read the same positions in a step live in ten different ranges. Ownership therefore sits above
+// the ranges: this object buys `state_slot_batch_sizes` pairs from one pool and returns the next
+// pair on each take(). State sets are created in that fixed order — the shared batch first, the
+// single-row prefill lane second — which is the same contract MultiLayerConfig already states for
+// its state slots, so the row count a table is sized for matches the rows that read it.
+class SharedRopeTables {
+public:
+    SharedRopeTables(int device, const MultiLayerConfig& cfg);
+
+    // The narrowest free table that can hold `batch_size` rows. A state set that ends frees its
+    // table again, so a reader that creates and destroys states, as the single-sequence server
+    // does, cycles through the plan instead of exhausting it. A table is only re-leased once
+    // nothing reads it: the caller releases it when the state that held it is destroyed.
+    [[nodiscard]] std::shared_ptr<QsaRopeTables> take(int batch_size) {
+        std::size_t best = tables_.size();
+        for (std::size_t i = 0; i < tables_.size(); ++i) {
+            if (leased_[i] || tables_[i]->batch_size < batch_size) continue;
+            if (best == tables_.size() || tables_[i]->batch_size < tables_[best]->batch_size) {
+                best = i;
+            }
+        }
+        if (best == tables_.size()) {
+            throw std::logic_error(
+                "SharedRopeTables::take: no free M-RoPE table holds this state set's rows");
+        }
+        leased_[best] = true;
+        return tables_[best];
+    }
+
+    void release(const std::shared_ptr<QsaRopeTables>& table) noexcept {
+        for (std::size_t i = 0; i < tables_.size(); ++i) {
+            if (tables_[i] == table) {
+                leased_[i] = false;
+                return;
+            }
+        }
+    }
+
+    // Opens a step: the first full-attention layer to run writes the positions and the rest read
+    // them. Called once per forward, by whoever drives every layer of the rank.
+    void begin_step() {
+        for (auto& table : tables_) {
+            if (table) table->begin_step();
+        }
+    }
+
+    [[nodiscard]] std::size_t reserved_bytes() const noexcept {
+        return pool_ ? pool_->reserved_bytes() : 0;
+    }
+
+private:
+    int device_;
+    int max_seq_len_;
+    QsaAttentionConfig attn_;
+    std::vector<int> slot_rows_;
+    std::optional<cuda::DeviceBufferPool> pool_;
+    std::vector<std::shared_ptr<QsaRopeTables>> tables_;
+    std::vector<bool> leased_;
+};
 
 // Helper to load a single binary tensor file produced for EXL3 fixtures.
 std::vector<std::uint16_t> load_u16_binary_file(const std::filesystem::path& path);

@@ -58,7 +58,7 @@ public:
     MockRange(int start, int count) : start_(start), count_(count) {}
     int start_layer() const override { return start_; }
     int layer_count() const override { return count_; }
-    int create_state(int) override {
+    int create_state(int, const std::shared_ptr<homeengine::runtime::QsaRopeTables>& = nullptr) override {
         std::lock_guard<std::mutex> lock(mu_);
         int id = next_id_++;
         calls_[id] = 0;

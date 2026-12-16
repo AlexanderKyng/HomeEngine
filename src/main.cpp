@@ -506,6 +506,9 @@ std::uint64_t hash_state(const homeengine::runtime::Qwen38FlashNextTextState& st
             hash *= 1099511628211ULL;
         }
     };
+    // One M-RoPE table serves every QSA layer of a state set, so mixing it per layer would hash the
+    // same bytes ten times and say nothing about the state.
+    bool rope_mixed = false;
     for (const auto& layer : state.layers) {
         if (layer.kind == homeengine::runtime::LayerKind::Gdn) {
             mix(layer.gdn.conv_state);
@@ -518,8 +521,11 @@ std::uint64_t hash_state(const homeengine::runtime::Qwen38FlashNextTextState& st
             mix(layer.qsa.v8_cache);
             mix(layer.qsa.v8_scales);
             mix(layer.qsa.indexer_k_cache);
-            mix(layer.qsa.pos_cos);
-            mix(layer.qsa.pos_sin);
+            if (!rope_mixed && layer.qsa.rope) {
+                mix(layer.qsa.pos_cos());
+                mix(layer.qsa.pos_sin());
+                rope_mixed = true;
+            }
             mix(layer.qsa.valid_mask);
             hash ^= static_cast<std::uint64_t>(layer.qsa.current_seq_len);
             hash *= 1099511628211ULL;

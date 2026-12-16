@@ -28,6 +28,7 @@
 // runs 21, which roughly halves per-GPU weight residency versus single-GPU.
 
 #include "homeengine/looped_qwen4_executor.hpp"
+#include "homeengine/qwen38_flash_next_layer.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -54,6 +55,10 @@ struct LoopedQwen4Tp2Config {
     // Builds the OWNED (local) range for one rank: (rank, start, count) -> range.
     // Only invoked for ranges assigned to that rank.
     std::function<std::unique_ptr<ILoopRange>(int rank, int start, int count)> range_factory;
+    // M-RoPE tables of each rank, shared by every range on it. A rank's ten QSA layers sit in ten
+    // ranges, so the tables belong above them. When set, this executor opens the step once per
+    // forward: the first QSA layer of the rank writes the positions and the other nine read them.
+    std::array<std::shared_ptr<runtime::SharedRopeTables>, 2> shared_rope;
 };
 
 class LoopedQwen4Tp2Executor {
