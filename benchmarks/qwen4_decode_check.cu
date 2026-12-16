@@ -354,6 +354,53 @@ int main(int argc, char** argv) {
             }
         }
 
+        // The device-sampled path is the one that runs under a captured graph. Driving it per
+        // policy says two things the forced walk cannot: each policy's tokens come out of a
+        // graph captured while it was installed, and perturbing the policy behind the same
+        // launches changes the tokens. A second run with HOMEENGINE_MONO_NO_GRAPH=1 has to
+        // produce the same streams, which is what pins graph replay to eager arithmetic.
+        if (const char* dt = std::getenv("QSA_SWAP_DEVICE_TOKENS"); dt && *dt) {
+            const int count = std::atoi(dt);
+            std::vector<std::vector<std::int32_t>> streams;
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                std::string reason;
+                control->activate(rows[i].identity, reason);
+                auto session = backend->create_session();
+                auto logits = backend->forward_last_logits(*session, prompt);
+                std::int32_t token = static_cast<std::int32_t>(
+                    std::max_element(logits.begin(), logits.end()) - logits.begin());
+                server::IServingBackend::NextTokenRequest request;
+                server::IServingBackend::NextTokenResult result;
+                std::vector<std::int32_t> tokens;
+                for (int step = 0; step < count; ++step) {
+                    if (!backend->forward_next_token_ex(*session, {token}, request, result)) {
+                        std::fprintf(stderr,
+                                     "swap device tokens: step %d left the device path\n", step);
+                        backend->destroy_session(*session);
+                        return 2;
+                    }
+                    token = result.token_id;
+                    tokens.push_back(token);
+                }
+                backend->destroy_session(*session);
+                std::printf("swap device index=%zu label=%s tokens=", i, rows[i].label.c_str());
+                for (const std::int32_t value : tokens) std::printf("%d,", value);
+                std::printf("\n");
+                std::fflush(stdout);
+                streams.push_back(std::move(tokens));
+            }
+            for (std::size_t i = 0; i < streams.size(); ++i) {
+                for (std::size_t j = i + 1; j < streams.size(); ++j) {
+                    const bool same = streams[i] == streams[j];
+                    const bool same_policy = rows[i].label == rows[j].label;
+                    std::printf("swap device compare %s#%zu vs %s#%zu: %s\n", rows[i].label.c_str(),
+                                i, rows[j].label.c_str(), j,
+                                same == same_policy ? "as expected" : "UNEXPECTED");
+                    if (same != same_policy) pass = false;
+                }
+            }
+        }
+
         // The atomicity guarantee, stated as a test: an activation requested while a rollout is
         // in flight must be refused and parked, and must land by itself at the next admission
         // rather than under the sequence that was already running.

@@ -618,25 +618,29 @@ struct OpenaiServer::Impl {
         if (!req.body.empty()) body = json::Value::parse(req.body);
         if (!body.is_object()) throw std::runtime_error("request body must be a JSON object");
 
-        std::map<std::string, json::Value> out = lora_fields(*control);
+        // The status in the reply is read after the action, so a caller that only looks at the
+        // body still sees the policy it just installed.
+        std::map<std::string, json::Value> extra;
         if (req.path == "/lora/load") {
             const bool activate = body.get_bool("activate", true);
             std::string reason;
             const std::string identity =
                 control->load(body.get_string("path", ""), activate, reason);
-            out["identity"] = json::Value::string(identity);
-            out["activated"] = json::Value::boolean(activate && reason.empty());
-            out["reason"] = json::Value::string(reason);
+            extra["identity"] = json::Value::string(identity);
+            extra["activated"] = json::Value::boolean(activate && reason.empty());
+            extra["reason"] = json::Value::string(reason);
         } else if (req.path == "/lora/activate") {
             std::string reason;
             const bool installed = control->activate(body.get_string("identity", ""), reason);
-            out["activated"] = json::Value::boolean(installed);
-            out["reason"] = json::Value::string(reason);
+            extra["activated"] = json::Value::boolean(installed);
+            extra["reason"] = json::Value::string(reason);
         } else if (req.path == "/lora/unload") {
             control->unload(body.get_string("identity", ""));
         } else {
             return json_error(404, "not found: " + req.path, "not_found_error");
         }
+        std::map<std::string, json::Value> out = lora_fields(*control);
+        for (auto& [key, value] : extra) out[key] = value;
         response.body = json::Value::object(std::move(out)).dump();
         return response;
     }
