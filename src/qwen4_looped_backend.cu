@@ -2433,6 +2433,15 @@ public:
         std::lock_guard<std::mutex> lk(ms_logits_mu_);
         return static_cast<int>(ms_step_logits_.size());
     }
+    // A row's session for one dumped step. The scheduler moves sessions between rows, so the
+    // row a session occupies cannot be derived from the order it was admitted in.
+    [[nodiscard]] const Session* step_row_session(int step, int row) const {
+        std::lock_guard<std::mutex> lk(ms_logits_mu_);
+        if (step < 0 || step >= static_cast<int>(ms_step_row_sessions_.size())) return nullptr;
+        const auto& rows = ms_step_row_sessions_[static_cast<std::size_t>(step)];
+        if (row < 0 || row >= static_cast<int>(rows.size())) return nullptr;
+        return rows[static_cast<std::size_t>(row)];
+    }
     [[nodiscard]] bool step_logits_enabled() const noexcept { return logits_dump_enabled(); }
     [[nodiscard]] bool multi_sequence_mode() const noexcept { return multi_sequence_; }
     [[nodiscard]] int multi_sequence_rows() const noexcept { return rows_; }
@@ -2453,7 +2462,7 @@ private:
         return enabled;
     }
 
-    void capture_step_logits(int n) {
+    void capture_step_logits(int n, std::vector<const Session*> sessions) {
         const int vocab = vocab_;
         const int half = vocab / 2;
         std::vector<std::vector<float>> step_rows(static_cast<std::size_t>(n));
@@ -2497,6 +2506,7 @@ private:
             }
         }
         ms_step_logits_.push_back(std::move(step_rows));
+        ms_step_row_sessions_.push_back(std::move(sessions));
     }
 
     // ------------------------------------------------------------------------------
@@ -2544,6 +2554,8 @@ private:
     std::chrono::microseconds ms_park_time_{0};
     mutable std::mutex ms_logits_mu_;
     std::vector<std::vector<std::vector<float>>> ms_step_logits_;
+    // Which session each row of a dumped step belonged to, parallel to `ms_step_logits_`.
+    std::vector<std::vector<const Session*>> ms_step_row_sessions_;
 
     void admit_locked(Qwen4Session& session) {
         // Prefill already wrote this sequence into row 0 of the prefill lane.
@@ -2933,7 +2945,14 @@ private:
         }
 
         ms_trace("decode step readout", n);
-        if (logits_dump_enabled()) capture_step_logits(n);
+        if (logits_dump_enabled()) {
+            std::vector<const Session*> step_sessions(static_cast<std::size_t>(n));
+            for (int row = 0; row < n; ++row) {
+                step_sessions[static_cast<std::size_t>(row)] =
+                    batch[static_cast<std::size_t>(row)].session;
+            }
+            capture_step_logits(n, std::move(step_sessions));
+        }
         for (int row = 0; row < n; ++row) {
             auto& entry = batch[static_cast<std::size_t>(row)];
             const std::uint64_t nonce =
@@ -3713,6 +3732,12 @@ std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backen
 int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
     return qwen4 == nullptr ? 0 : qwen4->step_logits_count();
+}
+
+const IServingBackend::Session* qwen4_multi_sequence_step_row_session(
+    const IServingBackend& backend, int step, int row) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? nullptr : qwen4->step_row_session(step, row);
 }
 
 }  // namespace homeengine::server

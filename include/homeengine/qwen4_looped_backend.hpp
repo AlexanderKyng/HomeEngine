@@ -91,5 +91,14 @@ struct Qwen4LoopedBackendConfig {
 [[nodiscard]] std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend,
                                                                        int step, int row);
 [[nodiscard]] int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend);
+// Which session a dumped row carried. The dump is indexed by row because that is how the step
+// wrote it, but a row is a slot, not a sequence: retiring a sequence compacts the survivors
+// down into the freed rows and parking one swaps it above the rows that decode, so the session
+// a row holds changes between steps. A reader that pairs rows with sessions by the order it
+// admitted them is wrong exactly in the phases that move a row, and reads the mismatch it
+// created as a numerical divergence. Null when the dump is off or the step or row is out of
+// range.
+[[nodiscard]] const IServingBackend::Session* qwen4_multi_sequence_step_row_session(
+    const IServingBackend& backend, int step, int row);
 
 }  // namespace homeengine::server
