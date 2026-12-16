@@ -209,11 +209,29 @@ DeviceTensor DeviceTensor::allocate(DeviceBufferPool& pool,
     return DeviceTensor(std::move(lease), dtype, std::move(shape), 0);
 }
 
+DeviceTensor DeviceTensor::borrow(void* address,
+                                  int device,
+                                  safetensors::DType dtype,
+                                  std::vector<std::int64_t> shape) {
+    if (address == nullptr) {
+        throw std::invalid_argument("DeviceTensor::borrow requires a non-null address");
+    }
+    DeviceTensor out;
+    out.borrowed_ = address;
+    out.borrowed_device_ = device;
+    out.dtype_ = dtype;
+    out.shape_ = std::move(shape);
+    out.byte_size_ = checked_tensor_bytes(dtype, out.shape_);
+    return out;
+}
+
 void* DeviceTensor::data() noexcept {
+    if (borrowed_) return borrowed_;
     return lease_ ? static_cast<std::byte*>(lease_.data()) + byte_offset_ : nullptr;
 }
 
 const void* DeviceTensor::data() const noexcept {
+    if (borrowed_) return borrowed_;
     return lease_ ? static_cast<const std::byte*>(lease_.data()) + byte_offset_ : nullptr;
 }
 
@@ -227,8 +245,10 @@ std::size_t DeviceTensor::numel() const noexcept {
 
 TensorView DeviceTensor::view() const noexcept {
     return TensorView{
-        lease_ ? static_cast<std::byte*>(const_cast<void*>(lease_.data())) + byte_offset_ : nullptr,
-        lease_.device(),
+        borrowed_ ? borrowed_
+                  : (lease_ ? static_cast<std::byte*>(const_cast<void*>(lease_.data())) + byte_offset_
+                            : nullptr),
+        borrowed_ ? borrowed_device_ : lease_.device(),
         dtype_,
         shape_,
         byte_size_,

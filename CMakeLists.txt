@@ -495,8 +495,11 @@ if(BUILD_TESTING)
     target_include_directories(cuda_buffer_pool_test PRIVATE include)
     target_link_libraries(cuda_buffer_pool_test PRIVATE CUDA::cudart)
     add_test(NAME cuda_buffer_pool COMMAND cuda_buffer_pool_test)
+    # cudaMemGetInfo reports the whole device, so a test that reads a delta from it is only
+    # meaningful while nothing else on the device is allocating. These tests share one lock.
     set_tests_properties(cuda_buffer_pool PROPERTIES
         PASS_REGULAR_EXPRESSION "CUDA_BUFFER_POOL_TEST_STATUS: PASS"
+        RESOURCE_LOCK gpu_vram_delta
         TIMEOUT 60
     )
     add_executable(state_row_exchange_test tests/state_row_exchange_test.cu)
@@ -514,6 +517,17 @@ if(BUILD_TESTING)
     add_test(NAME virtual_device_memory COMMAND virtual_device_memory_test)
     set_tests_properties(virtual_device_memory PROPERTIES
         PASS_REGULAR_EXPRESSION "VIRTUAL_DEVICE_MEMORY_TEST_STATUS: PASS"
+        RESOURCE_LOCK gpu_vram_delta
+        TIMEOUT 180
+    )
+    add_executable(qsa_paged_state_test tests/qsa_paged_state_test.cu)
+    target_include_directories(qsa_paged_state_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(qsa_paged_state_test PRIVATE
+        homeengine_runtime CUDA::cudart CUDA::cuda_driver)
+    add_test(NAME qsa_paged_state COMMAND qsa_paged_state_test)
+    set_tests_properties(qsa_paged_state PROPERTIES
+        PASS_REGULAR_EXPRESSION "QSA_PAGED_STATE_TEST_STATUS: PASS"
+        RESOURCE_LOCK gpu_vram_delta
         TIMEOUT 180
     )
 

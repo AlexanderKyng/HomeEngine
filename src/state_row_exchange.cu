@@ -29,8 +29,9 @@ __global__ void exchange_rows_kernel(T* __restrict__ a, T* __restrict__ b, std::
 }  // namespace
 
 void exchange_state_rows(void* base, std::size_t row_bytes, int row_a, int row_b,
-                         cudaStream_t stream, const char* what) {
-    if (row_bytes == 0 || row_a == row_b) return;
+                         cudaStream_t stream, const char* what, std::size_t extent) {
+    const std::size_t span = extent == 0 ? row_bytes : std::min(extent, row_bytes);
+    if (span == 0 || row_a == row_b) return;
     auto* a = static_cast<char*>(base) + static_cast<std::size_t>(row_a) * row_bytes;
     auto* b = static_cast<char*>(base) + static_cast<std::size_t>(row_b) * row_bytes;
     // Two rows sit at different offsets, so the access width has to divide the row size and the
@@ -38,14 +39,13 @@ void exchange_state_rows(void* base, std::size_t row_bytes, int row_a, int row_b
     // its own row and correctly aligned.
     std::size_t width = 1;
     for (const std::size_t candidate : {std::size_t{16}, std::size_t{8}, std::size_t{4}}) {
-        if (row_bytes % candidate == 0 &&
-            reinterpret_cast<std::uintptr_t>(a) % candidate == 0 &&
+        if (span % candidate == 0 && reinterpret_cast<std::uintptr_t>(a) % candidate == 0 &&
             reinterpret_cast<std::uintptr_t>(b) % candidate == 0) {
             width = candidate;
             break;
         }
     }
-    const std::size_t count = row_bytes / width;
+    const std::size_t count = span / width;
     constexpr unsigned kThreads = 256;
     const std::size_t wanted = (count + kThreads - 1) / kThreads;
     const unsigned blocks = static_cast<unsigned>(std::min<std::size_t>(wanted, 65535));

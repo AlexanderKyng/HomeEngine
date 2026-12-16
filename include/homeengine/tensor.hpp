@@ -136,6 +136,18 @@ public:
     [[nodiscard]] static DeviceTensor allocate(DeviceBufferPool& pool,
                                                safetensors::DType dtype,
                                                std::vector<std::int64_t> shape);
+    // Non-owning alias of device memory the caller owns, for a buffer whose bytes are managed
+    // elsewhere while its address and shape are exactly what a kernel expects. A page-mapped
+    // reservation is the case this exists for: the address is fixed for the life of the
+    // reservation even though which pages are behind it changes, so every kernel argument, every
+    // stride and every captured CUDA graph argument stays valid while the bytes arrive later.
+    //
+    // Nothing here records a use on a pool lease, because there is no pool behind it: the owner
+    // must keep the allocation alive for as long as the lease would have.
+    [[nodiscard]] static DeviceTensor borrow(void* address,
+                                             int device,
+                                             safetensors::DType dtype,
+                                             std::vector<std::int64_t> shape);
 
     [[nodiscard]] void* data() noexcept;
     [[nodiscard]] const void* data() const noexcept;
@@ -149,12 +161,16 @@ public:
     [[nodiscard]] const T* data_as() const noexcept {
         return static_cast<const T*>(data());
     }
-    [[nodiscard]] int device() const noexcept { return lease_.device(); }
+    [[nodiscard]] int device() const noexcept {
+        return borrowed_ ? borrowed_device_ : lease_.device();
+    }
     [[nodiscard]] safetensors::DType dtype() const noexcept { return dtype_; }
     [[nodiscard]] const std::vector<std::int64_t>& shape() const noexcept { return shape_; }
     [[nodiscard]] std::size_t byte_size() const noexcept { return byte_size_; }
     [[nodiscard]] std::size_t numel() const noexcept;
-    [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(lease_); }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return borrowed_ != nullptr || static_cast<bool>(lease_);
+    }
 
     [[nodiscard]] BufferLease& lease() noexcept { return lease_; }
     [[nodiscard]] const BufferLease& lease() const noexcept { return lease_; }
@@ -164,8 +180,14 @@ public:
                                      safetensors::DType dtype,
                                      std::vector<std::int64_t> shape) const;
 
-    void record_use(cudaStream_t stream) { lease_.record_use(stream); }
-    void wait_for_uses_on(cudaStream_t stream) { lease_.wait_for_uses_on(stream); }
+    void record_use(cudaStream_t stream) {
+        if (borrowed_) return;
+        lease_.record_use(stream);
+    }
+    void wait_for_uses_on(cudaStream_t stream) {
+        if (borrowed_) return;
+        lease_.wait_for_uses_on(stream);
+    }
 
     void copy_from_host(const void* src, std::size_t bytes, cudaStream_t stream);
     void copy_to_host(void* dst, std::size_t bytes, cudaStream_t stream) const;
@@ -177,6 +199,9 @@ private:
     std::vector<std::int64_t> shape_;
     std::size_t byte_offset_ = 0;
     std::size_t byte_size_ = 0;
+    // Set only by borrow(); null for a tensor the pool owns.
+    void* borrowed_ = nullptr;
+    int borrowed_device_ = 0;
 };
 
 [[nodiscard]] std::size_t checked_tensor_bytes(safetensors::DType dtype,

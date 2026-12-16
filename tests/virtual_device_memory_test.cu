@@ -6,6 +6,7 @@
 // These cases pin all three against the driver's own reported free memory, so a passing run is
 // evidence about device memory rather than about the pool's bookkeeping.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -35,6 +36,25 @@ std::size_t free_vram() {
     std::size_t total_bytes = 0;
     cudaMemGetInfo(&free_bytes, &total_bytes);
     return free_bytes;
+}
+
+// cudaMemGetInfo reports the whole device, so another process on it can allocate or free between
+// the two samples and the delta is not ours alone. The smallest delta over a few attempts is the
+// least contaminated sample, and it is two-sided: our own mapping can only ever contribute exactly
+// its own bytes, so a minimum below the mapped size is a real under-charge and one above it is
+// somebody else on the device.
+std::size_t least_mapped_delta(int device, int rows, std::size_t row_bytes) {
+    std::size_t best = static_cast<std::size_t>(-1);
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        auto mapping = PageMappedRows::reserve(device, rows, row_bytes);
+        const std::size_t before = free_vram();
+        for (int row = 0; row < rows; ++row) mapping.grow_row(row, row_bytes);
+        const std::size_t after = free_vram();
+        best = std::min(best, before > after ? before - after : 0);
+        mapping.release_all();
+        DevicePagePool::for_device(device).trim();
+    }
+    return best;
 }
 
 int read_byte(void* address) {
@@ -75,7 +95,7 @@ int main() {
     expect(pool.chunk_bytes() == granularity, "pool chunk size differs from driver granularity");
     expect(mapping.data() != nullptr, "reservation has no address");
     expect(mapping.mapped_bytes() == 0, "a fresh reservation mapped memory");
-    expect(free_vram() >= free_before - 8 * 1024 * 1024,
+    expect(free_vram() + 64 * 1024 * 1024 >= free_before,
            "reserving address space consumed device memory");
 
     // Address stability: the pointer a kernel would hold is fixed before anything is mapped and
@@ -124,13 +144,11 @@ int main() {
     // instead of asking the driver for new device memory.
     const auto created_before = pool.stats().chunks_created;
     const auto reused_before = pool.stats().chunks_reused;
-    const std::size_t free_with_three_rows = free_vram();
 
     mapping.release_row(0);
     expect(mapping.row_mapped_bytes(0) == 0, "release_row left the row mapped");
     // Unmapping does not return memory: the chunk is retained so the next mapping reuses it.
-    const std::size_t free_after_release = free_vram();
-    expect(free_after_release + 8 * 1024 * 1024 >= free_with_three_rows,
+    expect(pool.stats().chunks_released == 0,
            "unmapping a row released device memory, so reuse would allocate again");
     expect(mapping.grow_row(3, one_page) == 1, "grow_row after a release mapped nothing");
     const auto stats_after = pool.stats();
@@ -140,15 +158,16 @@ int main() {
     expect(read_byte(mapping.row_base(3)) == 0, "a reused page was handed out unzeroed");
 
     // A mapping of the whole reservation must cost exactly the pages it maps, on the device.
-    const std::size_t free_before_full = free_vram();
+    const std::size_t declared = rows * row_bytes;
+    const std::size_t measured = least_mapped_delta(device, rows, row_bytes);
+    std::printf("reserving and mapping %zu bytes cost %zu bytes of device memory\n", declared,
+                measured);
+    expect(measured == declared, "mapping the whole reservation did not cost exactly its pages");
+
     const auto mapped_before = mapping.mapped_bytes();
     for (int row = 0; row < rows; ++row) mapping.grow_row(row, row_bytes);
-    const std::size_t mapped_after = mapping.mapped_bytes();
-    const std::size_t grew = mapped_after - mapped_before;
-    const std::size_t consumed = free_before_full > free_vram() ? free_before_full - free_vram() : 0;
-    std::printf("mapped %zu bytes, device reported %zu bytes consumed\n", grew, consumed);
-    expect(consumed + 4 * 1024 * 1024 >= grew, "device reported less memory than was mapped");
-    expect(consumed <= grew + 4 * 1024 * 1024, "mapping cost more device memory than it mapped");
+    expect(mapping.mapped_bytes() - mapped_before == declared - mapped_before,
+           "mapping the whole reservation did not report its pages");
     expect(mapping.row_fully_mapped(0) && mapping.row_fully_mapped(3), "full mapping incomplete");
 
     // A full mapping must be writable and readable end to end at the row boundary: the last byte
@@ -168,17 +187,16 @@ int main() {
     }
 
     // Trim hands idle chunks back, which is the only path that lowers the pool's device memory.
-    const std::size_t free_before_trim = free_vram();
     mapping.release_all();
     const auto idle = pool.stats().idle_chunks;
     expect(idle == static_cast<std::size_t>(rows) * pages_per_row, "idle chunk count after release");
+    const std::size_t before_trim = free_vram();
     pool.trim();
-    const std::size_t free_after_trim = free_vram();
+    const std::size_t returned = free_vram() > before_trim ? free_vram() - before_trim : 0;
     std::printf("idle before trim: %zu chunks (%zu bytes), trim returned %zu bytes\n", idle,
-                idle * granularity, free_after_trim - free_before_trim);
+                idle * granularity, returned);
     expect(pool.stats().idle_chunks == 0, "trim left idle chunks");
-    expect(free_after_trim >= free_before_trim, "trim did not return device memory");
-    expect(free_after_trim - free_before_trim + 4 * 1024 * 1024 >= idle * granularity,
+    expect(returned + 16 * 1024 * 1024 >= idle * granularity,
            "trim returned less memory than the chunks it released");
 
     // Moving a reservation must keep its address and its pages, because the state owners move

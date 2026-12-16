@@ -1,6 +1,7 @@
 #pragma once
 
 #include "homeengine/tensor.hpp"
+#include "homeengine/virtual_device_memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -94,11 +95,105 @@ struct QsaAttentionConfig {
 // replaces one copy per layer, which is what the ten QSA layers used to hold. It is not one
 // owner per rank: the shared batch and the single-row prefill lane both index row 0 with their
 // own sequence's positions, so they cannot read one table.
+// The physical backing of a state set's persistent caches.
+//
+// A QSA cache is declared [B, max_seq_len, ...] and every kernel addresses it as
+// `base + row * max_seq_len * stride + token * stride`. The declaration is what a 512K window
+// costs, while the tokens a sequence has produced are what it uses, and the two only meet at the
+// end of a 512K run. This arena separates them: each adopted tensor keeps the address, shape and
+// stride it was declared with, and the pages behind a batch row are mapped as that row fills.
+// Nothing in the attention path can tell the difference, which is why both cache formats and every
+// kernel above them are untouched.
+//
+// The arena only takes a tensor whose row is a whole number of driver pages. A family that is not
+// page-aligned keeps the eager allocation it had; its row is a few pages at most, so the bytes it
+// keeps are not what makes a 512K window impossible.
+class QsaPagedArena {
+public:
+    // True when at least one resident tensor is page-mapped. A state where nothing qualified is
+    // allocated exactly as before and reports false.
+    [[nodiscard]] bool enabled() const noexcept { return !entries_.empty(); }
+
+    // Reserves `batch` rows for one tensor and points it at the reservation. `bytes_per_token` is
+    // the family's stride along the token axis, so a token count becomes a byte count.
+    // `unit_tokens` is how many tokens one entry of the row covers: 1 for a cache indexed by the
+    // token, and the pooling block size for the indexer's pooled blocks, which are written one
+    // whole block at a time and would otherwise be under-mapped on the block a cursor lands in.
+    void adopt(int device, cuda::DeviceTensor& tensor, int batch, std::size_t bytes_per_token,
+               std::size_t unit_tokens, safetensors::DType dtype,
+               const std::vector<std::int64_t>& shape);
+
+    // Maps enough pages for every resident tensor to hold `tokens` of row `row`. Returns the
+    // number of pages mapped, which is zero on a step that does not cross a page boundary.
+    int grow_row(int row, int tokens, cudaStream_t stream);
+
+    // The same, expressed in bytes of a row, clamped to each family's own row. This is what a row
+    // move needs: the destination must be able to hold everything the source holds before the copy
+    // starts, and the source's extent is a byte count, not a token count.
+    int grow_row_bytes(int row, std::size_t bytes, cudaStream_t stream);
+
+    // Tokens of `row` that are backed, i.e. the smallest extent over the resident tensors.
+    // Everything that walks a whole row stops here, because an unbacked address does not read as
+    // zero, it faults.
+    [[nodiscard]] int row_mapped_tokens(int row) const noexcept;
+
+    // True when this arena backs `tensor`. Matched on the reservation's base address rather than
+    // on the tensor object, because the state that holds the tensor is movable and a pointer to it
+    // would not survive the move.
+    [[nodiscard]] bool owns(const cuda::DeviceTensor& tensor) const noexcept;
+
+    // Bytes of row `row` of `tensor` that are backed, and 0 for a tensor this arena does not own.
+    [[nodiscard]] std::size_t row_mapped_bytes(const cuda::DeviceTensor& tensor, int row) const;
+
+    // Unmaps a row and hands its pages back to the device pool. The row reads as holding nothing
+    // afterwards, and the next sequence admitted to it takes the same chunks.
+    void release_row(int row);
+    void release_all();
+
+    [[nodiscard]] std::size_t reserved_bytes() const noexcept;
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept;
+    [[nodiscard]] std::size_t tensor_count() const noexcept { return entries_.size(); }
+    [[nodiscard]] int rows() const noexcept;
+
+private:
+    struct Entry {
+        const void* base = nullptr;
+        cuda::PageMappedRows pages;
+        std::size_t bytes_per_token = 0;
+        std::size_t unit_tokens = 1;
+        int capacity_tokens = 0;
+    };
+    std::vector<Entry> entries_;
+};
+
+// Resident tensors minus the token axis. Every family a QSA state holds scales with the window on
+// that axis, so its per-token byte count is what turns a length into an allocation.
+struct QsaStateFamilies {
+    std::size_t k_bytes_per_token = 0;
+    std::size_t v_bytes_per_token = 0;
+};
+
+// Whether HomeEngine backs a QSA state with page-mapped caches. On by default; `0` pins the eager
+// allocation so a run can be compared against the previous behaviour.
+bool qsa_paged_state_enabled() noexcept;
+
 struct QsaRopeTables {
     cuda::DeviceTensor pos_cos;  // [B, max_seq_len, half_rotary_dim] BF16
     cuda::DeviceTensor pos_sin;  // [B, max_seq_len, half_rotary_dim] BF16
     int batch_size = 0;
     int max_seq_len = 0;
+    // The table is a pure function of the positions the step writes, so a row only ever reads the
+    // prefix it has produced and its pages arrive with the same cursor the caches use.
+    QsaPagedArena paged;
+
+    [[nodiscard]] int grow_row(int row, int tokens, cudaStream_t stream = nullptr) {
+        return paged.grow_row(row, tokens, stream);
+    }
+    // Bytes of one row that are backed, which is where a whole-table memset has to stop.
+    [[nodiscard]] std::size_t row_mapped_bytes(int row) const {
+        if (paged.enabled()) return paged.row_mapped_bytes(pos_cos, row);
+        return pos_cos.byte_size() / static_cast<std::size_t>(batch_size);
+    }
 
     [[nodiscard]] static std::shared_ptr<QsaRopeTables> make(cuda::DeviceBufferPool& pool,
                                                              int batch,
@@ -148,6 +243,32 @@ struct QsaLayerState {
     int max_seq_len = 0;
     // Longest row, i.e. max_b d_past_len[b]. The mono path keeps it as the one length.
     int current_seq_len = 0;
+    // Page-mapped backing for the families whose row is a whole number of driver pages, empty when
+    // this state was allocated eagerly.
+    QsaPagedArena paged;
+
+    // Maps enough pages for `tokens` of `row` to be addressable, and returns how many pages it
+    // took. Zero on an eager state and on a step that stays inside the pages already mapped.
+    int grow_row(int row, int tokens, cudaStream_t stream = nullptr);
+
+    // Bytes of one row of `tensor` that are actually backed. An eager tensor is backed end to end,
+    // so this is its declared row size; a page-mapped one stops where its mapping stops.
+    [[nodiscard]] std::size_t row_mapped_bytes(const cuda::DeviceTensor& tensor, int row) const;
+
+    // Materialises `row` up to `bytes` of a row. A no-op on an eager state.
+    void grow_row_bytes(int row, std::size_t bytes, cudaStream_t stream);
+
+    // Unmaps `row`, returning its pages to the device pool.
+    void release_row(int row);
+
+    // Bytes this state holds in device memory right now: the pages its rows have mapped plus every
+    // tensor that had to be allocated eagerly.
+    [[nodiscard]] std::size_t resident_bytes() const noexcept;
+    // Bytes one row costs when it is paid for up front. This is the number a 512K window makes
+    // impossible, and the number paging replaces with an occupancy.
+    [[nodiscard]] std::size_t declared_row_bytes() const noexcept;
+    // Bytes the page-mapped families have mapped, over all rows.
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept;
     // Per-row host mirror, sized batch_size when batch_size > 1 and empty otherwise so
     // the single-sequence path allocates nothing and reads nothing.
     std::vector<int> row_seq_len;

@@ -15,8 +15,10 @@ namespace homeengine::runtime {
 // register.
 //
 // `base` is the tensor, `row_bytes` the stride between rows, and `what` the message a failed
-// launch reports.
+// launch reports. `extent` is how much of a row is backed and may be exchanged: 0 exchanges the
+// whole row, and a page-mapped reservation passes the part of it a row has mapped, because the
+// rows of such a tensor are addressed at their declared stride but only partly materialised.
 void exchange_state_rows(void* base, std::size_t row_bytes, int row_a, int row_b,
-                         cudaStream_t stream, const char* what);
+                         cudaStream_t stream, const char* what, std::size_t extent = 0);
 
 }  // namespace homeengine::runtime

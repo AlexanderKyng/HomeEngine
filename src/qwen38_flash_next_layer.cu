@@ -5448,20 +5448,23 @@ namespace {
 
 // One contiguous row of a [batch, ...] persistent tensor.
 void copy_tensor_row(void* dst, const void* src, std::size_t row_bytes, int dst_row, int src_row,
-                     cudaStream_t stream, const char* what) {
-    if (row_bytes == 0) return;
+                     cudaStream_t stream, const char* what, std::size_t extent = 0) {
+    const std::size_t span = extent == 0 ? row_bytes : std::min(extent, row_bytes);
+    if (span == 0) return;
     cuda::cuda_check(
         cudaMemcpyAsync(static_cast<char*>(dst) + static_cast<std::size_t>(dst_row) * row_bytes,
                         static_cast<const char*>(src) + static_cast<std::size_t>(src_row) * row_bytes,
-                        row_bytes, cudaMemcpyDeviceToDevice, stream),
+                        span, cudaMemcpyDeviceToDevice, stream),
         what);
 }
 
-void zero_tensor_row(void* dst, std::size_t row_bytes, int row, cudaStream_t stream, const char* what) {
-    if (row_bytes == 0) return;
+void zero_tensor_row(void* dst, std::size_t row_bytes, int row, cudaStream_t stream, const char* what,
+                     std::size_t extent = 0) {
+    const std::size_t span = extent == 0 ? row_bytes : std::min(extent, row_bytes);
+    if (span == 0) return;
     cuda::cuda_check(
         cudaMemsetAsync(static_cast<char*>(dst) + static_cast<std::size_t>(row) * row_bytes, 0,
-                        row_bytes, stream),
+                        span, stream),
         what);
 }
 
@@ -5469,6 +5472,14 @@ void zero_tensor_row(void* dst, std::size_t row_bytes, int row, cudaStream_t str
     const auto& shape = t.shape();
     if (!t || shape.empty() || shape[0] <= 0) return 0;
     return t.byte_size() / static_cast<std::size_t>(shape[0]);
+}
+
+// Bytes of `row` of `t` that are backed. A page-mapped family materialises a row as that row fills,
+// so the declared row size is an address that may have no page behind it: an exchange or a memset
+// that walked the whole row would fault rather than copy zeros.
+[[nodiscard]] std::size_t row_extent(const QsaLayerState& state, const cuda::DeviceTensor& t,
+                                     int row) {
+    return state.row_mapped_bytes(t, row);
 }
 
 }  // namespace
@@ -5538,8 +5549,14 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
         if (row_bytes != row_bytes_of(*targets[i])) {
             throw std::invalid_argument("copy_layer_state_row: row size mismatch");
         }
+        // The row arrives with the tokens it holds, so the destination is materialised for exactly
+        // that extent before anything is copied. Copying the declared row size would move bytes
+        // the source has not produced into pages the destination may not have.
+        const std::size_t extent = row_extent(s, *sources[i], src_row);
+        if (extent == 0) continue;
+        d.grow_row_bytes(dst_row, extent, stream);
         copy_tensor_row(targets[i]->data(), sources[i]->data(), row_bytes, dst_row, src_row, stream,
-                        "copy qsa state row");
+                        "copy qsa state row", extent);
     }
 }
 
@@ -5575,10 +5592,22 @@ void swap_layer_state_row(LayerStateEntry& state, int row_a, int row_b, cudaStre
                                      &q.k8_scales,     &q.v8_cache,      &q.v8_scales,
                                      &q.k_bf16_prefix, &q.v_bf16_prefix, &q.indexer_k_cache,
                                      &q.block_keys,    &q.valid_mask,    &q.d_past_len};
+    // An exchange is a permutation of two rows, so both have to be materialised over the same span
+    // before it starts: a row that only holds what it has produced cannot trade contiguously with
+    // one that holds more, and the longer of the two is what has to survive the move.
     for (auto* tensor : tensors) {
         if (!*tensor) continue;
+        const std::size_t span = std::max(row_extent(q, *tensor, row_a),
+                                          row_extent(q, *tensor, row_b));
+        q.grow_row_bytes(row_a, span, stream);
+        q.grow_row_bytes(row_b, span, stream);
+    }
+    for (auto* tensor : tensors) {
+        if (!*tensor) continue;
+        const std::size_t span = std::max(row_extent(q, *tensor, row_a),
+                                          row_extent(q, *tensor, row_b));
         exchange_state_rows(tensor->data(), row_bytes_of(*tensor), row_a, row_b, stream,
-                            "swap qsa state row");
+                            "swap qsa state row", span);
     }
 }
 
@@ -5614,8 +5643,13 @@ void reset_layer_state_row(LayerStateEntry& state, int row, cudaStream_t stream)
                                      &q.block_keys,    &q.valid_mask,   &q.d_past_len};
     for (auto* target : targets) {
         if (!*target) continue;
-        zero_tensor_row(target->data(), row_bytes_of(*target), row, stream, "reset qsa state row");
+        zero_tensor_row(target->data(), row_bytes_of(*target), row, stream, "reset qsa state row",
+                        row_extent(q, *target, row));
     }
+    // A row with no history has no bytes worth keeping, so its pages go back to the device pool
+    // here. That is the reuse path: the next sequence admitted to this row takes the same chunks
+    // instead of asking the driver for new device memory.
+    q.release_row(row);
 }
 
 void MultiLayerState::reset(cudaStream_t stream) {

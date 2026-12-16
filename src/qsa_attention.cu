@@ -2069,6 +2069,119 @@ std::size_t qsa_sparse_gqa_tc_workspace_bytes(int max_rows,
            static_cast<std::size_t>(head_dim + 2) * sizeof(float);
 }
 
+bool qsa_paged_state_enabled() noexcept {
+    // Opt-in until the serving path grows a row's mapping before it launches it: nothing else
+    // knows which token a row is about to write, and a page that is not mapped faults rather than
+    // reading as zero.
+    static const bool enabled = [] {
+        const char* value = std::getenv("HOMEENGINE_QSA_PAGED_STATE");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+// ---------------------------------------------------------------------------------------------
+// QsaPagedArena
+// ---------------------------------------------------------------------------------------------
+
+void QsaPagedArena::adopt(int device, cuda::DeviceTensor& tensor, int batch,
+                          std::size_t bytes_per_token, std::size_t unit_tokens,
+                          safetensors::DType dtype, const std::vector<std::int64_t>& shape) {
+    if (bytes_per_token == 0 || unit_tokens == 0) {
+        throw std::invalid_argument("QsaPagedArena::adopt requires a non-zero token stride");
+    }
+    const std::size_t row_bytes = cuda::checked_tensor_bytes(dtype, shape) /
+                                  static_cast<std::size_t>(batch);
+    auto pages = cuda::PageMappedRows::reserve(device, batch, row_bytes);
+    Entry entry;
+    entry.bytes_per_token = bytes_per_token;
+    entry.unit_tokens = unit_tokens;
+    entry.capacity_tokens = static_cast<int>(row_bytes / bytes_per_token);
+    entry.pages = std::move(pages);
+    entry.base = entry.pages.data();
+    tensor = cuda::DeviceTensor::borrow(entry.pages.data(), entry.pages.device(), dtype, shape);
+    entries_.push_back(std::move(entry));
+}
+
+int QsaPagedArena::grow_row_bytes(int row, std::size_t bytes, cudaStream_t stream) {
+    if (entries_.empty() || bytes == 0) return 0;
+    int mapped = 0;
+    for (auto& entry : entries_) {
+        mapped += entry.pages.grow_row(row, bytes, stream);
+    }
+    return mapped;
+}
+
+int QsaPagedArena::grow_row(int row, int tokens, cudaStream_t stream) {
+    if (entries_.empty() || tokens <= 0) return 0;
+    int mapped = 0;
+    for (auto& entry : entries_) {
+        const std::size_t units = (static_cast<std::size_t>(tokens) + entry.unit_tokens - 1) /
+                                  entry.unit_tokens;
+        const std::size_t wanted_tokens = std::min<std::size_t>(
+            units * entry.unit_tokens, static_cast<std::size_t>(entry.capacity_tokens));
+        mapped += entry.pages.grow_row(row, wanted_tokens * entry.bytes_per_token, stream);
+    }
+    return mapped;
+}
+
+int QsaPagedArena::row_mapped_tokens(int row) const noexcept {
+    int tokens = INT_MAX;
+    for (const auto& entry : entries_) {
+        const auto bytes = entry.pages.row_mapped_bytes(row);
+        tokens = std::min(tokens, static_cast<int>(bytes / entry.bytes_per_token));
+    }
+    return entries_.empty() ? 0 : tokens;
+}
+
+bool QsaPagedArena::owns(const cuda::DeviceTensor& tensor) const noexcept {
+    const void* base = tensor.data();
+    for (const auto& entry : entries_) {
+        if (entry.base == base) return true;
+    }
+    return false;
+}
+
+std::size_t QsaPagedArena::row_mapped_bytes(const cuda::DeviceTensor& tensor, int row) const {
+    const void* base = tensor.data();
+    for (const auto& entry : entries_) {
+        if (entry.base == base) return entry.pages.row_mapped_bytes(row);
+    }
+    return 0;
+}
+
+void QsaPagedArena::release_row(int row) {
+    for (auto& entry : entries_) {
+        entry.pages.release_row(row);
+    }
+}
+
+void QsaPagedArena::release_all() {
+    for (auto& entry : entries_) {
+        entry.pages.release_all();
+    }
+}
+
+std::size_t QsaPagedArena::reserved_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const auto& entry : entries_) {
+        total += entry.pages.row_bytes() * static_cast<std::size_t>(entry.pages.rows());
+    }
+    return total;
+}
+
+std::size_t QsaPagedArena::mapped_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const auto& entry : entries_) {
+        total += entry.pages.mapped_bytes();
+    }
+    return total;
+}
+
+int QsaPagedArena::rows() const noexcept {
+    return entries_.empty() ? 0 : entries_.front().pages.rows();
+}
+
 bool qsa_kv_k8v8_enabled() noexcept {
     static const bool enabled = [] {
         const char* value = std::getenv("HOMEENGINE_QSA_KV_K8V8");
@@ -2087,10 +2200,23 @@ std::shared_ptr<QsaRopeTables> QsaRopeTables::make(cuda::DeviceBufferPool& pool,
     auto tables = std::make_shared<QsaRopeTables>();
     tables->batch_size = batch;
     tables->max_seq_len = max_seq;
-    tables->pos_cos = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16, {batch, max_seq, cfg.half_rotary_dim()});
-    tables->pos_sin = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16, {batch, max_seq, cfg.half_rotary_dim()});
+    const std::vector<std::int64_t> shape{batch, max_seq, cfg.half_rotary_dim()};
+    const std::size_t row_bytes = cuda::checked_tensor_bytes(safetensors::DType::BF16, shape) /
+                                  static_cast<std::size_t>(batch);
+    // 64 B a position, and a row only ever reads the prefix its own cursor has written, so the
+    // table pages exactly like a cache family does.
+    const std::size_t granularity =
+        qsa_paged_state_enabled() ? cuda::device_page_granularity(pool.device()) : 0;
+    if (granularity != 0 && row_bytes % granularity == 0) {
+        const std::size_t per_token = row_bytes / static_cast<std::size_t>(max_seq);
+        tables->paged.adopt(pool.device(), tables->pos_cos, batch, per_token, 1,
+                            safetensors::DType::BF16, shape);
+        tables->paged.adopt(pool.device(), tables->pos_sin, batch, per_token, 1,
+                            safetensors::DType::BF16, shape);
+    } else {
+        tables->pos_cos = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, shape);
+        tables->pos_sin = cuda::DeviceTensor::allocate(pool, safetensors::DType::BF16, shape);
+    }
     return tables;
 }
 
@@ -2101,12 +2227,23 @@ void QsaRopeTables::reset(cudaStream_t stream) {
     }
     cuda::DeviceGuard guard(pos_cos.device());
     for (auto* table : {&pos_cos, &pos_sin}) {
-        if (stream != nullptr) {
-            cuda::cuda_check(cudaMemsetAsync(table->data(), 0, table->byte_size(), stream),
-                             "reset shared rope table");
-        } else {
-            cuda::cuda_check(cudaMemset(table->data(), 0, table->byte_size()),
-                             "reset shared rope table");
+        // A paged table is only backed where a row has got to, and touching the rest faults
+        // rather than zeroing. Resetting a row's table from outside its cursor is the caller's
+        // business anyway: the forward that reads a position is the one that writes it.
+        const int rows = batch_size;
+        for (int row = 0; row < rows; ++row) {
+            const std::size_t bytes = paged.enabled() ? paged.row_mapped_bytes(*table, row)
+                                                      : table->byte_size() / static_cast<std::size_t>(rows);
+            if (bytes == 0) continue;
+            auto* address = static_cast<char*>(table->data()) +
+                            static_cast<std::size_t>(row) *
+                                (table->byte_size() / static_cast<std::size_t>(rows));
+            if (stream != nullptr) {
+                cuda::cuda_check(cudaMemsetAsync(address, 0, bytes, stream),
+                                 "reset shared rope table");
+            } else {
+                cuda::cuda_check(cudaMemset(address, 0, bytes), "reset shared rope table");
+            }
         }
     }
     written_ = false;
@@ -2141,21 +2278,34 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         throw std::invalid_argument(
             "QsaLayerState::allocate: shared RoPE table geometry does not match the state");
     }
+    // A resident family is page-mapped when one row of it is a whole number of driver pages, and
+    // allocated eagerly otherwise. A family that is not page-aligned keeps the bytes it had: it is
+    // at most a few pages a row, so it is not what makes a 512K window impossible.
+    const std::size_t granularity =
+        qsa_paged_state_enabled() ? cuda::device_page_granularity(pool.device()) : 0;
+    auto resident = [&](cuda::DeviceTensor& tensor, safetensors::DType dtype,
+                        const std::vector<std::int64_t>& shape, std::size_t unit_tokens) {
+        const std::size_t row_bytes = cuda::checked_tensor_bytes(dtype, shape) /
+                                      static_cast<std::size_t>(batch);
+        if (granularity != 0 && row_bytes % granularity == 0 &&
+            row_bytes % static_cast<std::size_t>(max_seq) == 0) {
+            paged.adopt(pool.device(), tensor, batch, row_bytes / static_cast<std::size_t>(max_seq),
+                        unit_tokens, dtype, shape);
+        } else {
+            tensor = cuda::DeviceTensor::allocate(pool, dtype, shape);
+        }
+    };
+    const int kv = cfg.num_key_value_heads;
     if (!native_k8v8) {
-        k_cache = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::BF16,
-            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
-        v_cache = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::BF16,
-            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
+        resident(k_cache, safetensors::DType::BF16, {batch, max_seq, kv, cfg.head_dim}, 1);
+        resident(v_cache, safetensors::DType::BF16, {batch, max_seq, kv, cfg.head_dim}, 1);
     }
-    indexer_k_cache = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16,
-        {batch, max_seq, cfg.indexer_head_dim});
+    resident(indexer_k_cache, safetensors::DType::BF16, {batch, max_seq, cfg.indexer_head_dim}, 1);
     const int max_blocks = std::max(1, max_seq / cfg.indexer_block_size);
-    block_keys = cuda::DeviceTensor::allocate(
-        pool, safetensors::DType::BF16,
-        {batch, max_blocks, cfg.indexer_head_dim});
+    // The pooled indexer keys are written one whole block at a time, so growth rounds up to the
+    // block the cursor lands in rather than to the token.
+    resident(block_keys, safetensors::DType::BF16, {batch, max_blocks, cfg.indexer_head_dim},
+             static_cast<std::size_t>(cfg.indexer_block_size));
     valid_mask = cuda::DeviceTensor::allocate(
         pool, safetensors::DType::U8, {batch, max_seq});
     // One cursor per batch row so sequences of different lengths share a launch.
@@ -2163,16 +2313,10 @@ void QsaLayerState::allocate(cuda::DeviceBufferPool& pool,
         pool, safetensors::DType::I32, {batch});
     if (batch > 1) row_seq_len.assign(static_cast<std::size_t>(batch), 0);
     if (native_k8v8 || qsa_k8v8_enabled()) {
-        k8_cache = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::I8,
-            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
-        k8_scales = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::F16, {batch, max_seq, cfg.num_key_value_heads, 4});
-        v8_cache = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::I8,
-            {batch, max_seq, cfg.num_key_value_heads, cfg.head_dim});
-        v8_scales = cuda::DeviceTensor::allocate(
-            pool, safetensors::DType::F16, {batch, max_seq, cfg.num_key_value_heads, 1});
+        resident(k8_cache, safetensors::DType::I8, {batch, max_seq, kv, cfg.head_dim}, 1);
+        resident(k8_scales, safetensors::DType::F16, {batch, max_seq, kv, 4}, 1);
+        resident(v8_cache, safetensors::DType::I8, {batch, max_seq, kv, cfg.head_dim}, 1);
+        resident(v8_scales, safetensors::DType::F16, {batch, max_seq, kv, 1}, 1);
     }
     if (native_k8v8) {
         k_bf16_prefix = cuda::DeviceTensor::allocate(
@@ -2195,12 +2339,24 @@ void QsaLayerState::reset(cudaStream_t stream) {
     }
     cuda::DeviceGuard guard(indexer_k_cache.device());
     auto zero_buf = [&](cuda::DeviceTensor& t, const char* name) {
-        if (stream != nullptr) {
-            cuda::cuda_check(cudaMemsetAsync(t.data(), 0, t.byte_size(), stream), name);
-        } else {
-            cuda::cuda_check(cudaMemset(t.data(), 0, t.byte_size()), name);
+        // A page-mapped tensor is only backed where its rows have got to. Zeroing past that is not
+        // a no-op, it faults, so the extent comes from the mapping rather than from the shape.
+        const std::size_t row_bytes = t.byte_size() / static_cast<std::size_t>(t.shape()[0]);
+        for (int row = 0; row < batch_size; ++row) {
+            const std::size_t bytes = row_mapped_bytes(t, row);
+            if (bytes == 0) continue;
+            auto* address = static_cast<char*>(t.data()) +
+                            static_cast<std::size_t>(row) * row_bytes;
+            if (stream != nullptr) {
+                cuda::cuda_check(cudaMemsetAsync(address, 0, bytes, stream), name);
+            } else {
+                cuda::cuda_check(cudaMemset(address, 0, bytes), name);
+            }
         }
     };
+    // A reset is a state set going back to no history at all, so the pages a row holds go back to
+    // the pool here rather than at the next admit: that is the reuse path.
+    paged.release_all();
     if (k_cache) zero_buf(k_cache, "reset qsa k_cache");
     if (v_cache) zero_buf(v_cache, "reset qsa v_cache");
     zero_buf(indexer_k_cache, "reset qsa indexer_k_cache");
@@ -2222,6 +2378,63 @@ void QsaLayerState::reset(cudaStream_t stream) {
     std::fill(row_all_valid.begin(), row_all_valid.end(), 1);
     std::fill(row_cursor_synced.begin(), row_cursor_synced.end(), 1);
 }
+
+void QsaLayerState::grow_row_bytes(int row, std::size_t bytes, cudaStream_t stream) {
+    if (!paged.enabled() || bytes == 0) return;
+    if (row < 0 || row >= batch_size) return;
+    paged.grow_row_bytes(row, bytes, stream);
+}
+
+int QsaLayerState::grow_row(int row, int tokens, cudaStream_t stream) {
+    if (!paged.enabled() || tokens <= 0) return 0;
+    if (row < 0 || row >= batch_size) return 0;
+    return paged.grow_row(row, std::min(tokens, max_seq_len), stream);
+}
+
+std::size_t QsaLayerState::row_mapped_bytes(const cuda::DeviceTensor& tensor, int row) const {
+    // A page-mapped family answers from its mapping even when the answer is zero: zero here means
+    // "this row has not been grown", not "this tensor is eagerly allocated".
+    if (paged.owns(tensor)) return paged.row_mapped_bytes(tensor, row);
+    const auto& shape = tensor.shape();
+    if (!tensor || shape.empty() || shape[0] <= 0) return 0;
+    if (row < 0 || row >= static_cast<int>(shape[0])) return 0;
+    return tensor.byte_size() / static_cast<std::size_t>(shape[0]);
+}
+
+void QsaLayerState::release_row(int row) {
+    if (paged.enabled()) paged.release_row(row);
+}
+
+std::size_t QsaLayerState::resident_bytes() const noexcept {
+    // What this state holds right now: the pages its rows have mapped, plus every tensor that was
+    // allocated eagerly because its row is not a whole number of driver pages.
+    std::size_t total = paged.mapped_bytes();
+    for (const auto* tensor : {&k_cache, &v_cache, &k8_cache, &k8_scales, &v8_cache, &v8_scales,
+                               &k_bf16_prefix, &v_bf16_prefix, &indexer_k_cache, &block_keys,
+                               &valid_mask, &d_past_len}) {
+        if (!*tensor) continue;
+        if (paged.owns(*tensor)) continue;
+        total += tensor->byte_size();
+    }
+    return total;
+}
+
+std::size_t QsaLayerState::declared_row_bytes() const noexcept {
+    // What one row costs when it is paid for up front, which is the number a 512K window makes
+    // impossible and the number paging replaces with an occupancy.
+    std::size_t total = 0;
+    for (const auto* tensor : {&k_cache, &v_cache, &k8_cache, &k8_scales, &v8_cache, &v8_scales,
+                               &k_bf16_prefix, &v_bf16_prefix, &indexer_k_cache, &block_keys,
+                               &valid_mask, &d_past_len}) {
+        if (!*tensor) continue;
+        const auto& shape = tensor->shape();
+        if (shape.empty() || shape[0] <= 0) continue;
+        total += tensor->byte_size() / static_cast<std::size_t>(shape[0]);
+    }
+    return total;
+}
+
+std::size_t QsaLayerState::mapped_bytes() const noexcept { return paged.mapped_bytes(); }
 
 void compute_rope_inv_freq_and_scale(int rotary_dim,
                                      const RopeScalingParams& params,
