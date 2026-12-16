@@ -34,7 +34,9 @@
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
+#include <filesystem>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -153,12 +155,24 @@ public:
     static constexpr int kThreads = 256;
 
 private:
+    void trace_once(const char* label, AttentionProjection projection, const void* x, void* y,
+                    int m, bool y_is_f32, cudaStream_t stream) const;
+
     bool enabled_ = false;
     float scale_ = 0.0f;
     int rank_ = 0;
     void* factor_data_ = nullptr;  // one device allocation holding every factor
     std::size_t factor_bytes_ = 0;
     std::size_t device_bytes_ = 0;
+    // Qualification trace: HOMEENGINE_LORA_TRACE=<dir> writes one file per projection per
+    // layer holding the projection input and the buffer before and after the delta, so an
+    // independent implementation can recompute the contribution on real activations.
+    std::filesystem::path trace_dir_;
+    int layer_idx_ = -1;
+    int tp_rank_ = 0;
+    // Fixed rank-reduction staging, kRowBlock rows of kRankSplit slices.
+    void* rank_scratch_ = nullptr;
+    mutable std::array<bool, kAttentionProjectionCount> traced_{};
     struct Projection {
         const void* a = nullptr;
         const void* b_t = nullptr;
@@ -168,7 +182,11 @@ private:
     Projection projections_[kAttentionProjectionCount];
 };
 
-// Device-callable entry point, exposed for the kernel tests.
+// Device entry point, exposed for the kernel tests and the cost benchmark.
+//
+// `rank_scratch` is optional. With it, the rank reduction is split across kRankSplit blocks
+// and `rank_scratch` must hold kRowBlock * kRankSplit * rank floats; without it the row's
+// rank vector is reduced inside its own block. Both forms give a row the same bytes.
 void launch_lora_delta(const void* x,
                        const void* a,
                        const void* b_t,
@@ -179,6 +197,7 @@ void launch_lora_delta(const void* x,
                        int rank,
                        float scale,
                        bool y_is_f32,
+                       float* rank_scratch,
                        cudaStream_t stream);
 
 }  // namespace homeengine::lora

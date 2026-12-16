@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -79,44 +81,110 @@ __device__ __forceinline__ float lora_store<float>(float value) {
     return value;
 }
 
-// One CTA per row. The first phase reduces the rank columns of A against the row of x,
-// one warp per rank column with a fixed butterfly; the second adds scale * (h @ B^T) onto
-// the projection output. Neither phase touches another row, and both use a fixed reduction
-// order for a given (k, n, rank), so a row's bytes do not depend on how many rows are in
-// flight -- unlike cuBLAS, whose kernel choice is a function of m.
+// The reduction splits k across kRankSplit blocks so a decode step's delta uses
+// kRankSplit * nsplit CTAs instead of one per row. Each block computes a partial rank
+// vector for its own k slice, with the same strided loop and the same butterfly as the
+// unsplit form, and the second phase sums those partials in a fixed slice order. Both
+// halves depend only on (k, n, rank) and the row's own data, so a row's bytes still do not
+// depend on how many rows are in flight -- which is what keeps a batched step and a mono
+// step identical.
+constexpr int kRankSplit = 16;
+// Rows per split launch. Large enough that a prefill chunk costs a handful of launches
+// rather than one per eight rows, small enough that the rank staging stays at 128 KiB per
+// layer instead of scaling with the prompt. The reduction tree does not depend on it.
+constexpr int kRowBlock = 64;
+
 template <typename OutT>
 __global__ void lora_delta_kernel(const __nv_bfloat16* __restrict__ x,
                                   const __nv_bfloat16* __restrict__ a,
                                   const __nv_bfloat16* __restrict__ b_t,
+                                  const float* __restrict__ rank_partial,
                                   OutT* __restrict__ y,
+                                  int row_begin,
+                                  int rows,
                                   int k,
                                   int n,
                                   int rank,
+                                  int k_split,
                                   float scale) {
     extern __shared__ float h[];
-    const int row = static_cast<int>(blockIdx.x);
-    const int nwarps = static_cast<int>(blockDim.x) >> 5;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= rows) return;
+    const int nsplit = static_cast<int>(gridDim.x);
+    const int n_begin = static_cast<int>(blockIdx.x) * ((n + nsplit - 1) / nsplit);
+    const int n_end = min(n, n_begin + ((n + nsplit - 1) / nsplit));
+    if (n_begin >= n) return;
 
-    const __nv_bfloat16* x_row = x + static_cast<std::size_t>(row) * k;
-    for (int j = warp; j < rank; j += nwarps) {
-        const __nv_bfloat16* a_row = a + static_cast<std::size_t>(j) * k;
-        float acc = 0.0f;
-        for (int t = lane; t < k; t += 32)
-            acc = fmaf(__bfloat162float(x_row[t]), __bfloat162float(a_row[t]), acc);
-        for (int offset = 16; offset > 0; offset >>= 1)
-            acc += __shfl_down_sync(0xffffffffu, acc, offset);
-        if (lane == 0) h[j] = acc;
+    if (k_split > 0) {
+        // Fixed-order sum over the k slices: h[j] = sum_s partial[s][row][j].
+        for (int j = static_cast<int>(threadIdx.x); j < rank; j += static_cast<int>(blockDim.x)) {
+            float acc = 0.0f;
+            const float* base = rank_partial + static_cast<std::size_t>(row) * rank;
+            for (int s = 0; s < k_split; ++s)
+                acc += base[static_cast<std::size_t>(s) * kRowBlock * rank + j];
+            h[j] = acc;
+        }
+    } else {
+        // No scratch was supplied: compute the rank vector here, one warp per column.
+        const int nwarps = static_cast<int>(blockDim.x) >> 5;
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int source_row = row_begin + row;
+        const __nv_bfloat16* x_row = x + static_cast<std::size_t>(source_row) * k;
+        for (int j = warp; j < rank; j += nwarps) {
+            const __nv_bfloat16* a_row = a + static_cast<std::size_t>(j) * k;
+            float acc = 0.0f;
+            for (int t = lane; t < k; t += 32)
+                acc = fmaf(__bfloat162float(x_row[t]), __bfloat162float(a_row[t]), acc);
+            for (int offset = 16; offset > 0; offset >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, offset);
+            if (lane == 0) h[j] = acc;
+        }
     }
     __syncthreads();
 
     OutT* y_row = y + static_cast<std::size_t>(row) * n;
-    for (int i = static_cast<int>(threadIdx.x); i < n; i += static_cast<int>(blockDim.x)) {
+    for (int i = n_begin + static_cast<int>(threadIdx.x); i < n_end;
+         i += static_cast<int>(blockDim.x)) {
         float acc = 0.0f;
         for (int j = 0; j < rank; ++j)
             acc = fmaf(h[j], __bfloat162float(b_t[static_cast<std::size_t>(j) * n + i]), acc);
         y_row[i] = lora_store<OutT>(static_cast<float>(y_row[i]) + scale * acc);
+    }
+}
+
+// Partial rank vector for one k slice of one row: grid (k_split, rows), one warp per rank
+// column with a fixed butterfly, exactly the reduction the unsplit kernel performed.
+__global__ void lora_rank_partial_kernel(const __nv_bfloat16* __restrict__ x,
+                                         const __nv_bfloat16* __restrict__ a,
+                                         float* __restrict__ rank_partial,
+                                         int row_begin,
+                                         int rows,
+                                         int k,
+                                         int rank,
+                                         int k_split) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= rows) return;
+    const int slice = static_cast<int>(blockIdx.x);
+    if (slice >= k_split) return;
+    const int chunk = (k + k_split - 1) / k_split;
+    const int t_begin = slice * chunk;
+    const int t_end = min(k, t_begin + chunk);
+    if (t_begin >= k) return;
+
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const __nv_bfloat16* x_row = x + static_cast<std::size_t>(row_begin + row) * k;
+    float* out = rank_partial + (static_cast<std::size_t>(slice) * kRowBlock + row) * rank;
+    for (int j = warp; j < rank; j += nwarps) {
+        const __nv_bfloat16* a_row = a + static_cast<std::size_t>(j) * k;
+        float acc = 0.0f;
+        for (int t = t_begin + lane; t < t_end; t += 32)
+            acc = fmaf(__bfloat162float(x_row[t]), __bfloat162float(a_row[t]), acc);
+        for (int offset = 16; offset > 0; offset >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, offset);
+        if (lane == 0) out[j] = acc;
     }
 }
 
@@ -303,6 +371,7 @@ std::size_t AttentionPlan::device_bytes(int tp_rank) const {
 
 DeviceAttentionLora::~DeviceAttentionLora() {
     release(factor_data_);
+    release(rank_scratch_);
 }
 
 bool DeviceAttentionLora::has(AttentionProjection projection) const noexcept {
@@ -316,6 +385,11 @@ void DeviceAttentionLora::upload(const AttentionPlan& plan, int layer_idx, int t
     scale_ = plan.scale();
     rank_ = plan.rank();
     for (auto& projection : projections_) projection = Projection{};
+    traced_.fill(false);
+    layer_idx_ = layer_idx;
+    tp_rank_ = tp_rank;
+    if (const char* dir = std::getenv("HOMEENGINE_LORA_TRACE"); dir != nullptr && *dir != '\0')
+        trace_dir_ = dir;
 
     const LayerFactors* factors = plan.find(layer_idx);
     if (factors == nullptr) return;
@@ -359,11 +433,19 @@ void DeviceAttentionLora::upload(const AttentionPlan& plan, int layer_idx, int t
     }
     if (slices.empty()) return;
 
+    // The split reduction writes kRankSplit slices for at most kRowBlock rows at a time, so
+    // the scratch is a fixed kRowBlock * kRankSplit * rank floats however long the prompt is.
+    const std::size_t scratch_bytes = static_cast<std::size_t>(kRankSplit) * kRowBlock *
+                                      static_cast<std::size_t>(rank_) * sizeof(float);
+
     cuda::DeviceGuard guard(device);
     void* block = nullptr;
     cuda_check(cudaMalloc(&block, factor_bytes), "cudaMalloc(lora factors)");
     factor_data_ = block;
     factor_bytes_ = factor_bytes;
+    void* scratch = nullptr;
+    cuda_check(cudaMalloc(&scratch, scratch_bytes), "cudaMalloc(lora rank scratch)");
+    rank_scratch_ = scratch;
     std::size_t cursor = 0;
     auto take = [&](std::size_t size) {
         const std::size_t aligned = align_up(size);
@@ -413,7 +495,7 @@ void DeviceAttentionLora::upload(const AttentionPlan& plan, int layer_idx, int t
     }
 
     enabled_ = true;
-    device_bytes_ = factor_bytes;
+    device_bytes_ = factor_bytes + scratch_bytes;
 }
 
 void DeviceAttentionLora::apply(AttentionProjection projection,
@@ -430,8 +512,81 @@ void DeviceAttentionLora::apply(AttentionProjection projection,
     // A scaling of zero makes the adapter a no-op, and skipping the work is exact.
     if (scale_ == 0.0f) return;
 
+    if (!trace_dir_.empty() && !traced_[index]) {
+        trace_once(projection_name(projection), projection, x, y, m, y_is_f32, stream);
+        return;
+    }
     launch_lora_delta(x, factors.a, factors.b_t, y, m, factors.n, factors.k, rank_, scale_,
-                      y_is_f32, stream);
+                      y_is_f32, static_cast<float*>(rank_scratch_), stream);
+}
+
+// Writes <dir>/l<NN>-<proj>.bin once per projection per layer:
+//   int32 m, n, k, y_is_f32
+//   m*k  BF16 x
+//   m*n  F32  y before the delta
+//   m*n  F32  y after the delta
+// The trace fires on the first forward the adapter reaches, which is an eager prefill, so it
+// never acquires memory inside a captured graph; if it is somehow asked to, it skips the
+// trace and applies the plain delta instead.
+void DeviceAttentionLora::trace_once(const char* label,
+                                     AttentionProjection projection,
+                                     const void* x,
+                                     void* y,
+                                     int m,
+                                     bool y_is_f32,
+                                     cudaStream_t stream) const {
+    const auto index = static_cast<std::size_t>(projection);
+    const Projection& factors = projections_[index];
+    const int n = factors.n;
+    const int k = factors.k;
+    auto plain = [&] {
+        launch_lora_delta(x, factors.a, factors.b_t, y, m, n, k, rank_, scale_, y_is_f32,
+                          static_cast<float*>(rank_scratch_), stream);
+    };
+
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capturing) != cudaSuccess ||
+        capturing != cudaStreamCaptureStatusNone) {
+        plain();
+        return;
+    }
+
+    const std::size_t elements = static_cast<std::size_t>(m) * n;
+    auto read_as_f32 = [&](float* destination) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess)
+            throw std::runtime_error("lora trace: stream sync failed");
+        if (y_is_f32) {
+            cudaMemcpy(destination, y, elements * sizeof(float), cudaMemcpyDeviceToHost);
+            return;
+        }
+        std::vector<std::uint16_t> raw(elements);
+        cudaMemcpy(raw.data(), y, elements * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+        for (std::size_t i = 0; i < elements; ++i) destination[i] = bf16_to_f32(raw[i]);
+    };
+
+    std::vector<float> before(elements);
+    read_as_f32(before.data());
+    plain();
+    std::vector<float> after(elements);
+    read_as_f32(after.data());
+
+    std::vector<std::uint16_t> x_host(static_cast<std::size_t>(m) * k);
+    cudaMemcpy(x_host.data(), x, x_host.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+
+    std::error_code error;
+    std::filesystem::create_directories(trace_dir_, error);
+    char name[48];
+    std::snprintf(name, sizeof(name), "l%02d-r%d-%s.bin", layer_idx_, tp_rank_, label);
+    std::ofstream out(trace_dir_ / name, std::ios::binary);
+    const std::int32_t header[4] = {m, n, k, y_is_f32 ? 1 : 0};
+    out.write(reinterpret_cast<const char*>(header), sizeof(header));
+    out.write(reinterpret_cast<const char*>(x_host.data()),
+              static_cast<std::streamsize>(x_host.size() * sizeof(std::uint16_t)));
+    out.write(reinterpret_cast<const char*>(before.data()),
+              static_cast<std::streamsize>(elements * sizeof(float)));
+    out.write(reinterpret_cast<const char*>(after.data()),
+              static_cast<std::streamsize>(elements * sizeof(float)));
+    traced_[index] = true;
 }
 
 void launch_lora_delta(const void* x,
@@ -444,21 +599,49 @@ void launch_lora_delta(const void* x,
                        int rank,
                        float scale,
                        bool y_is_f32,
+                       float* rank_scratch,
                        cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0 || rank <= 0) return;
     if (rank > DeviceAttentionLora::kMaxRank) return;
+
+    // A k slice needs a full warp pass to be worth a block; below that the unsplit form is
+    // both faster and identical.
+    // The tree is a function of k and rank alone: the split is taken whenever the widths
+    // allow it, at every m, so a row's bytes never depend on the width that produced them.
+    const bool split = rank_scratch != nullptr && k >= 32 * kRankSplit;
+    const int k_split = split ? kRankSplit : 0;
+    const int nsplit = std::max(1, (n + DeviceAttentionLora::kThreads - 1) /
+                                       DeviceAttentionLora::kThreads);
     const std::size_t shared = static_cast<std::size_t>(rank) * sizeof(float);
-    const dim3 grid(static_cast<unsigned int>(m));
-    const dim3 block(DeviceAttentionLora::kThreads);
-    if (y_is_f32) {
-        lora_delta_kernel<float><<<grid, block, shared, stream>>>(
-            static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(a),
-            static_cast<const __nv_bfloat16*>(b_t), static_cast<float*>(y), k, n, rank, scale);
-    } else {
-        lora_delta_kernel<__nv_bfloat16><<<grid, block, shared, stream>>>(
-            static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(a),
-            static_cast<const __nv_bfloat16*>(b_t), static_cast<__nv_bfloat16*>(y), k, n, rank,
-            scale);
+
+    for (int row_begin = 0; row_begin < m; row_begin += kRowBlock) {
+        const int rows = std::min(kRowBlock, m - row_begin);
+        if (split) {
+            const dim3 grid(static_cast<unsigned int>(k_split), static_cast<unsigned int>(rows));
+            lora_rank_partial_kernel<<<grid, DeviceAttentionLora::kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(a),
+                rank_scratch, row_begin, rows, k, rank, k_split);
+        }
+        const dim3 grid(static_cast<unsigned int>(nsplit), static_cast<unsigned int>(rows));
+        const dim3 block(DeviceAttentionLora::kThreads);
+        const auto* x_row = static_cast<const __nv_bfloat16*>(x) +
+                            static_cast<std::size_t>(row_begin) * k;
+        void* y_row = y_is_f32
+                          ? static_cast<void*>(static_cast<float*>(y) +
+                                               static_cast<std::size_t>(row_begin) * n)
+                          : static_cast<void*>(static_cast<__nv_bfloat16*>(y) +
+                                               static_cast<std::size_t>(row_begin) * n);
+        if (y_is_f32) {
+            lora_delta_kernel<float><<<grid, block, shared, stream>>>(
+                x_row, static_cast<const __nv_bfloat16*>(a),
+                static_cast<const __nv_bfloat16*>(b_t), rank_scratch, static_cast<float*>(y_row),
+                row_begin, rows, k, n, rank, k_split, scale);
+        } else {
+            lora_delta_kernel<__nv_bfloat16><<<grid, block, shared, stream>>>(
+                x_row, static_cast<const __nv_bfloat16*>(a),
+                static_cast<const __nv_bfloat16*>(b_t), rank_scratch,
+                static_cast<__nv_bfloat16*>(y_row), row_begin, rows, k, n, rank, k_split, scale);
+        }
     }
 }
 

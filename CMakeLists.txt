@@ -1052,6 +1052,18 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(lora_forward_bench
+        benchmarks/lora_forward_bench.cu
+        src/lora_forward.cu
+        src/lora_adapter.cpp
+        src/tensor.cu
+        src/cuda_buffer_pool.cu
+        src/safetensors.cpp
+        src/json.cpp
+    )
+    target_include_directories(lora_forward_bench PRIVATE include)
+    target_link_libraries(lora_forward_bench PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
     add_executable(lora_forward_test
         tests/lora_forward_test.cu
         src/lora_forward.cu

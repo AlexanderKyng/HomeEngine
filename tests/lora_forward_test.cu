@@ -229,6 +229,7 @@ public:
     ~TestContext() {
         for (void* pointer : owned_) cudaFree(pointer);
     }
+    void adopt(void* device) { owned_.push_back(device); }
     void* upload(const void* host, std::size_t bytes) {
         void* device = nullptr;
         cudaMalloc(&device, bytes);
@@ -281,7 +282,7 @@ std::vector<std::uint16_t> run_kernel(TestContext& ctx,
     void* y_dev = ctx.upload(y_bf.data(), y_bf.size() * 2);
 
     homeengine::lora::launch_lora_delta(x_dev, a_dev, b_dev, y_dev, m, n, k, rank, scale, false,
-                                        ctx.stream());
+                                        nullptr, ctx.stream());
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess)
         throw std::runtime_error(std::string("launch_lora_delta: ") + cudaGetErrorString(error));
@@ -513,7 +514,7 @@ void test_f32_epilogue(TestContext& ctx) {
     void* b_dev = ctx.upload(bt_bf.data(), bt_bf.size() * 2);
     void* y_dev = ctx.upload(y_f32.data(), y_f32.size() * 4);
     homeengine::lora::launch_lora_delta(x_dev, a_dev, b_dev, y_dev, m, n, k, rank, 1.0f, true,
-                                        ctx.stream());
+                                        nullptr, ctx.stream());
     std::vector<float> got(y_f32.size());
     read_back(ctx, y_dev, got.data(), got.size() * 4, true);
     require(cudaGetLastError() == cudaSuccess, "FP32 epilogue launches");
@@ -686,6 +687,72 @@ void test_real_geometry(TestContext& ctx) {
     if (!report.empty()) std::printf("     differing:%s\n", report.c_str());
 }
 
+// The split reduction and the in-block reduction must agree byte for byte: the split is what
+// the serving path uses, and it has to give a row the same bytes as the plain form.
+void test_split_matches_unsplit(TestContext& ctx) {
+    const int m = 3, k = 2048, n = 512, rank = 32;
+    std::vector<float> x(static_cast<std::size_t>(m) * k);
+    for (std::size_t i = 0; i < x.size(); ++i)
+        x[i] = sample(static_cast<int>(i / k), static_cast<int>(i % k), 0.6f);
+    std::vector<float> a(static_cast<std::size_t>(rank) * k);
+    for (std::size_t i = 0; i < a.size(); ++i)
+        a[i] = sample(static_cast<int>(i % 89), static_cast<int>(i / 89), 0.03f);
+    std::vector<float> b_t(static_cast<std::size_t>(rank) * n);
+    for (std::size_t i = 0; i < b_t.size(); ++i) b_t[i] = sample(static_cast<int>(i), 29, 0.4f);
+    std::vector<float> y0(static_cast<std::size_t>(m) * n);
+    for (std::size_t i = 0; i < y0.size(); ++i) y0[i] = sample(static_cast<int>(i), 31, 1.0f);
+
+    auto quantise = [](std::vector<std::uint16_t>& out, const std::vector<float>& in) {
+        out.resize(in.size());
+        for (std::size_t i = 0; i < in.size(); ++i) out[i] = bf16(in[i]);
+    };
+    std::vector<std::uint16_t> xq, aq, btq, yq;
+    quantise(xq, x);
+    quantise(aq, a);
+    quantise(btq, b_t);
+    quantise(yq, y0);
+
+    auto run = [&](bool split) {
+        void* x_dev = ctx.upload(xq.data(), xq.size() * 2);
+        void* a_dev = ctx.upload(aq.data(), aq.size() * 2);
+        void* b_dev = ctx.upload(btq.data(), btq.size() * 2);
+        void* y_dev = ctx.upload(yq.data(), yq.size() * 2);
+        float* scratch = nullptr;
+        if (split) {
+            cudaMalloc(&scratch, 64ull * 16ull * rank * sizeof(float));
+            ctx.adopt(scratch);
+        }
+        homeengine::lora::launch_lora_delta(x_dev, a_dev, b_dev, y_dev, m, n, k, rank, 1.0f, false,
+                                            scratch, ctx.stream());
+        std::vector<std::uint16_t> out(yq.size());
+        read_back(ctx, y_dev, out.data(), out.size() * 2, true);
+        return out;
+    };
+
+    const auto plain = run(false);
+    const auto split = run(true);
+    require(std::equal(plain.begin(), plain.end(), split.begin()),
+            "split and in-block rank reductions give identical bytes");
+
+    // And the split form keeps the row-invariance property.
+    const auto one = run(true);
+    std::vector<std::uint16_t> single_row(static_cast<std::size_t>(n));
+    std::copy(one.begin(), one.begin() + n, single_row.begin());
+    void* x_dev = ctx.upload(xq.data(), static_cast<std::size_t>(k) * 2);
+    void* a_dev = ctx.upload(aq.data(), aq.size() * 2);
+    void* b_dev = ctx.upload(btq.data(), btq.size() * 2);
+    void* y_dev = ctx.upload(yq.data(), static_cast<std::size_t>(n) * 2);
+    float* scratch = nullptr;
+    cudaMalloc(&scratch, 64ull * 16ull * rank * sizeof(float));
+    ctx.adopt(scratch);
+    homeengine::lora::launch_lora_delta(x_dev, a_dev, b_dev, y_dev, 1, n, k, rank, 1.0f, false,
+                                        scratch, ctx.stream());
+    std::vector<std::uint16_t> mono(n);
+    read_back(ctx, y_dev, mono.data(), mono.size() * 2, true);
+    require(std::equal(mono.begin(), mono.end(), single_row.begin()),
+            "split path keeps row 0 identical at width 1 and width 3");
+}
+
 // The shipping adapter must load and plan against the real checkpoint geometry. Skipped when
 // the Harness Adapt export is not on this machine.
 void test_real_policy_adapter(const std::filesystem::path& adapter_dir) {
@@ -744,6 +811,7 @@ int main() {
         test_qualified_primitive_cross_check(ctx);
         test_tensor_parallel_split(ctx);
         test_real_geometry(ctx);
+        test_split_matches_unsplit(ctx);
         const char* adapter_env = std::getenv("HOMEENGINE_POLICY_ADAPTER");
         test_real_policy_adapter(adapter_env != nullptr
                                      ? std::filesystem::path(adapter_env)
