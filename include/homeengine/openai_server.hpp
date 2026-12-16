@@ -76,6 +76,14 @@ class IServingBackend {
 public:
     struct Session {
         virtual ~Session() = default;
+        // Logical capacity this session was admitted with, in tokens, covering its prompt and
+        // everything it generates. 0 means the backend has no per-session figure and the caller
+        // must use context_window().
+        //
+        // A batch is provisioned for the widest window it can ever be asked to hold, so this is
+        // a limit on what one sequence may occupy, not on what the batch reserved: a session
+        // that declares a quarter of the ceiling pays for a quarter of it.
+        [[nodiscard]] virtual int context_limit() const { return 0; }
     };
 
     // What a decode step must produce besides the token itself. A backend that can draw
@@ -126,7 +134,15 @@ public:
         const std::string& reasoning_effort) = 0;
     [[nodiscard]] virtual std::string decode(const std::vector<std::int32_t>& ids, bool skip_special) = 0;
 
-    [[nodiscard]] virtual std::unique_ptr<Session> create_session() = 0;
+    // `context_limit` is the sequence's own logical capacity, in tokens. 0 asks for the
+    // backend's default, which for a batched backend is the ceiling it was provisioned for.
+    // A backend that cannot honour a smaller window ignores the argument rather than pretending:
+    // the session then reports 0 from Session::context_limit().
+    //
+    // Several sequences with different limits share one batch. Admission is native: a limit is
+    // enforced against that sequence alone, so a short one finishing does not free a long one's
+    // room and a long one does not decide what a short one may hold.
+    [[nodiscard]] virtual std::unique_ptr<Session> create_session(int context_limit = 0) = 0;
     virtual void destroy_session(Session& session) = 0;
     // Runs the model on `tokens` appended to the session (prefill chunk or one
     // decode token) and returns the FP32 logits of the last position.

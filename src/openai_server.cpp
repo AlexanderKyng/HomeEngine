@@ -693,11 +693,38 @@ struct OpenaiServer::Impl {
 
         const std::vector<std::int32_t> prompt_ids =
             cfg.backend->apply_chat_template(*messages, tools, true, thinking, reasoning_effort);
-        if (static_cast<int>(prompt_ids.size()) > cfg.backend->context_window())
-            throw std::runtime_error("prompt exceeds context window (" + std::to_string(prompt_ids.size()) +
-                                     " > " + std::to_string(cfg.backend->context_window()) + ")");
-        if (static_cast<int>(prompt_ids.size()) + sp.max_tokens > cfg.backend->context_window())
-            sp.max_tokens = cfg.backend->context_window() - static_cast<int>(prompt_ids.size());
+        // A request may declare its own logical capacity, so a batch can hold sequences of
+        // different lengths. The ceiling is still what the backend was provisioned for, and a
+        // request asking above it is refused rather than quietly served something else.
+        int requested_limit = 0;
+        if (const json::Value* v = request.find("context_limit"); v && v->is_number())
+            requested_limit = static_cast<int>(v->as_integer());
+        if (requested_limit < 0) throw std::runtime_error("context_limit must not be negative");
+        if (requested_limit > cfg.backend->context_window())
+            throw std::runtime_error("context_limit " + std::to_string(requested_limit) +
+                                     " exceeds the engine's context window (" +
+                                     std::to_string(cfg.backend->context_window()) + ")");
+        auto session = cfg.backend->create_session(requested_limit);
+        struct SessionGuard {
+            IServingBackend* b;
+            std::unique_ptr<IServingBackend::Session> s;
+            // destroy_session() takes ownership of the session; release the
+            // unique_ptr so it is not deleted twice.
+            ~SessionGuard() { if (s) { b->destroy_session(*s); s.release(); } }
+        } guard{cfg.backend.get(), std::move(session)};
+
+        // The limit that actually applies: what the backend granted, or the ceiling for a
+        // backend that keeps no per-session figure. Checked against the session rather than the
+        // backend, so a sequence that asked for a quarter of the ceiling is held to a quarter of
+        // it even though the batch reserved the rest.
+        const int session_window =
+            guard.s->context_limit() > 0 ? guard.s->context_limit() : cfg.backend->context_window();
+        if (static_cast<int>(prompt_ids.size()) > session_window)
+            throw std::runtime_error("prompt exceeds this session's context limit (" +
+                                     std::to_string(prompt_ids.size()) + " > " +
+                                     std::to_string(session_window) + ")");
+        if (static_cast<int>(prompt_ids.size()) + sp.max_tokens > session_window)
+            sp.max_tokens = session_window - static_cast<int>(prompt_ids.size());
         if (sp.max_tokens < 1) throw std::runtime_error("no room for generation within context window");
 
         const std::string id = "chatcmpl-" + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -708,15 +735,6 @@ struct OpenaiServer::Impl {
         GenMetrics gm;
         gm.prompt_tokens = static_cast<int>(prompt_ids.size());
         const auto t0 = std::chrono::steady_clock::now();
-
-        auto session = cfg.backend->create_session();
-        struct SessionGuard {
-            IServingBackend* b;
-            std::unique_ptr<IServingBackend::Session> s;
-            // destroy_session() takes ownership of the session; release the
-            // unique_ptr so it is not deleted twice.
-            ~SessionGuard() { if (s) { b->destroy_session(*s); s.release(); } }
-        } guard{cfg.backend.get(), std::move(session)};
 
         std::vector<float> logits;
         std::int32_t pending_token = -1;  // >= 0 when the backend sampled this step on device

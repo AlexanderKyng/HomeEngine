@@ -1923,6 +1923,12 @@ public:
         const int max_m = cfg_.prefill_chunk;
         multi_sequence_ = cfg_.multi_sequence;
         rows_ = multi_sequence_ ? std::max(1, cfg_.multi_sequence_batch) : 1;
+        // A session that asks for no window gets this one: the configured default, or the
+        // ceiling when that is unset.
+        default_context_limit_ =
+            cfg_.default_context_limit > 0
+                ? std::min(cfg_.default_context_limit, std::max(1, cfg_.max_context))
+                : std::max(1, cfg_.max_context);
 
         const int head_rows = rows_;
         if (vocab_ <= 0 || (vocab_ % 256) != 0) {
@@ -2425,10 +2431,30 @@ public:
         // above the pending rows so it cannot block them, and the next submission clears both.
         std::chrono::steady_clock::time_point last_submit{};
         bool parked = false;
+        // This sequence's own logical capacity. The batch is provisioned for the widest window it
+        // can hold; this is what this one may occupy, and it is enforced against this sequence
+        // alone, so a 128K subagent and a 512K main sequence share a step without either deciding
+        // what the other may hold.
+        int limit = 0;
+        [[nodiscard]] int context_limit() const override { return limit; }
+        // Set when the device refused the pages this sequence needed. Nothing ran for it, so the
+        // request unwinds on this message while the rest of the batch keeps decoding.
+        std::string denied;
     };
 
-    [[nodiscard]] std::unique_ptr<Session> create_session() override {
+    [[nodiscard]] std::unique_ptr<Session> create_session(int context_limit) override {
         auto s = std::make_unique<Qwen4Session>();
+        // The ceiling is what the batch reserved; a session may ask for less and is held to it.
+        // Asking for more is refused rather than clamped: a caller that sized a prompt against
+        // 512K must not silently receive a 16K sequence.
+        const int ceiling = std::max(1, cfg_.max_context);
+        const int asked = context_limit > 0 ? context_limit : default_context_limit_;
+        if (asked > ceiling) {
+            throw std::invalid_argument("qwen4: context limit " + std::to_string(asked) +
+                                        " exceeds the engine's context window (" +
+                                        std::to_string(ceiling) + ")");
+        }
+        s->limit = asked > 0 ? asked : ceiling;
         if (!multi_sequence_) s->state = executor_->create_state(1);
         // One request is one rollout: it must be served by a single policy version from its
         // first token to its last, so the registry counts it and refuses to swap under it.
@@ -2456,6 +2482,16 @@ public:
     std::vector<float> forward_last_logits(Session& session,
                                            const std::vector<std::int32_t>& tokens) override {
         if (multi_sequence_) return run_multi_prefill(session, tokens);
+        // The single-sequence path is one row with the whole device to itself, but a session that
+        // declared a limit still gets that limit: it is a promise to the caller, and the only way
+        // a caller can rely on it is if it holds on every route.
+        auto& qs = static_cast<Qwen4Session&>(session);
+        if (qs.sequence_len + static_cast<int>(tokens.size()) + 1 > qs.limit) {
+            throw std::length_error(
+                "qwen4: this session's context limit is " + std::to_string(qs.limit) +
+                " tokens and the forward would reach " +
+                std::to_string(qs.sequence_len + static_cast<int>(tokens.size()) + 1));
+        }
         return run_forward(session, tokens, false, nullptr);
     }
 
@@ -2511,8 +2547,27 @@ public:
     // Qualification counters: how often the scheduler had to move rows to keep a sequence
     // that is not decoding out of the way, and what those moves cost.
     [[nodiscard]] std::size_t multi_sequence_parks() const noexcept { return ms_parks_; }
+    [[nodiscard]] std::size_t multi_sequence_denials() const noexcept { return ms_denials_; }
     [[nodiscard]] long long multi_sequence_park_micros() const noexcept {
         return static_cast<long long>(ms_park_time_.count());
+    }
+    // The page-mapped caches of both ranks: the address space the declared windows hold, the
+    // device bytes behind them now, and what the pool has had to buy to keep up.
+    [[nodiscard]] std::array<Qwen4PageMemory, 2> page_memory() const {
+        std::array<Qwen4PageMemory, 2> out{};
+        for (std::size_t rank = 0; rank < out.size(); ++rank) {
+            const auto& stats =
+                cuda::DevicePagePool::for_device(cfg_.devices[rank]).stats();
+            out[rank].reserved_bytes = stats.reserved_bytes;
+            out[rank].mapped_bytes = stats.mapped_bytes;
+            out[rank].idle_bytes = stats.idle_bytes;
+            out[rank].peak_bytes = stats.peak_live_bytes;
+            out[rank].chunks_created = stats.chunks_created;
+            out[rank].chunks_reused = stats.chunks_reused;
+            out[rank].pages_mapped = stats.pages_mapped;
+            out[rank].chunks_denied = stats.chunks_denied;
+        }
+        return out;
     }
 
 private:
@@ -2594,6 +2649,13 @@ private:
     std::mutex ms_mu_;               // pending list and per-session results
     std::mutex ms_gpu_mu_;           // every multi-sequence GPU operation, one at a time
     std::condition_variable ms_done_cv_;
+    // Ownership of the single prefill lane. Separate from `ms_gpu_mu_` because the lane is held
+    // across a whole prompt while the device lock is released between chunks.
+    std::mutex ms_lane_mu_;
+    std::condition_variable ms_lane_cv_;
+    bool ms_lane_busy_ = false;
+    // Logical capacity a session gets when it asks for none. 0 means the batch ceiling.
+    int default_context_limit_ = 0;
     std::vector<PendingStep> ms_pending_;
     bool ms_stepping_ = false;
     int ms_active_ = 0;
@@ -2614,6 +2676,9 @@ private:
     std::chrono::microseconds ms_park_window_{2000};
     std::size_t ms_parks_ = 0;
     std::chrono::microseconds ms_park_time_{0};
+    // Steps the device cut short because it had no page for the next row. Non-zero is how a
+    // qualification run tells an admission that ran out of VRAM from one that was merely slow.
+    std::size_t ms_denials_ = 0;
     mutable std::mutex ms_logits_mu_;
     std::vector<std::vector<std::vector<float>>> ms_step_logits_;
     // Which session each row of a dumped step belonged to, parallel to `ms_step_logits_`.
@@ -2662,17 +2727,48 @@ private:
         }
         ms_slots_[static_cast<std::size_t>(slot)] = nullptr;
         // Keep the active rows contiguous: the last active row moves down into the hole.
+        //
+        // This runs from a session destructor, so it cannot let an exception out, and the move is
+        // the one thing here that can fail: it needs the destination to hold everything the source
+        // holds, and a device that just refused this sequence's pages may refuse that too. When it
+        // does, nothing moves and the batch is cut back to the prefix below the hole instead --
+        // the sequences above it keep their state but can no longer advance, so they fail their
+        // own requests rather than reading a neighbour's caches.
+        bool compacted = true;
         if (slot < last) {
-            cuda::DeviceGuard guard(cfg_.devices[0]);
-            executor_->copy_row(ms_batch_, slot, ms_batch_, last);
-            Qwen4Session* moved = ms_slots_[static_cast<std::size_t>(last)];
-            ms_slots_[static_cast<std::size_t>(slot)] = moved;
-            ms_slots_[static_cast<std::size_t>(last)] = nullptr;
-            if (moved != nullptr) moved->slot = slot;
+            try {
+                cuda::DeviceGuard guard(cfg_.devices[0]);
+                executor_->copy_row(ms_batch_, slot, ms_batch_, last);
+            } catch (...) {
+                compacted = false;
+            }
         }
-        cuda::DeviceGuard guard(cfg_.devices[0]);
-        executor_->reset_row(ms_batch_, last);
-        ms_active_ = last;
+        if (compacted) {
+            if (slot < last) {
+                Qwen4Session* moved = ms_slots_[static_cast<std::size_t>(last)];
+                ms_slots_[static_cast<std::size_t>(slot)] = moved;
+                ms_slots_[static_cast<std::size_t>(last)] = nullptr;
+                if (moved != nullptr) moved->slot = slot;
+            }
+            try {
+                cuda::DeviceGuard guard(cfg_.devices[0]);
+                executor_->reset_row(ms_batch_, last);
+            } catch (...) {
+                // A row that could not be cleared still holds its pages; the next sequence
+                // admitted to it resets it before writing, so nothing reads stale state.
+            }
+            ms_active_ = last;
+        } else {
+            ms_active_ = slot;
+            for (int row = slot; row < static_cast<int>(ms_slots_.size()); ++row) {
+                if (auto* stranded = ms_slots_[static_cast<std::size_t>(row)]) {
+                    stranded->denied =
+                        "qwen4 multi-sequence: no device memory to compact the batch after a "
+                        "retirement";
+                    stranded->parked = true;
+                }
+            }
+        }
         ms_done_cv_.notify_all();
     }
 
@@ -2683,17 +2779,51 @@ private:
         if (qs.slot >= 0) {
             throw std::logic_error("qwen4 multi-sequence: forward_last_logits on an admitted session");
         }
+        // Checked before a single chunk runs, so an oversized prompt costs nothing and leaves
+        // nothing behind. The +1 is the token the request needs room to draw.
+        if (static_cast<int>(tokens.size()) + 1 > qs.limit) {
+            throw std::length_error(
+                "qwen4 multi-sequence: prompt of " + std::to_string(tokens.size()) +
+                " tokens exceeds this session's context limit (" + std::to_string(qs.limit) + ")");
+        }
+        // One lane holds one cursor, so two admissions cannot share it: interleaved chunks would
+        // build a prefix that belongs to neither sequence. The lane is therefore held for the
+        // whole prompt, while the device lock is still released between chunks -- a 512K prefill
+        // is minutes of work and the sequences already decoding must keep advancing through it.
+        std::unique_lock<std::mutex> lane(ms_lane_mu_);
+        ms_lane_cv_.wait(lane, [&] { return !ms_lane_busy_; });
+        ms_lane_busy_ = true;
+        lane.unlock();
+        struct LaneRelease {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& busy;
+            ~LaneRelease() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    busy = false;
+                }
+                cv.notify_all();
+            }
+        } lane_release{ms_lane_mu_, ms_lane_cv_, ms_lane_busy_};
+
         const int chunk = std::max(1, cfg_.prefill_chunk);
         std::vector<float> logits;
-        for (std::size_t off = 0; off < tokens.size(); off += static_cast<std::size_t>(chunk)) {
-            const std::size_t take = std::min<std::size_t>(chunk, tokens.size() - off);
-            std::vector<std::int32_t> piece(tokens.begin() + static_cast<std::ptrdiff_t>(off),
-                                            tokens.begin() + static_cast<std::ptrdiff_t>(off + take));
+        try {
+            for (std::size_t off = 0; off < tokens.size(); off += static_cast<std::size_t>(chunk)) {
+                const std::size_t take = std::min<std::size_t>(chunk, tokens.size() - off);
+                std::vector<std::int32_t> piece(tokens.begin() + static_cast<std::ptrdiff_t>(off),
+                                                tokens.begin() + static_cast<std::ptrdiff_t>(off + take));
+                std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+                logits = run_forward(*ms_prefill_session_, piece, false, nullptr);
+            }
+        } catch (...) {
+            // Whatever stopped the prompt -- a device that ran out of pages, an oversized chunk --
+            // the lane must not keep half of it. The next admission starts at cursor 0, and a
+            // leftover prefix would be state from a sequence that was never admitted.
             std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
-            logits = run_forward(*ms_prefill_session_, piece, false, nullptr);
-        }
-        if (ms_prefill_session_->sequence_len + 1 > cfg_.max_context) {
-            throw std::length_error("qwen4 multi-sequence: prompt exceeds --max-context");
+            reset_prefill_lane_locked();
+            throw;
         }
         {
             std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
@@ -2703,6 +2833,16 @@ private:
         return logits;
     }
 
+    // Clearing the lane has to drop its cursor, not just its caches: `sequence_len` is the host
+    // mirror the next chunk's growth and RoPE positions are computed from.
+    void reset_prefill_lane_locked() {
+        cuda::DeviceGuard guard(cfg_.devices[0]);
+        executor_->reset_state(ms_prefill_session_->state);
+        ms_prefill_session_->sequence_len = 0;
+        ms_prefill_session_->decode_warmup_done = false;
+        ms_prefill_session_->max_seen_m = 1;
+    }
+
     bool run_multi_decode(Session& session,
                           const std::vector<std::int32_t>& tokens,
                           const NextTokenRequest& request,
@@ -2710,6 +2850,12 @@ private:
         auto& qs = static_cast<Qwen4Session&>(session);
         std::unique_lock<std::mutex> lk(ms_mu_);
         if (qs.slot < 0) return false;
+        // This sequence's own limit, not the batch's: a subagent stops at 128K while the agent
+        // that shares its step keeps going to 512K.
+        if (qs.sequence_len + 1 > qs.limit) {
+            throw std::length_error("qwen4 multi-sequence: this sequence reached its context limit (" +
+                                    std::to_string(qs.limit) + " tokens)");
+        }
         qs.step_ready = false;
         // The sequence has work for this step: it is not parked any more, whatever the last
         // park decided, and it counts toward the batch the leader waits for.
@@ -2729,6 +2875,15 @@ private:
         ms_done_cv_.wait(lk, [&] { return qs.step_ready; });
         result = qs.step_result;
         qs.step_ready = false;
+        const std::string denied = std::move(qs.denied);
+        qs.denied.clear();
+        lk.unlock();
+        if (!denied.empty()) {
+            // The device had no pages for this sequence. Nothing of this step ran for it, so its
+            // caches, cursor and recurrence are exactly where the last step left them: the
+            // failure belongs to this request and the batch keeps the state it earned.
+            throw cuda::DeviceOutOfMemory(denied);
+        }
         return result.token_id >= 0;
     }
 
@@ -2896,7 +3051,17 @@ private:
             }
             {
                 std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
-                run_batched_decode_step(batch);
+                const StepOutcome outcome = run_batched_decode_step(batch);
+                if (outcome.rows < static_cast<int>(batch.size())) {
+                    // Growth stopped at row `outcome.rows`: the device had no page for it. The
+                    // rows below it ran, the rows from it up did not, and a step may only cover a
+                    // contiguous prefix, so the rest go back as failed rather than reordered.
+                    for (std::size_t i = static_cast<std::size_t>(outcome.rows); i < batch.size(); ++i) {
+                        batch[i].session->denied = outcome.denial;
+                        batch[i].session->parked = true;
+                    }
+                    ++ms_denials_;
+                }
             }
             {
                 std::lock_guard<std::mutex> lk(ms_mu_);
@@ -2909,8 +3074,14 @@ private:
         }
     }
 
-    void run_batched_decode_step(std::vector<PendingStep>& batch) {
-        const int n = static_cast<int>(batch.size());
+    struct StepOutcome {
+        int rows = 0;          // rows whose tokens this step produced
+        std::string denial;    // why the rows above `rows` could not run; empty otherwise
+    };
+
+    StepOutcome run_batched_decode_step(std::vector<PendingStep>& batch) {
+        const int requested_rows = static_cast<int>(batch.size());
+        int n = requested_rows;
         // Unconditional: a replayed graph has no host-side seam, so a trace can only
         // attribute kernels to a step width if the range is always emitted, and the width
         // has to be in the label because a run covers several widths. NVTX3 costs a
@@ -2919,8 +3090,34 @@ private:
         std::snprintf(nvtx_label, sizeof(nvtx_label), "multiseq decode step/%d", n);
         runtime::NvtxRange nvtx_step(nvtx_label);
         ms_trace("batched step", n);
-        if (n <= 0) return;
+        if (n <= 0) return StepOutcome{};
         if (n > rows_) throw std::logic_error("qwen4 multi-sequence: step wider than the batch");
+
+        // A row's caches are backed as the row fills, so the tokens this step is about to write
+        // have to exist before the launch. This is also the only place that can do it for a
+        // replayed graph: a replay re-runs kernels and never re-enters the layer's host code, so
+        // growth cannot live inside the forward.
+        //
+        // Rows are grown one at a time even though the executor can grow a prefix at once, because
+        // the device can refuse: `grow_for_step(1, r + 1)` re-checks the rows below `r` (they are
+        // already mapped, so it is a comparison each) and asks the device only for row `r`'s next
+        // page. A refusal then names the row instead of the batch, and since nothing has been
+        // launched the rows above it can be dropped without unwinding any state.
+        int runnable = n;
+        std::string denial;
+        for (int row = 0; row < n; ++row) {
+            try {
+                executor_->grow_for_step(ms_batch_, 1, row + 1);
+            } catch (const cuda::DeviceOutOfMemory& denied) {
+                runnable = row;
+                denial = std::string("qwen4 multi-sequence: no device memory for row ") +
+                         std::to_string(row) + " of a " + std::to_string(n) + "-row step (" +
+                         denied.what() + ")";
+                break;
+            }
+        }
+        if (runnable == 0) return StepOutcome{0, denial};
+        n = runnable;
         const int hc_dim = loop_config_.hc_hidden();
         const int hc = loop_config_.hc_count;
         const int hidden = loop_config_.hidden_size;
@@ -2966,11 +3163,6 @@ private:
         // graph whose buffers already exist. That eager step is a real step, exactly like
         // the single-sequence path's decode warm-up.
         ms_trace("decode step begin", n);
-        // A row's caches are backed as the row fills, so the tokens this step is about to write
-        // have to exist before the launch. This is also the only place that can do it for a
-        // replayed graph: a replay re-runs kernels and never re-enters the layer's host code, so
-        // growth cannot live inside the forward.
-        executor_->grow_for_step(ms_batch_, 1, n);
         // A replayed graph re-runs kernels but not host code, so the PLE's n-gram gather is
         // done here for every step, eager or replayed, on the executor stream that the launch
         // is ordered against. It also advances each row's two-token history, which is what the
@@ -3030,6 +3222,7 @@ private:
             }
             entry.session->sequence_len += 1;
         }
+        return StepOutcome{n, n < requested_rows ? denial : std::string{}};
     }
 
     static bool ms_debug() {
@@ -3797,6 +3990,20 @@ int qwen4_multi_sequence_parks(const IServingBackend& backend) {
 long long qwen4_multi_sequence_park_micros(const IServingBackend& backend) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
     return qwen4 == nullptr ? 0 : qwen4->multi_sequence_park_micros();
+}
+
+int qwen4_multi_sequence_denials(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? 0 : static_cast<int>(qwen4->multi_sequence_denials());
+}
+
+int qwen4_session_context_limit(const IServingBackend::Session& session) {
+    return session.context_limit();
+}
+
+std::array<Qwen4PageMemory, 2> qwen4_multi_sequence_memory(const IServingBackend& backend) {
+    const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
+    return qwen4 == nullptr ? std::array<Qwen4PageMemory, 2>{} : qwen4->page_memory();
 }
 
 std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend, int step,

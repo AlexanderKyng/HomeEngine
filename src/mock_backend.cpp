@@ -125,7 +125,7 @@ public:
         std::size_t pos = 0;
     };
 
-    [[nodiscard]] std::unique_ptr<Session> create_session() override {
+    [[nodiscard]] std::unique_ptr<Session> create_session(int /*context_limit*/) override {
         return std::make_unique<MockSession>();
     }
     void destroy_session(Session& s) override { delete &s; }

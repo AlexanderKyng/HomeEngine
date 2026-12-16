@@ -43,6 +43,11 @@ struct Qwen4LoopedBackendConfig {
     std::string model_id;
     int loop_passes = 0;                   // 0 uses adapter default or vanilla T=1
     int max_context = 16384;               // server-side context cap (model: 1M); sizes QSA state pools
+    // Logical capacity a session gets when it does not ask for one. 0 means `max_context`.
+    // A session may declare anything up to `max_context`, and the limit is enforced against that
+    // session alone: a batch can hold a 512K main sequence next to 128K subagents, each paying for
+    // its own cursor and none reserving for the others.
+    int default_context_limit = 0;
     int prefill_chunk = 256;               // tokens per executor forward; per-layer scratch pools
                                            // scale with this (~0.85 GiB/layer at 2048), and resident
                                            // EXL3 weights (~32 GiB over both GPUs) plus scratch/state
@@ -89,6 +94,28 @@ struct Qwen4LoopedBackendConfig {
 // batch needs no row of its own to do it.
 [[nodiscard]] int qwen4_multi_sequence_parks(const IServingBackend& backend);
 [[nodiscard]] long long qwen4_multi_sequence_park_micros(const IServingBackend& backend);
+// Steps the device cut short because it had no page for the next row. Zero in a run that stayed
+// inside the device's memory, so an admission that ran out of VRAM is distinguishable from one
+// that was merely slow.
+[[nodiscard]] int qwen4_multi_sequence_denials(const IServingBackend& backend);
+// The sequence's own logical capacity, as the backend granted it. 0 on a session that asked for
+// the default or on a foreign backend.
+[[nodiscard]] int qwen4_session_context_limit(const IServingBackend::Session& session);
+// What the page-mapped state actually holds, per rank. A declared window costs address space;
+// these are the bytes the device is backing right now, the ones it retains for the next row, and
+// the peak it has reached. `chunks_denied` counts the page requests a full device refused, which
+// is how an admission that ran out of VRAM is distinguishable from one that was merely slow.
+struct Qwen4PageMemory {
+    std::size_t reserved_bytes = 0;   // address space the paged caches reserved, backed or not
+    std::size_t mapped_bytes = 0;     // device bytes those caches hold behind a reservation
+    std::size_t idle_bytes = 0;       // device bytes retained for the next row
+    std::size_t peak_bytes = 0;       // most the device ever held for them
+    std::uint64_t chunks_created = 0;
+    std::uint64_t chunks_reused = 0;
+    std::uint64_t pages_mapped = 0;
+    std::uint64_t chunks_denied = 0;
+};
+[[nodiscard]] std::array<Qwen4PageMemory, 2> qwen4_multi_sequence_memory(const IServingBackend& backend);
 [[nodiscard]] std::vector<float> qwen4_multi_sequence_take_step_logits(IServingBackend& backend,
                                                                        int step, int row);
 [[nodiscard]] int qwen4_multi_sequence_step_logits_count(const IServingBackend& backend);
