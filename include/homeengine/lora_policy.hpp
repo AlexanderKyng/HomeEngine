@@ -35,6 +35,12 @@
 
 namespace homeengine::lora {
 
+struct PolicySnapshot {
+    std::string identity;
+    std::string name;
+    std::uint64_t generation = 0;
+};
+
 struct PolicyStatus {
     std::string active;       // identity of the installed policy, empty when base is served
     std::string active_name;  // adapter directory name, for operator-facing output
@@ -77,8 +83,8 @@ public:
 
     // A rollout is one request's whole life, so these bracket create_session/destroy_session.
     // begin() is also where a parked activation lands, because that is the moment the batch is
-    // known to be empty.
-    void rollout_begin();
+    // known to be empty. Returns the atomic snapshot of the policy that governs this rollout.
+    PolicySnapshot rollout_begin();
     void rollout_end();
     [[nodiscard]] int rollouts_in_flight() const noexcept { return in_flight_.load(); }
 
@@ -120,6 +126,7 @@ private:
     std::string active_;
     std::string active_name_;
     std::string pending_;
+    bool has_pending_ = false;
     std::uint64_t generation_ = 0;
     // Installs write device descriptors and a swap must not interleave with another swap, so
     // every control-plane entry point serialises on this.

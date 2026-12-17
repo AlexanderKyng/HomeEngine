@@ -1151,6 +1151,27 @@ if(BUILD_TESTING)
         TIMEOUT 600
     )
 
+    add_executable(lora_policy_test
+        tests/lora_policy_test.cu
+        src/lora_policy.cu
+        src/lora_forward.cu
+        src/lora_adapter.cpp
+        src/lora_apply.cu
+        src/ops.cu
+        src/tensor.cu
+        src/cuda_buffer_pool.cu
+        src/activation_quantization.cu
+        src/safetensors.cpp
+        src/json.cpp
+    )
+    target_include_directories(lora_policy_test PRIVATE include)
+    target_link_libraries(lora_policy_test PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    add_test(NAME lora_policy_attribution COMMAND lora_policy_test)
+    set_tests_properties(lora_policy_attribution PROPERTIES
+        PASS_REGULAR_EXPRESSION "LORA_POLICY_TEST: PASS"
+        TIMEOUT 120
+    )
+
     add_executable(openai_server_test
         tests/openai_server_test.cpp
         src/json.cpp

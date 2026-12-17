@@ -183,6 +183,7 @@ void PolicyRegistry::install(const Bank* bank) {
     active_name_ = bank != nullptr ? bank->name : std::string{};
     ++generation_;
     pending_.clear();
+    has_pending_ = false;
 }
 
 bool PolicyRegistry::activate(const std::string& identity, std::string& reason) {
@@ -191,6 +192,7 @@ bool PolicyRegistry::activate(const std::string& identity, std::string& reason) 
         throw std::runtime_error("policy " + identity + " is not resident in this registry");
     if (in_flight_.load() > 0) {
         pending_ = identity;
+        has_pending_ = true;
         reason = "activation parked until the batch drains: " + std::to_string(in_flight_.load()) +
                  " rollout(s) in flight, and a rollout must not span a policy change";
         return false;
@@ -201,16 +203,13 @@ bool PolicyRegistry::activate(const std::string& identity, std::string& reason) 
 }
 
 bool PolicyRegistry::install_pending_if_idle() {
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        if (pending_.empty() || in_flight_.load() > 0) return false;
-    }
-    std::string ignored;
     std::string identity;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
+        if (!has_pending_ || in_flight_.load() > 0) return false;
         identity = pending_;
     }
+    std::string ignored;
     return activate(identity, ignored);
 }
 
@@ -220,19 +219,25 @@ void PolicyRegistry::unload(const std::string& identity) {
     const auto it = std::find_if(banks_.begin(), banks_.end(),
                                  [&](const Bank& bank) { return bank.identity == identity; });
     if (it == banks_.end()) throw std::runtime_error("policy " + identity + " is not resident");
-    if (pending_ == identity) pending_.clear();
+    if (has_pending_ && pending_ == identity) {
+        pending_.clear();
+        has_pending_ = false;
+    }
     // A policy's factors cannot be freed while a forward reads them: fall back to base first,
     // which is an atomic install, and only then release.
     if (active_ == identity) install(nullptr);
     banks_.erase(it);
 }
 
-void PolicyRegistry::rollout_begin() {
+PolicySnapshot PolicyRegistry::rollout_begin() {
     const std::lock_guard<std::mutex> lock(mutex_);
     // The batch is empty on entry, which is the one moment a parked activation can land
     // without a sequence crossing it.
-    if (in_flight_.load() == 0 && !pending_.empty()) install(find(pending_));
+    if (in_flight_.load() == 0 && has_pending_) {
+        install(pending_.empty() ? nullptr : find(pending_));
+    }
     in_flight_.fetch_add(1);
+    return PolicySnapshot{active_, active_name_, generation_};
 }
 
 void PolicyRegistry::rollout_end() {
