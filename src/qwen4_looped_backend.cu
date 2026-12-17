@@ -2622,6 +2622,9 @@ public:
         }
         return released;
     }
+    void set_mono_decode_graph_disabled(bool disabled) noexcept {
+        mono_graph_override_disabled_ = disabled;
+    }
 
 private:
     static bool logits_dump_enabled() {
@@ -3760,7 +3763,7 @@ private:
                 qs.decode_warmup_done = false;
             }
             if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
-            if (mono_graph_disabled() || !qs.decode_warmup_done) {
+            if (mono_graph_disabled() || mono_graph_override_disabled_ || !qs.decode_warmup_done) {
                 launch_sharded_embed_rank(0, 1, stream);
                 launch_sharded_embed_rank(1, 1, stream1);
                 cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice warmup repeat");
@@ -4075,6 +4078,7 @@ private:
     cuda::DeviceTensor hyper_in_1_;
     std::unique_ptr<LoopedQwen4Tp2Executor> executor_;
     std::unique_ptr<Rank1GraphLauncher> rank1_launcher_;
+    bool mono_graph_override_disabled_ = false;
 };
 
 }  // namespace
@@ -4170,6 +4174,12 @@ const IServingBackend::Session* qwen4_multi_sequence_step_row_session(
     const IServingBackend& backend, int step, int row) {
     const auto* qwen4 = dynamic_cast<const Qwen4LoopedBackend*>(&backend);
     return qwen4 == nullptr ? nullptr : qwen4->step_row_session(step, row);
+}
+
+void qwen4_set_mono_decode_graph_disabled(IServingBackend& backend, bool disabled) {
+    if (auto* qwen4 = as_qwen4(backend)) {
+        qwen4->set_mono_decode_graph_disabled(disabled);
+    }
 }
 
 }  // namespace homeengine::server

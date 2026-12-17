@@ -141,4 +141,9 @@ struct Qwen4PageMemory {
 [[nodiscard]] const IServingBackend::Session* qwen4_multi_sequence_step_row_session(
     const IServingBackend& backend, int step, int row);
 
+// Qualification-only control: disable or re-enable single-sequence CUDA graph capture/replay
+// on an existing backend instance so a harness can compare graph-replayed stateful decode
+// against an eager fresh-session reference without loading the model twice. No-op on foreign backends.
+void qwen4_set_mono_decode_graph_disabled(IServingBackend& backend, bool disabled);
+
 }  // namespace homeengine::server
