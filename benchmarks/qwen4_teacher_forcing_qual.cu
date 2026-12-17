@@ -545,11 +545,34 @@ void run_diag_suite(const Options& opt, FILE* log_fp) {
         std::vector<int> prompt_lens;
         std::vector<int> limits;
     };
-    const std::vector<Case> cases = {
+    const std::vector<Case> campaign_cases = {
         {"4K_w1", {4096}, {8192}},
         {"4K_w2", {4096, 2048}, {8192, 4096}},
         {"4K_w4", {4096, 3072, 2048, 1024}, {8192, 4096, 4096, 2048}},
     };
+    // A list lets the arms be replayed in another order, or twice, into one backend: the
+    // counter-factual for the attribution is the same case in a backend that has not inherited
+    // anything from the arms before it, and the reuse a qualification has to cover is the same
+    // rows taken by sessions of different lengths, in either order.
+    std::vector<Case> cases;
+    if (const char* only = std::getenv("HOMEENGINE_TF_DIAG_CASES")) {
+        std::string wanted(only);
+        std::size_t start = 0;
+        while (start <= wanted.size()) {
+            const std::size_t comma = wanted.find(',', start);
+            const std::string name = wanted.substr(
+                start, comma == std::string::npos ? std::string::npos : comma - start);
+            const auto found = std::find_if(campaign_cases.begin(), campaign_cases.end(),
+                                            [&](const Case& dc) { return name == dc.name; });
+            check(found != campaign_cases.end(),
+                  std::string("HOMEENGINE_TF_DIAG_CASES names no case of the campaign: ") + name);
+            cases.push_back(*found);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    } else {
+        cases = campaign_cases;
+    }
     const int gen_len = 32;
     const bool do_prefill = std::getenv("HOMEENGINE_TF_DIAG_NO_PREFILL") == nullptr;
 
