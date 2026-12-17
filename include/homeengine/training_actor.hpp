@@ -22,6 +22,7 @@
 #include "homeengine/json.hpp"
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -84,5 +85,63 @@ struct CaptureOptions {
 [[nodiscard]] json::Value build_logprobs(const std::vector<TokenCapture>& captures,
                                          const CaptureOptions& options,
                                          const std::vector<std::string>* texts);
+
+// ---------- Native teacher forcing (trajectory scoring) ----------
+
+enum class TeacherForcingMode {
+    DecodeExact = 0,
+    PrefillChunked = 1,
+};
+
+struct PolicyMismatchError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct TokenScore {
+    std::int32_t token_id = -1;
+    // Unnormalized-by-sampler model distribution: log_softmax(raw_logits)[token_id].
+    float raw_logprob = 0.0f;
+    // Policy distribution actually used by the sampler (post-penalties, post-temperature,
+    // post-top_k/top_p, renormalised over the retained support; -inf when out of support).
+    float processed_logprob = 0.0f;
+    float target_logit = 0.0f;
+    bool in_support = true;
+    std::int32_t argmax_token_id = -1;
+    // Descending processed logprobs (not renormalised among themselves).
+    std::vector<SampledCandidate> top;
+};
+
+struct TrajectoryScoreRequest {
+    std::vector<std::int32_t> prompt_token_ids;
+    std::vector<std::int32_t> target_token_ids;
+    float temperature = 0.0f;  // <= 0 -> greedy point-mass
+    int top_k = 0;             // <= 0 -> disabled
+    float top_p = 1.0f;        // >= 1 -> disabled
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    int top_logprobs = 0;
+    TeacherForcingMode mode = TeacherForcingMode::DecodeExact;
+    int context_limit = 0;     // 0 -> backend default
+    bool require_policy = false;
+    std::string expected_policy_id;
+};
+
+struct TrajectoryScoreResult {
+    std::vector<TokenScore> scores;  // 1:1 aligned with target_token_ids
+    std::string policy_id;
+    std::string policy_name;
+    std::uint64_t policy_generation = 0;
+    TeacherForcingMode mode_used = TeacherForcingMode::DecodeExact;
+    double prefill_ms = 0.0;
+    double score_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+// Builds the OpenAI-style `logprobs` object for a scored trajectory (`content[]` 1:1 aligned
+// with `scores`), exposing both `logprob` (processed, null when out of support) and
+// diagnostic `raw_logprob` (untransformed model distribution).
+[[nodiscard]] json::Value build_score_logprobs(const std::vector<TokenScore>& scores,
+                                               bool token_id_form,
+                                               const std::vector<std::string>* texts);
 
 }  // namespace homeengine::training

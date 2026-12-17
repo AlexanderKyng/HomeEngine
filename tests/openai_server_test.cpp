@@ -587,6 +587,151 @@ void test_capture_http() {
     require(standard.port > 0, "standard server bound");
 }
 
+void test_score_token_from_logits() {
+    const std::vector<float> logits = capture_fixture_logits();
+    const std::vector<int> counts(logits.size(), 0);
+    const std::vector<double> raw_ref = reference_log_softmax(logits, 1.0f);
+    const std::vector<double> t08_ref = reference_log_softmax(logits, 0.8f);
+
+    // 1. Full support T=0.8: matches sample_token_captured across 64 seeds, zero RNG touched.
+    SamplingParams sp;
+    sp.temperature = 0.8f;
+    sp.top_p = 1.0f;
+    sp.top_k = 0;
+    sp.logprobs = true;
+    sp.top_logprobs = 8;
+
+    for (std::uint32_t seed = 1; seed <= 64; ++seed) {
+        std::uint32_t rng = seed;
+        training::TokenCapture cap;
+        const std::int32_t tok = sample_token_captured(logits, sp, counts, rng, cap);
+        const training::TokenScore sc = score_token_from_logits(logits, tok, sp, counts);
+        require(sc.token_id == tok, "score preserves target token id");
+        require(sc.in_support, "full-support token is in support");
+        require(sc.argmax_token_id == 0, "argmax is token 0");
+        require(std::fabs(sc.processed_logprob - cap.processed_logprob) < 1e-5f,
+                "score processed_logprob matches sample_token_captured");
+        require(std::fabs(sc.raw_logprob - static_cast<float>(raw_ref[tok])) < 2e-5f,
+                "score raw_logprob matches untransformed log_softmax");
+        require(std::fabs(sc.processed_logprob - static_cast<float>(t08_ref[tok])) < 2e-5f,
+                "score processed_logprob matches tempered log_softmax");
+        require(sc.top.size() == 8 && sc.top.size() == cap.top.size(), "score top-8 width matches");
+        for (std::size_t j = 0; j < sc.top.size(); ++j) {
+            require(sc.top[j].token_id == cap.top[j].token_id, "top candidate id matches");
+            require(std::fabs(sc.top[j].logprob - cap.top[j].logprob) < 1e-5f,
+                    "top candidate logprob matches");
+        }
+    }
+
+    // 2. Greedy point-mass: target=0 -> in_support=true, processed=0; target=5 -> in_support=false, processed=-inf, raw finite.
+    SamplingParams greedy = sp;
+    greedy.temperature = 0.0f;
+    {
+        const auto s0 = score_token_from_logits(logits, 0, greedy, counts);
+        require(s0.in_support && s0.processed_logprob == 0.0f, "greedy on argmax gives 0.0");
+        const auto s5 = score_token_from_logits(logits, 5, greedy, counts);
+        require(!s5.in_support && s5.processed_logprob == -std::numeric_limits<float>::infinity(),
+                "greedy off argmax gives -inf processed");
+        require(std::isfinite(s5.raw_logprob) && std::fabs(s5.raw_logprob - static_cast<float>(raw_ref[5])) < 2e-5f,
+                "greedy off argmax keeps finite raw_logprob");
+    }
+
+    // 3. top_k=3 truncation: target=2 in support (renormalised > full support), target=10 out of support.
+    SamplingParams tk = sp;
+    tk.top_k = 3;
+    {
+        const auto s2 = score_token_from_logits(logits, 2, tk, counts);
+        require(s2.in_support && s2.processed_logprob > static_cast<float>(t08_ref[2]),
+                "top_k truncation raises kept processed_logprob");
+        const auto s10 = score_token_from_logits(logits, 10, tk, counts);
+        require(!s10.in_support && s10.processed_logprob == -std::numeric_limits<float>::infinity(),
+                "top_k exclusion sets processed_logprob=-inf");
+        require(std::isfinite(s10.raw_logprob), "top_k exclusion keeps finite raw_logprob");
+    }
+
+    // 4. Nucleus top_p=0.5: target=63 excluded, target=0 in support.
+    SamplingParams np = sp;
+    np.top_p = 0.5f;
+    {
+        const auto s0 = score_token_from_logits(logits, 0, np, counts);
+        require(s0.in_support && s0.processed_logprob > static_cast<float>(t08_ref[0]),
+                "nucleus truncation raises kept processed_logprob");
+        const auto s_last = score_token_from_logits(logits, 63, np, counts);
+        require(!s_last.in_support, "nucleus exclusion marks out-of-support");
+    }
+
+    // 5. Penalties shift processed distribution while raw_logprob remains untransformed.
+    SamplingParams pen = sp;
+    pen.presence_penalty = 5.0f;
+    std::vector<int> pen_counts(logits.size(), 0);
+    pen_counts[0] = 1;
+    {
+        const auto s0 = score_token_from_logits(logits, 0, pen, pen_counts);
+        require(s0.argmax_token_id != 0, "penalty shifts argmax away from token 0");
+        require(std::fabs(s0.raw_logprob - static_cast<float>(raw_ref[0])) < 2e-5f,
+                "raw_logprob stays untransformed under penalties");
+    }
+}
+
+void test_score_http() {
+    bool sse = false;
+    // Standard server (training_actor=false) must return 404 for /v1/score.
+    {
+        LiveServer standard(capture_test_config(false, "standard-mock"));
+        const std::string resp = http_post(
+            standard.port, "/v1/score",
+            R"({"prompt_token_ids":[1,2,3],"target_token_ids":[4,5]})", sse);
+        require(resp.find("404 Not Found") != std::string::npos,
+                "standard server returns 404 on /v1/score");
+    }
+
+    LiveServer actor(capture_test_config(true, "actor-mock"));
+    const std::string info_raw = http_get(actor.port, "/server_info");
+    const json::Value info = json::Value::parse(body_of(info_raw));
+    require(info.get_bool("teacher_forcing", false), "/server_info advertises teacher_forcing: true");
+
+    // Score using prompt_token_ids + target_token_ids in decode mode.
+    const std::string resp1 = http_post(
+        actor.port, "/v1/score",
+        R"({"prompt_token_ids":[1,100,200],"target_token_ids":[150,151],"temperature":0.8,"top_logprobs":4,"mode":"decode"})",
+        sse);
+    require(resp1.find("200 OK") != std::string::npos, "/v1/score returns 200 OK");
+    const json::Value b1 = json::Value::parse(body_of(resp1));
+    require(b1.get_string("object") == "score", "score object tag");
+    require(b1.get_string("mode") == "decode", "score mode tag");
+    const auto& content1 = b1.find("logprobs")->find("content")->as_array();
+    require(content1.size() == 2, "two scored entries");
+    require(content1[0].get_string("token") == "token_id:150", "token_id rendering");
+    require(content1[0].get_bool("in_support", false), "full-support entry in_support=true");
+    require(content1[0].find("logprob")->is_number() && content1[0].find("raw_logprob")->is_number(),
+            "both processed and raw logprobs present");
+    require(content1[0].get_number("logprob", 0.0) != content1[0].get_number("raw_logprob", 0.0),
+            "T=0.8 processed logprob differs from raw_logprob");
+
+    // Score using token_ids + score_start in prefill mode with greedy (likely out of support -> logprob: null).
+    const std::string resp2 = http_post(
+        actor.port, "/v1/score",
+        R"({"token_ids":[1,100,200,150,151],"score_start":3,"temperature":0.0,"mode":"prefill"})",
+        sse);
+    require(resp2.find("200 OK") != std::string::npos, "/v1/score token_ids+score_start returns 200 OK");
+    const json::Value b2 = json::Value::parse(body_of(resp2));
+    require(b2.get_string("mode") == "prefill", "prefill mode tag");
+    const auto& content2 = b2.find("logprobs")->find("content")->as_array();
+    require(content2.size() == 2, "two scored entries from score_start=3");
+    if (!content2[0].get_bool("in_support", true)) {
+        require(content2[0].find("logprob")->is_null(), "out-of-support logprob serializes as null");
+        require(content2[0].find("raw_logprob")->is_number(), "out-of-support raw_logprob remains finite");
+    }
+
+    // expected_policy_id mismatch returns 409 Conflict.
+    const std::string resp409 = http_post(
+        actor.port, "/v1/score",
+        R"({"prompt_token_ids":[1,2],"target_token_ids":[3],"expected_policy_id":"wrong-policy"})",
+        sse);
+    require(resp409.find("409 Conflict") != std::string::npos,
+            "/v1/score returns 409 Conflict on expected_policy_id mismatch");
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +742,8 @@ int main() {
     test_capture_cost();
     test_server_live();
     test_capture_http();
+    test_score_token_from_logits();
+    test_score_http();
     std::cout << "OPENAI_SERVER_TEST_STATUS: PASS\n";
     return 0;
 }

@@ -84,6 +84,10 @@ public:
         // a limit on what one sequence may occupy, not on what the batch reserved: a session
         // that declares a quarter of the ceiling pays for a quarter of it.
         [[nodiscard]] virtual int context_limit() const { return 0; }
+        // Policy version that governed this session from creation to destruction.
+        [[nodiscard]] virtual std::string policy_id() const { return {}; }
+        [[nodiscard]] virtual std::string policy_name() const { return {}; }
+        [[nodiscard]] virtual std::uint64_t policy_generation() const { return 0; }
     };
 
     // What a decode step must produce besides the token itself. A backend that can draw
@@ -107,6 +111,17 @@ public:
         // Descending processed probability, truncated to `capture_top_k` and *not*
         // renormalised among themselves.
         std::vector<training::SampledCandidate> top;
+    };
+
+    // One teacher-forcing step served on the device: feeds `tokens` (no sampling) and
+    // scores `target_token_id` against the resulting logits row.
+    struct ScoreTokenRequest {
+        std::int32_t target_token_id = -1;
+        float temperature = 0.0f;  // <= 0 -> greedy point mass
+        int top_k = 0;             // <= 0 -> disabled
+        float top_p = 1.0f;        // >= 1 -> disabled
+        int capture_top_k = 0;     // 0 disables candidate list
+        bool require_full_logits = false;  // true -> populate full_logits_out instead of device score
     };
 
     virtual ~IServingBackend() = default;
@@ -175,6 +190,28 @@ public:
         (void)result;
         return false;
     }
+
+    // One teacher-forcing step served on the device. Returns false if the backend cannot
+    // serve this request on the device (in which case nothing has advanced and the caller
+    // must use forward_last_logits + score_token_from_logits).
+    virtual bool forward_score_token(Session& session,
+                                     const std::vector<std::int32_t>& tokens,
+                                     const ScoreTokenRequest& request,
+                                     training::TokenScore& score_out,
+                                     std::vector<float>* full_logits_out = nullptr) {
+        (void)session;
+        (void)tokens;
+        (void)request;
+        (void)score_out;
+        (void)full_logits_out;
+        return false;
+    }
+
+    // Scores an imposed trajectory [prompt_token_ids, target_token_ids] without sampling
+    // or mutating the imposed tokens. Default implementation uses create_session +
+    // forward_last_logits + score_token_from_logits.
+    [[nodiscard]] virtual training::TrajectoryScoreResult score_trajectory(
+        const training::TrajectoryScoreRequest& request);
 };
 
 struct OpenaiServerConfig {
@@ -229,6 +266,15 @@ private:
                                                  const std::vector<int>& token_counts,
                                                  std::uint32_t& rng_state,
                                                  training::TokenCapture& capture);
+
+// Scores a single imposed `target_token_id` against FP32 `logits`, returning both the
+// untransformed `raw_logprob` and the sampler-transformed `processed_logprob` (matching
+// sample_token_captured exactly, without consuming RNG state).
+[[nodiscard]] training::TokenScore score_token_from_logits(
+    const std::vector<float>& logits,
+    std::int32_t target_token_id,
+    const SamplingParams& params,
+    const std::vector<int>& token_counts);
 
 // Parses Qwen4 XML <tool_call> blocks from raw assistant text.
 // Returns tool_calls JSON array value; strips the blocks from `raw` (in/out).

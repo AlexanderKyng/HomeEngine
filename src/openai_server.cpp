@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cctype>
 #include <cstring>
@@ -187,6 +188,7 @@ std::string status_text(int status) {
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
         case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
@@ -344,6 +346,204 @@ std::int32_t sample_token_captured(const std::vector<float>& logits,
                                    std::uint32_t& rng_state,
                                    training::TokenCapture& capture) {
     return sample_impl(logits, params, token_counts, rng_state, &capture);
+}
+
+training::TokenScore score_token_from_logits(const std::vector<float>& logits,
+                                             std::int32_t target_token_id,
+                                             const SamplingParams& params,
+                                             const std::vector<int>& token_counts) {
+    if (logits.empty()) throw std::invalid_argument("score_token_from_logits: logits must be non-empty");
+    const std::size_t vocab = logits.size();
+    if (target_token_id < 0 || static_cast<std::size_t>(target_token_id) >= vocab) {
+        throw std::out_of_range("score_token_from_logits: target_token_id out of range: " +
+                                std::to_string(target_token_id));
+    }
+
+    training::TokenScore out;
+    out.token_id = target_token_id;
+    out.target_logit = logits[static_cast<std::size_t>(target_token_id)];
+    const float raw_lse = logsumexp_row(logits);
+    out.raw_logprob = out.target_logit - raw_lse;
+
+    std::vector<float> x(logits);
+    const bool counts_ok = token_counts.size() == vocab;
+    if (counts_ok && (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f)) {
+        for (std::size_t i = 0; i < vocab; ++i) {
+            const int c = token_counts[i];
+            if (c > 0) x[i] -= params.presence_penalty + params.frequency_penalty * static_cast<float>(c);
+        }
+    }
+
+    std::int32_t best = 0;
+    float best_v = x[0];
+    for (std::size_t i = 1; i < vocab; ++i) {
+        if (x[i] > best_v) {
+            best_v = x[i];
+            best = static_cast<std::int32_t>(i);
+        }
+    }
+    out.argmax_token_id = best;
+
+    if (params.temperature <= 0.0f) {
+        out.in_support = (target_token_id == best);
+        out.processed_logprob = out.in_support ? 0.0f : -std::numeric_limits<float>::infinity();
+        if (params.top_logprobs > 0) out.top.push_back({best, 0.0f});
+        return out;
+    }
+
+    if (params.top_k <= 0 && params.top_p >= 1.0f) {
+        const double inv_t = 1.0 / static_cast<double>(params.temperature);
+        const double max_v = static_cast<double>(best_v) * inv_t;
+        double sum = 0.0;
+        for (std::size_t i = 0; i < vocab; ++i) {
+            sum += std::exp(static_cast<double>(x[i]) * inv_t - max_v);
+        }
+        const double lse = max_v + std::log(sum);
+        out.in_support = true;
+        out.processed_logprob =
+            static_cast<float>(static_cast<double>(x[static_cast<std::size_t>(target_token_id)]) * inv_t - lse);
+        if (params.top_logprobs > 0) {
+            const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(params.top_logprobs), vocab);
+            std::vector<std::int32_t> idx(vocab);
+            for (std::size_t i = 0; i < vocab; ++i) idx[i] = static_cast<std::int32_t>(i);
+            std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(n), idx.end(),
+                              [&](std::int32_t a, std::int32_t b) {
+                                  if (x[a] != x[b]) return x[a] > x[b];
+                                  return a < b;
+                              });
+            out.top.reserve(n);
+            for (std::size_t j = 0; j < n; ++j) {
+                const std::int32_t id = idx[j];
+                out.top.push_back({id, static_cast<float>(static_cast<double>(x[id]) * inv_t - lse)});
+            }
+        }
+        return out;
+    }
+
+    std::vector<std::int32_t> idx(vocab);
+    for (std::size_t i = 0; i < vocab; ++i) idx[i] = static_cast<std::int32_t>(i);
+    if (params.top_k > 0 && static_cast<std::size_t>(params.top_k) < vocab) {
+        std::partial_sort(idx.begin(), idx.begin() + params.top_k, idx.end(),
+                          [&](std::int32_t a, std::int32_t b) { return x[a] > x[b]; });
+        idx.resize(static_cast<std::size_t>(params.top_k));
+    }
+    float max_v = -std::numeric_limits<float>::infinity();
+    for (auto i : idx) max_v = std::max(max_v, x[i] / params.temperature);
+    double sum = 0.0;
+    std::vector<double> probs(idx.size());
+    for (std::size_t j = 0; j < idx.size(); ++j) {
+        probs[j] = std::exp(static_cast<double>(x[idx[j]] / params.temperature - max_v));
+        sum += probs[j];
+    }
+    std::vector<std::size_t> order(idx.size());
+    for (std::size_t j = 0; j < order.size(); ++j) order[j] = j;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return probs[a] > probs[b]; });
+
+    double kept_sum = 0.0;
+    double cum = 0.0;
+    std::size_t keep_count = 0;
+    double target_prob = 0.0;
+    bool found = false;
+    for (std::size_t j = 0; j < order.size(); ++j) {
+        const std::int32_t tok = idx[order[j]];
+        const double p = probs[order[j]];
+        kept_sum += p;
+        cum += p / sum;
+        ++keep_count;
+        if (tok == target_token_id) {
+            found = true;
+            target_prob = p;
+        }
+        if (params.top_p < 1.0f && cum >= params.top_p) break;
+    }
+
+    const float log_kept_sum = static_cast<float>(std::log(kept_sum));
+    out.in_support = found;
+    out.processed_logprob = found ? (static_cast<float>(std::log(target_prob)) - log_kept_sum)
+                                  : -std::numeric_limits<float>::infinity();
+    if (params.top_logprobs > 0) {
+        const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(params.top_logprobs), keep_count);
+        out.top.reserve(n);
+        for (std::size_t j = 0; j < n; ++j) {
+            out.top.push_back(
+                {idx[order[j]], static_cast<float>(std::log(probs[order[j]]) - log_kept_sum)});
+        }
+    }
+    return out;
+}
+
+training::TrajectoryScoreResult IServingBackend::score_trajectory(
+    const training::TrajectoryScoreRequest& request) {
+    if (request.prompt_token_ids.empty()) {
+        throw std::invalid_argument("score_trajectory: prompt_token_ids must be non-empty");
+    }
+    if (request.target_token_ids.empty()) {
+        throw std::invalid_argument("score_trajectory: target_token_ids must be non-empty");
+    }
+    const int vocab = vocab_size();
+    for (std::int32_t tok : request.prompt_token_ids) {
+        if (tok < 0 || tok >= vocab) {
+            throw std::out_of_range("score_trajectory: prompt token id out of range");
+        }
+    }
+    for (std::int32_t tok : request.target_token_ids) {
+        if (tok < 0 || tok >= vocab) {
+            throw std::out_of_range("score_trajectory: target token id out of range");
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto session = create_session(request.context_limit);
+    struct SessionGuard {
+        IServingBackend* b;
+        std::unique_ptr<Session> s;
+        ~SessionGuard() { if (s) { b->destroy_session(*s); s.release(); } }
+    } guard{this, std::move(session)};
+
+    training::TrajectoryScoreResult result;
+    result.policy_id = guard.s->policy_id();
+    result.policy_name = guard.s->policy_name();
+    result.policy_generation = guard.s->policy_generation();
+    result.mode_used = request.mode;
+    if (request.require_policy && result.policy_id != request.expected_policy_id) {
+        throw training::PolicyMismatchError(
+            "policy mismatch: expected '" + request.expected_policy_id + "', active '" +
+            result.policy_id + "'");
+    }
+
+    SamplingParams sp;
+    sp.temperature = request.temperature;
+    sp.top_k = request.top_k > 0 ? request.top_k : 0;
+    sp.top_p = request.top_p;
+    sp.presence_penalty = request.presence_penalty;
+    sp.frequency_penalty = request.frequency_penalty;
+    sp.top_logprobs = std::clamp(request.top_logprobs, 0, training::CaptureOptions::kMaxTopLogprobs);
+    std::vector<int> counts(static_cast<std::size_t>(vocab), 0);
+
+    const std::size_t n_targets = request.target_token_ids.size();
+    result.scores.reserve(n_targets);
+
+    const auto prefill_start = std::chrono::steady_clock::now();
+    std::vector<float> logits = forward_last_logits(*guard.s, request.prompt_token_ids);
+    const auto prefill_end = std::chrono::steady_clock::now();
+    result.prefill_ms = std::chrono::duration<double, std::milli>(prefill_end - prefill_start).count();
+
+    const auto score_start = std::chrono::steady_clock::now();
+    result.scores.push_back(score_token_from_logits(logits, request.target_token_ids[0], sp, counts));
+    if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) {
+        ++counts[static_cast<std::size_t>(request.target_token_ids[0])];
+    }
+    for (std::size_t t = 1; t < n_targets; ++t) {
+        logits = forward_last_logits(*guard.s, {request.target_token_ids[t - 1]});
+        result.scores.push_back(score_token_from_logits(logits, request.target_token_ids[t], sp, counts));
+        if (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) {
+            ++counts[static_cast<std::size_t>(request.target_token_ids[t])];
+        }
+    }
+    const auto end = std::chrono::steady_clock::now();
+    result.score_ms = std::chrono::duration<double, std::milli>(end - score_start).count();
+    result.total_ms = std::chrono::duration<double, std::milli>(end - t0).count();
+    return result;
 }
 
 // The device readout can serve any request whose retained support is reproducible from a
@@ -508,6 +708,8 @@ struct OpenaiServer::Impl {
                 if (handle_route_streaming(req, fd)) break;  // SSE handled inline; connection closes
                 HttpResponse resp = route(req);
                 if (!send_all(fd, http_serialize(resp, keep_alive))) break;
+            } catch (const training::PolicyMismatchError& e) {
+                if (!send_all(fd, http_serialize(json_error(409, e.what(), "policy_mismatch"), keep_alive))) break;
             } catch (const std::exception& e) {
                 if (!send_all(fd, http_serialize(json_error(400, e.what()), keep_alive))) break;
             }
@@ -548,16 +750,24 @@ struct OpenaiServer::Impl {
             // engine reports sampled-token probabilities before or after the
             // sampler transforms; this engine only ever reports the processed
             // distribution, so the answer does not depend on the request.
-            HttpResponse r;
-            r.body = json::Value::object({
+            std::map<std::string, json::Value> info{
                 {"model", json::Value::string(cfg.backend->model_id())},
                 {"backend", json::Value::string(cfg.backend->backend_name())},
                 {"logprobs_mode", json::Value::string("processed_logprobs")},
                 {"max_model_len", json::Value::integer(cfg.backend->context_window())},
                 {"training_actor", json::Value::boolean(cfg.training_actor)},
+                {"teacher_forcing", json::Value::boolean(cfg.training_actor)},
                 {"capture_top_logprobs", json::Value::integer(cfg.capture_top_logprobs)},
                 {"return_token_ids", json::Value::boolean(cfg.training_actor)},
-            }).dump();
+            };
+            if (const IPolicyControl* pc = cfg.backend->policy_control()) {
+                const auto st = pc->status();
+                info["policy_id"] = json::Value::string(st.active);
+                info["policy_name"] = json::Value::string(st.active_name);
+                info["policy_generation"] = json::Value::integer(static_cast<long long>(st.generation));
+            }
+            HttpResponse r;
+            r.body = json::Value::object(std::move(info)).dump();
             return r;
         }
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/")) {
@@ -576,6 +786,10 @@ struct OpenaiServer::Impl {
         }
         if (req.method == "POST" && req.path == "/v1/chat/completions")
             return handle_chat_completions(req, nullptr);
+        if (req.method == "POST" && req.path == "/v1/score") {
+            if (!cfg.training_actor) return json_error(404, "not found: " + req.path, "not_found_error");
+            return handle_score(req);
+        }
         if (req.path.rfind("/lora/", 0) == 0) return handle_lora(req);
         if (req.method == "GET" || req.method == "HEAD")
             return json_error(404, "not found: " + req.path, "not_found_error");
@@ -982,12 +1196,127 @@ struct OpenaiServer::Impl {
             for (std::int32_t t : gen_ids) gen_out.push_back(json::Value::integer(t));
             body["prompt_token_ids"] = json::Value::array(std::move(prompt_out));
             choice["token_ids"] = json::Value::array(std::move(gen_out));
+            if (cfg.training_actor) {
+                body["policy_id"] = json::Value::string(guard.s->policy_id());
+                body["policy_name"] = json::Value::string(guard.s->policy_name());
+                body["policy_generation"] = json::Value::integer(static_cast<long long>(guard.s->policy_generation()));
+            }
         }
         body["choices"] = json::Value::array({json::Value::object(std::move(choice))});
 
         HttpResponse r;
         r.body = json::Value::object(std::move(body)).dump();
         log_metrics(id, false, gm);
+        return r;
+    }
+
+    HttpResponse handle_score(const HttpRequest& req) {
+        json::Value request = json::Value::parse(req.body);
+        if (!request.is_object()) throw std::runtime_error("request body must be a JSON object");
+
+        training::TrajectoryScoreRequest sreq;
+        const json::Value* prompt_arr = request.find("prompt_token_ids");
+        const json::Value* target_arr = request.find("target_token_ids");
+        const json::Value* all_arr = request.find("token_ids");
+        if (prompt_arr != nullptr || target_arr != nullptr) {
+            if (!prompt_arr || !prompt_arr->is_array() || prompt_arr->as_array().empty())
+                throw std::runtime_error("'prompt_token_ids' must be a non-empty array");
+            if (!target_arr || !target_arr->is_array() || target_arr->as_array().empty())
+                throw std::runtime_error("'target_token_ids' must be a non-empty array");
+            for (const auto& v : prompt_arr->as_array()) {
+                if (!v.is_number()) throw std::runtime_error("'prompt_token_ids' elements must be integers");
+                sreq.prompt_token_ids.push_back(static_cast<std::int32_t>(v.as_integer()));
+            }
+            for (const auto& v : target_arr->as_array()) {
+                if (!v.is_number()) throw std::runtime_error("'target_token_ids' elements must be integers");
+                sreq.target_token_ids.push_back(static_cast<std::int32_t>(v.as_integer()));
+            }
+        } else if (all_arr != nullptr) {
+            if (!all_arr->is_array() || all_arr->as_array().size() < 2)
+                throw std::runtime_error("'token_ids' must be an array of at least 2 tokens");
+            const std::size_t total_len = all_arr->as_array().size();
+            const long long start_raw = request.get_integer("score_start", -1);
+            if (start_raw < 1 || static_cast<std::size_t>(start_raw) >= total_len) {
+                throw std::runtime_error("'score_start' must be in [1, token_ids.size() - 1]");
+            }
+            const std::size_t start = static_cast<std::size_t>(start_raw);
+            sreq.prompt_token_ids.reserve(start);
+            sreq.target_token_ids.reserve(total_len - start);
+            for (std::size_t i = 0; i < total_len; ++i) {
+                const auto& v = all_arr->as_array()[i];
+                if (!v.is_number()) throw std::runtime_error("'token_ids' elements must be integers");
+                const auto id = static_cast<std::int32_t>(v.as_integer());
+                if (i < start) sreq.prompt_token_ids.push_back(id);
+                else sreq.target_token_ids.push_back(id);
+            }
+        } else {
+            throw std::runtime_error("provide either ('prompt_token_ids', 'target_token_ids') or ('token_ids', 'score_start')");
+        }
+
+        sreq.temperature = static_cast<float>(request.get_number("temperature", 0.0));
+        sreq.top_k = static_cast<int>(request.get_integer("top_k", 0));
+        sreq.top_p = static_cast<float>(request.get_number("top_p", 1.0));
+        sreq.presence_penalty = static_cast<float>(request.get_number("presence_penalty", 0.0));
+        sreq.frequency_penalty = static_cast<float>(request.get_number("frequency_penalty", 0.0));
+        sreq.top_logprobs = cfg.capture_top_logprobs;
+        if (const json::Value* tl = request.find("top_logprobs"); tl && tl->is_number()) {
+            const auto req_tl = static_cast<long long>(tl->as_integer());
+            sreq.top_logprobs = static_cast<int>(std::min<long long>(
+                std::max<long long>(req_tl, 0), training::CaptureOptions::kMaxTopLogprobs));
+        }
+        const std::string mode_str = request.get_string("mode", "decode");
+        if (mode_str == "decode") sreq.mode = training::TeacherForcingMode::DecodeExact;
+        else if (mode_str == "prefill") sreq.mode = training::TeacherForcingMode::PrefillChunked;
+        else throw std::runtime_error("invalid 'mode': expected 'decode' or 'prefill'");
+
+        sreq.context_limit = static_cast<int>(request.get_integer("context_limit", 0));
+        if (sreq.context_limit < 0) throw std::runtime_error("context_limit must not be negative");
+        if (const json::Value* ep = request.find("expected_policy_id"); ep && ep->is_string()) {
+            sreq.require_policy = true;
+            sreq.expected_policy_id = ep->as_string();
+        }
+        const bool token_id_form = request.get_bool("return_token_ids", true);
+
+        training::TrajectoryScoreResult scored;
+        {
+            std::unique_lock<std::mutex> lock(backend_mu, std::defer_lock);
+            if (!cfg.backend->concurrent_forward()) lock.lock();
+            scored = cfg.backend->score_trajectory(sreq);
+        }
+
+        std::vector<std::string> token_texts;
+        if (!token_id_form) {
+            token_texts.reserve(sreq.target_token_ids.size());
+            for (std::int32_t t : sreq.target_token_ids) {
+                token_texts.push_back(cfg.backend->decode({t}, false));
+            }
+        }
+
+        std::vector<json::Value> prompt_out, target_out;
+        prompt_out.reserve(sreq.prompt_token_ids.size());
+        for (std::int32_t t : sreq.prompt_token_ids) prompt_out.push_back(json::Value::integer(t));
+        target_out.reserve(sreq.target_token_ids.size());
+        for (std::int32_t t : sreq.target_token_ids) target_out.push_back(json::Value::integer(t));
+
+        const std::string model = request.get_string("model", cfg.backend->model_id());
+        HttpResponse r;
+        r.body = json::Value::object({
+            {"object", json::Value::string("score")},
+            {"model", json::Value::string(model)},
+            {"mode", json::Value::string(scored.mode_used == training::TeacherForcingMode::PrefillChunked ? "prefill" : "decode")},
+            {"policy_id", json::Value::string(scored.policy_id)},
+            {"policy_name", json::Value::string(scored.policy_name)},
+            {"policy_generation", json::Value::integer(static_cast<long long>(scored.policy_generation))},
+            {"prompt_token_ids", json::Value::array(std::move(prompt_out))},
+            {"target_token_ids", json::Value::array(std::move(target_out))},
+            {"logprobs", training::build_score_logprobs(scored.scores, token_id_form,
+                                                        token_id_form ? nullptr : &token_texts)},
+            {"timings", json::Value::object({
+                {"prefill_ms", json::Value::number(scored.prefill_ms)},
+                {"score_ms", json::Value::number(scored.score_ms)},
+                {"total_ms", json::Value::number(scored.total_ms)},
+            })},
+        }).dump();
         return r;
     }
 
