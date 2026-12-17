@@ -412,13 +412,91 @@ int main() {
         all_ok = all_ok && r.ok;
     }
 
-    // 5. Route equivalence. A single-sequence state takes the BF16-prefix attention route
+    // 5. A copied row carries no M-RoPE table of its own. `copy_layer_state_row` moves every
+    // cache a row owns and leaves the table behind, because the table is a pure function of the
+    // position; the pooler then reads the entry of the block's *first* position, which sits up to
+    // `indexer_block_size - 1` behind the cursor of the step that completes the block. So the
+    // step that completes a block has to write that position. This drives two states with the
+    // same cache bytes: one whose table was written forward from position 0 (what the prefill
+    // lane does), one whose table was written by a single decode step (what a batch row that just
+    // received the copy does). Their pooled block keys must agree, and they must not agree when
+    // that step rewinds nothing -- otherwise this section is not looking at the read it guards.
+    {
+        const int past = 299;
+        const int block = past / kBlock;  // the block this step completes: [296, 300)
+        std::printf("5. copied row        past=%d, block %d pooled from a table written by one step\n",
+                    past, block);
+        Result r;
+        StateBuffers source(1), copied(1), unrewound(1);
+        StepInputs in(1, 99u);
+        StepScratch s1(1), s2(1);
+        std::vector<std::int32_t> cursor{static_cast<std::int32_t>(past)};
+        source.d_past_len.upload(cursor);
+        run_writers(source, s1, in, past, 1, true, stream);
+        // The whole prefix's table, the way a state that prefilled its own history has it.
+        homeengine::runtime::launch_compute_mrope_cos_sin(
+            nullptr, source.pos_cos.p, source.pos_sin.p, 1, past + 1, 0, kMaxSeq, kRotaryDim,
+            10000000.0, stream, nullptr);
+
+        for (StateBuffers* target : {&copied, &unrewound}) {
+            // The copy moves the caches and nothing else, which is what the engine does.
+            check(cudaMemcpy(target->indexer_k_cache.p, source.indexer_k_cache.p,
+                             source.indexer_k_cache.n * sizeof(__nv_bfloat16),
+                             cudaMemcpyDeviceToDevice));
+            target->d_past_len.upload(cursor);
+        }
+        Device<__nv_bfloat16> dqn(kIdxDim);
+        dqn.upload(in.idx_norm);
+
+        homeengine::runtime::launch_qsa_pool_block_m1(
+            source.indexer_k_cache.p, dqn.p, source.pos_cos.p, source.pos_sin.p,
+            source.block_keys.p, source.d_past_len.p, kMaxSeq, kMaxSeq / kBlock, kIdxDim,
+            kRotaryDim, kBlock, 1e-6f, stream, 1, 1);
+        for (StateBuffers* target : {&copied, &unrewound}) {
+            const int rewind = target == &copied ? kBlock - 1 : 0;
+            homeengine::runtime::launch_compute_mrope_cos_sin(
+                nullptr, target->pos_cos.p, target->pos_sin.p, 1, 1, past, kMaxSeq, kRotaryDim,
+                10000000.0, stream, target->d_past_len.p, rewind);
+            homeengine::runtime::launch_qsa_pool_block_m1(
+                target->indexer_k_cache.p, dqn.p, target->pos_cos.p, target->pos_sin.p,
+                target->block_keys.p, target->d_past_len.p, kMaxSeq, kMaxSeq / kBlock, kIdxDim,
+                kRotaryDim, kBlock, 1e-6f, stream, 1, 1);
+        }
+        check(cudaStreamSynchronize(stream));
+
+        const auto ref = source.block_keys.download();
+        const auto with_rewind = copied.block_keys.download();
+        const auto without = unrewound.block_keys.download();
+        const std::size_t at = std::size_t(block) * kIdxDim;
+        std::size_t same_rotated = 0;
+        for (std::size_t i = at; i < at + kIdxDim; ++i) {
+            if (ref[i] == with_rewind[i]) ++same_rotated;
+        }
+        std::size_t blind_rotated = 0;
+        for (std::size_t i = at; i < at + kIdxDim; ++i) {
+            if (ref[i] != without[i]) ++blind_rotated;
+        }
+        std::printf("    block %d key: %zu/%d values identical after the copy, %zu/%d differ "
+                    "with no rewind\n", block, same_rotated, kIdxDim, blind_rotated, kIdxDim);
+        if (same_rotated != std::size_t(kIdxDim)) {
+            std::printf("  FAIL: the copy lost the pooler's rotation entry\n");
+            r.ok = false;
+        }
+        if (blind_rotated == 0) {
+            std::printf("  FAIL: no-rewind control agrees, so this section proves nothing\n");
+            r.ok = false;
+        }
+        std::printf("  verdict: %s\n\n", r.ok ? "PASS" : "FAIL");
+        all_ok = all_ok && r.ok;
+    }
+
+    // 6. Route equivalence. A single-sequence state takes the BF16-prefix attention route
     // whenever the query position is below the prefix cap; a multi-row state always reads
     // the INT8 cache. Same state, same selection, two routes: this measures whether the
     // routes are numerically the same, which is the only remaining mono/multi difference
     // once every writer above is byte-identical.
     for (const int past : {160, 299}) {
-        std::printf("5. route equivalence  past=%d, prefix vs INT8 at identical state\n", past);
+        std::printf("6. route equivalence  past=%d, prefix vs INT8 at identical state\n", past);
         const int width = 1;
         const int max_selected = kTopkBlocks * kBlock + (kBlock - 1);
         StateBuffers s(1);

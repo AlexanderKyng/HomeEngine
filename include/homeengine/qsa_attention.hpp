@@ -324,6 +324,11 @@ bool qsa_kv_k8v8_enabled() noexcept;
 
 // Precomputes interleaved M-RoPE cos/sin into state.pos_cos / state.pos_sin at positions [past_len .. past_len + seq_len - 1].
 // If position_ids_3bt_dev is nullptr, uses sequential positions [past_len + t] for T, H, W streams.
+//
+// `rewind_positions` extends the written range that far behind the cursor, so [past_len - rewind
+// .. past_len + seq_len - 1]. The block pooler rounds the block it completes down to its first
+// position, which is up to `indexer_block_size - 1` behind the cursor, and that position has to be
+// in the table whichever state produced the row's history. Ignored when position ids are supplied.
 void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   void* pos_cos_bf16,
                                   void* pos_sin_bf16,
@@ -334,7 +339,8 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int rotary_dim,
                                   double rope_theta,
                                   cudaStream_t stream,
-                                  const int* d_past_len = nullptr);
+                                  const int* d_past_len = nullptr,
+                                  int rewind_positions = 0);
 
 void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   void* pos_cos_bf16,
@@ -346,7 +352,8 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int rotary_dim,
                                   const RopeScalingParams& rope_params,
                                   cudaStream_t stream,
-                                  const int* d_past_len = nullptr);
+                                  const int* d_past_len = nullptr,
+                                  int rewind_positions = 0);
 
 // Updates valid_mask [B, max_seq_len] at [past_len .. past_len + seq_len - 1].
 // If step_valid_mask_u8 is nullptr, fills 1 for all newly written positions.

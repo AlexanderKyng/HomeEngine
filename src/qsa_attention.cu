@@ -353,13 +353,19 @@ void compute_mrope_cos_sin_kernel(const std::int64_t* __restrict__ position_ids_
                                   int max_seq_len,
                                   int rotary_dim,
                                   RopeScalingParams rope_params,
-                                  const int* __restrict__ d_past_len = nullptr) {
+                                  const int* __restrict__ d_past_len = nullptr,
+                                  int rewind_positions = 0) {
     const int j = static_cast<int>(threadIdx.x);
     const int half_rotary = rotary_dim / 2;
-    const int t = static_cast<int>(blockIdx.x);
+    // A block pooler rounds a block down to its first position, so it reads up to
+    // `rewind_positions` entries behind the cursor of the step that completes the block. Those
+    // entries are a pure function of the position, so writing them again costs a few dozen bytes
+    // and is what makes a row whose history came from another state copy itself correct.
+    const int t = static_cast<int>(blockIdx.x) - rewind_positions;
     const int b = static_cast<int>(blockIdx.y);
     if (j >= half_rotary || t >= seq_len || b >= batch_size) return;
     const int eff_past = (d_past_len != nullptr) ? d_past_len[b] : past_len;
+    if (eff_past + t < 0) return;
 
     const float pos_freq = powf(static_cast<float>(rope_params.rope_theta),
                                 static_cast<float>(2 * j) / static_cast<float>(rotary_dim));
@@ -2550,13 +2556,14 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int rotary_dim,
                                   double rope_theta,
                                   cudaStream_t stream,
-                                  const int* d_past_len) {
+                                  const int* d_past_len,
+                                  int rewind_positions) {
     RopeScalingParams params;
     params.rope_type = RopeType::Default;
     params.rope_theta = rope_theta;
     launch_compute_mrope_cos_sin(position_ids_3bt_dev, pos_cos_bf16, pos_sin_bf16,
                                  batch_size, seq_len, past_len, max_seq_len,
-                                 rotary_dim, params, stream, d_past_len);
+                                 rotary_dim, params, stream, d_past_len, rewind_positions);
 }
 
 void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
@@ -2569,7 +2576,8 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
                                   int rotary_dim,
                                   const RopeScalingParams& rope_params,
                                   cudaStream_t stream,
-                                  const int* d_past_len) {
+                                  const int* d_past_len,
+                                  int rewind_positions) {
     const int half_rot = rotary_dim / 2;
     if (half_rot <= 0 || half_rot > 64) {
         throw std::invalid_argument("compute_mrope_cos_sin supports 0 < half_rotary <= 64");
@@ -2578,7 +2586,13 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
         (rope_params.factor <= 0.0f || rope_params.original_max_position_embeddings <= 0)) {
         throw std::invalid_argument("compute_mrope_cos_sin YaRN requires positive factor and original_max_position_embeddings");
     }
-    const dim3 grid(static_cast<unsigned int>(seq_len), static_cast<unsigned int>(batch_size));
+    // A per-position id list describes this step and has no entry for a position the step does
+    // not carry, so a rewind there would have to invent one. Only the sequential form rewinds.
+    const int rewind = (position_ids_3bt_dev == nullptr && rewind_positions > 0 && seq_len > 0)
+                           ? std::min(rewind_positions, max_seq_len)
+                           : 0;
+    const dim3 grid(static_cast<unsigned int>(seq_len + rewind),
+                    static_cast<unsigned int>(batch_size));
     const dim3 block(static_cast<unsigned int>(half_rot <= 32 ? 32 : 64));
     compute_mrope_cos_sin_kernel<<<grid, block, 0, stream>>>(
         position_ids_3bt_dev,
@@ -2590,7 +2604,8 @@ void launch_compute_mrope_cos_sin(const std::int64_t* position_ids_3bt_dev,
         max_seq_len,
         rotary_dim,
         rope_params,
-        d_past_len);
+        d_past_len,
+        rewind);
     cuda::cuda_check(cudaGetLastError(), "compute_mrope_cos_sin_kernel");
 }
 

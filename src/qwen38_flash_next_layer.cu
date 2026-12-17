@@ -5236,6 +5236,12 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
     // Ten QSA layers of a state set read one table and are handed the same positions with the
     // same parameters in a step, so the second one through would recompute exactly what the first
     // one wrote. A layer that owns its table alone writes unconditionally.
+    //
+    // The window starts a block behind the cursor because the block pooler rotates the block it
+    // completes at that block's first position, which belongs to the step that finished it and to
+    // no earlier write of this state: a row that arrived through `copy_layer_state_row` carries no
+    // table of its own, and the copy does not move one (it is a pure function of the position).
+    // Without the rewind the first block completed after a copy is pooled with a zeroed rotation.
     if (!config_.share_rope_tables || !state.rope->step_written()) {
         launch_compute_mrope_cos_sin(
             position_ids_3bt,
@@ -5248,7 +5254,8 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
             config_.attn.rotary_dim(),
             config_.attn.rope_theta,
             stream,
-            d_past_ptr);
+            d_past_ptr,
+            std::max(0, config_.attn.indexer_block_size - 1));
         state.rope->note_written();
     }
 
