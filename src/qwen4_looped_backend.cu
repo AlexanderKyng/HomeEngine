@@ -211,6 +211,108 @@ bool resolve_sample(const cuda::GpuSampler& rank0,
     return true;
 }
 
+bool resolve_scored_token(const cuda::GpuSampler& rank0,
+                          const cuda::GpuSampler& rank1,
+                          const IServingBackend::ScoreTokenRequest& req,
+                          training::TokenScore& out,
+                          int row = 0) {
+    const int width = rank0.max_top_k();
+    if (rank1.max_top_k() != width) return false;
+    if (row < 0 || row >= rank0.max_rows() || row >= rank1.max_rows()) return false;
+    const auto& info0 = rank0.host_sample_info(row);
+    const auto& info1 = rank1.host_sample_info(row);
+    if ((info0.target_found ^ info1.target_found) != 1) return false;
+
+    const float target_logit = info0.target_found ? info0.target_logit : info1.target_logit;
+    const auto raw_stats = cuda::merge_row_stats(&info0.raw_stats, &info1.raw_stats);
+    if (!(raw_stats.sum_exp > 0.0f)) return false;
+    const double raw_log_z =
+        static_cast<double>(raw_stats.max_score) + std::log(static_cast<double>(raw_stats.sum_exp));
+
+    ResolvedSample resolved;
+    for (int rank = 0; rank < 2; ++rank) {
+        const cuda::GpuSampler& sampler = rank == 0 ? rank0 : rank1;
+        for (int i = 0; i < width; ++i) {
+            const auto& item = sampler.host_result(row)[i];
+            if (item.token_id < 0) continue;
+            resolved.candidates[resolved.kept++] = item;
+        }
+    }
+    std::stable_sort(resolved.candidates, resolved.candidates + resolved.kept,
+                     [](const cuda::GpuReadoutCandidate& a, const cuda::GpuReadoutCandidate& b) {
+                         if (a.value != b.value) return a.value > b.value;
+                         return a.token_id < b.token_id;
+                     });
+
+    out.token_id = req.target_token_id;
+    out.target_logit = target_logit;
+    out.raw_logprob = static_cast<float>(static_cast<double>(target_logit) - raw_log_z);
+    out.argmax_token_id = resolved.kept > 0 ? resolved.candidates[0].token_id : -1;
+    out.top.clear();
+
+    if (req.temperature <= 0.0f) {
+        out.in_support = (req.target_token_id == out.argmax_token_id);
+        out.processed_logprob =
+            out.in_support ? 0.0f : -std::numeric_limits<float>::infinity();
+        if (req.capture_top_k > 0 && out.argmax_token_id >= 0) {
+            out.top.push_back({out.argmax_token_id, 0.0f});
+        }
+        return true;
+    }
+
+    const float inv_temperature = 1.0f / req.temperature;
+    if (req.top_k > 0) {
+        const int keep = std::min(req.top_k, resolved.kept);
+        if (keep <= 0) return false;
+        const double peak = static_cast<double>(resolved.candidates[0].value) * inv_temperature;
+        double sum = 0.0;
+        bool in_support = false;
+        for (int i = 0; i < keep; ++i) {
+            if (resolved.candidates[i].token_id == req.target_token_id) in_support = true;
+            sum += std::exp(static_cast<double>(resolved.candidates[i].value) * inv_temperature -
+                            peak);
+        }
+        const double log_z = peak + std::log(sum);
+        out.in_support = in_support;
+        out.processed_logprob =
+            in_support ? static_cast<float>(static_cast<double>(target_logit) * inv_temperature -
+                                            log_z)
+                       : -std::numeric_limits<float>::infinity();
+        if (req.capture_top_k > 0) {
+            const int count = std::min(req.capture_top_k, keep);
+            out.top.reserve(static_cast<std::size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                out.top.push_back(
+                    {resolved.candidates[i].token_id,
+                     static_cast<float>(static_cast<double>(resolved.candidates[i].value) *
+                                            inv_temperature -
+                                        log_z)});
+            }
+        }
+        return true;
+    }
+
+    const auto proc_stats = cuda::merge_row_stats(&info0.stats, &info1.stats);
+    if (!(proc_stats.sum_exp > 0.0f)) return false;
+    const double log_z =
+        static_cast<double>(proc_stats.max_score) + std::log(static_cast<double>(proc_stats.sum_exp));
+    out.in_support = true;
+    out.processed_logprob =
+        static_cast<float>(static_cast<double>(target_logit) * inv_temperature - log_z);
+    if (req.capture_top_k > 0) {
+        const int count = std::min(req.capture_top_k, resolved.kept);
+        out.top.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            out.top.push_back(
+                {resolved.candidates[i].token_id,
+                 static_cast<float>(static_cast<double>(resolved.candidates[i].value) *
+                                        inv_temperature -
+                                    log_z)});
+        }
+    }
+    return true;
+}
+
 std::string b64_encode(std::string_view in) {
     static const char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -1989,7 +2091,8 @@ public:
                 ? std::min(cfg_.default_context_limit, std::max(1, cfg_.max_context))
                 : std::max(1, cfg_.max_context);
 
-        const int head_rows = rows_;
+        const int head_rows = std::max(rows_, 8);
+        head_rows_ = head_rows;
         if (vocab_ <= 0 || (vocab_ % 256) != 0) {
             throw std::runtime_error("qwen4_looped_backend: vocab_size must be positive and divisible by 256 for TP=2");
         }
@@ -2485,6 +2588,17 @@ public:
         // Result of the step this session is currently waiting for.
         bool step_ready = false;
         NextTokenResult step_result;
+        training::TokenScore score_result;
+        std::vector<float> step_full_logits;
+        // Policy version pinned at create_session() for the whole rollout/scoring trajectory.
+        std::string policy_id_val;
+        std::string policy_name_val;
+        std::uint64_t policy_generation_val = 0;
+        [[nodiscard]] std::string policy_id() const override { return policy_id_val; }
+        [[nodiscard]] std::string policy_name() const override { return policy_name_val; }
+        [[nodiscard]] std::uint64_t policy_generation() const override {
+            return policy_generation_val;
+        }
         // When this sequence last handed the engine a token, and whether the scheduler has
         // parked it. A parked sequence still owns a row but has no work in this step: it sits
         // above the pending rows so it cannot block them, and the next submission clears both.
@@ -2517,7 +2631,12 @@ public:
         if (!multi_sequence_) s->state = executor_->create_state(1);
         // One request is one rollout: it must be served by a single policy version from its
         // first token to its last, so the registry counts it and refuses to swap under it.
-        if (policy_registry_) policy_registry_->rollout_begin();
+        if (policy_registry_) {
+            const auto snap = policy_registry_->rollout_begin();
+            s->policy_id_val = snap.identity;
+            s->policy_name_val = snap.name;
+            s->policy_generation_val = snap.generation;
+        }
         return s;
     }
     void destroy_session(Session& s) override {
@@ -2573,6 +2692,161 @@ public:
         if (multi_sequence_) return run_multi_decode(session, tokens, request, result);
         run_forward(session, tokens, true, nullptr, &request, &result);
         return true;
+    }
+
+    bool forward_score_token(Session& session,
+                             const std::vector<std::int32_t>& tokens,
+                             const ScoreTokenRequest& request,
+                             training::TokenScore& score_out,
+                             std::vector<float>* full_logits_out = nullptr) override {
+        if (!gpu_readout_enabled_) return false;
+        if (!decode_graph_applicable(tokens)) return false;
+        if (!request.require_full_logits && !device_score_applicable(request)) return false;
+        if (request.require_full_logits && full_logits_out == nullptr) return false;
+        if (multi_sequence_) {
+            return run_multi_score(session, tokens, request, score_out, full_logits_out);
+        }
+        run_forward(session, tokens, true, nullptr, nullptr, nullptr, &request, &score_out,
+                    full_logits_out);
+        return true;
+    }
+
+    [[nodiscard]] training::TrajectoryScoreResult score_trajectory(
+        const training::TrajectoryScoreRequest& request) override {
+        if (request.prompt_token_ids.empty()) {
+            throw std::invalid_argument("score_trajectory: prompt_token_ids must be non-empty");
+        }
+        if (request.target_token_ids.empty()) {
+            throw std::invalid_argument("score_trajectory: target_token_ids must be non-empty");
+        }
+        for (std::int32_t tok : request.prompt_token_ids) {
+            if (tok < 0 || tok >= vocab_) {
+                throw std::out_of_range("score_trajectory: prompt token id out of range");
+            }
+        }
+        for (std::int32_t tok : request.target_token_ids) {
+            if (tok < 0 || tok >= vocab_) {
+                throw std::out_of_range("score_trajectory: target token id out of range");
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto session = create_session(request.context_limit);
+        struct SessionGuard {
+            Qwen4LoopedBackend* b;
+            std::unique_ptr<Session> s;
+            ~SessionGuard() {
+                if (s) {
+                    b->destroy_session(*s);
+                    s.release();
+                }
+            }
+        } guard{this, std::move(session)};
+
+        auto& qs = static_cast<Qwen4Session&>(*guard.s);
+        training::TrajectoryScoreResult result;
+        result.policy_id = qs.policy_id_val;
+        result.policy_name = qs.policy_name_val;
+        result.policy_generation = qs.policy_generation_val;
+        result.mode_used = request.mode;
+        if (request.require_policy && result.policy_id != request.expected_policy_id) {
+            throw training::PolicyMismatchError(
+                "policy mismatch: expected '" + request.expected_policy_id + "', active '" +
+                result.policy_id + "'");
+        }
+
+        const std::size_t total_tokens =
+            request.prompt_token_ids.size() + request.target_token_ids.size();
+        if (total_tokens > static_cast<std::size_t>(qs.limit)) {
+            throw std::length_error(
+                "qwen4 score_trajectory: trajectory length " + std::to_string(total_tokens) +
+                " exceeds this session's context limit (" + std::to_string(qs.limit) + ")");
+        }
+
+        SamplingParams sp;
+        sp.temperature = request.temperature;
+        sp.top_k = request.top_k > 0 ? request.top_k : 0;
+        sp.top_p = request.top_p;
+        sp.presence_penalty = request.presence_penalty;
+        sp.frequency_penalty = request.frequency_penalty;
+        sp.top_logprobs = std::clamp(request.top_logprobs, 0,
+                                     training::CaptureOptions::kMaxTopLogprobs);
+        const bool need_counts = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+        std::vector<int> counts(need_counts ? static_cast<std::size_t>(vocab_) : 0, 0);
+
+        ScoreTokenRequest base_req;
+        base_req.temperature = sp.temperature;
+        base_req.top_k = sp.top_k;
+        base_req.top_p = sp.top_p;
+        base_req.capture_top_k = sp.top_logprobs;
+        const bool gpu_ok = gpu_readout_enabled_ && !need_counts && device_score_applicable(base_req);
+        base_req.require_full_logits = !gpu_ok;
+
+        const std::size_t n_targets = request.target_token_ids.size();
+        result.scores.reserve(n_targets);
+
+        if (request.mode == training::TeacherForcingMode::DecodeExact) {
+            if (multi_sequence_ && n_targets == 1) {
+                const auto prefill_start = std::chrono::steady_clock::now();
+                const std::vector<float> logits0 =
+                    run_multi_prefill_only(request.prompt_token_ids);
+                const auto prefill_end = std::chrono::steady_clock::now();
+                result.prefill_ms =
+                    std::chrono::duration<double, std::milli>(prefill_end - prefill_start).count();
+                const auto score_start = std::chrono::steady_clock::now();
+                result.scores.push_back(
+                    score_token_from_logits(logits0, request.target_token_ids[0], sp, counts));
+                const auto end = std::chrono::steady_clock::now();
+                result.score_ms =
+                    std::chrono::duration<double, std::milli>(end - score_start).count();
+                result.total_ms = std::chrono::duration<double, std::milli>(end - t0).count();
+                return result;
+            }
+
+            const auto prefill_start = std::chrono::steady_clock::now();
+            const std::vector<float> logits0 =
+                forward_last_logits(*guard.s, request.prompt_token_ids);
+            const auto prefill_end = std::chrono::steady_clock::now();
+            result.prefill_ms =
+                std::chrono::duration<double, std::milli>(prefill_end - prefill_start).count();
+
+            const auto score_start = std::chrono::steady_clock::now();
+            result.scores.push_back(
+                score_token_from_logits(logits0, request.target_token_ids[0], sp, counts));
+            if (need_counts) ++counts[static_cast<std::size_t>(request.target_token_ids[0])];
+
+            std::vector<float> full_logits;
+            for (std::size_t t = 1; t < n_targets; ++t) {
+                ScoreTokenRequest sreq = base_req;
+                sreq.target_token_id = request.target_token_ids[t];
+                training::TokenScore sc;
+                if (gpu_ok) {
+                    if (!forward_score_token(*guard.s, {request.target_token_ids[t - 1]}, sreq,
+                                             sc, nullptr)) {
+                        throw std::runtime_error(
+                            "qwen4 score_trajectory: device scoring failed");
+                    }
+                } else if (gpu_readout_enabled_ &&
+                           forward_score_token(*guard.s, {request.target_token_ids[t - 1]}, sreq,
+                                               sc, &full_logits)) {
+                    sc = score_token_from_logits(full_logits, sreq.target_token_id, sp, counts);
+                } else {
+                    full_logits =
+                        forward_last_logits(*guard.s, {request.target_token_ids[t - 1]});
+                    sc = score_token_from_logits(full_logits, sreq.target_token_id, sp, counts);
+                }
+                result.scores.push_back(std::move(sc));
+                if (need_counts) ++counts[static_cast<std::size_t>(request.target_token_ids[t])];
+            }
+            const auto end = std::chrono::steady_clock::now();
+            result.score_ms = std::chrono::duration<double, std::milli>(end - score_start).count();
+            result.total_ms = std::chrono::duration<double, std::milli>(end - t0).count();
+            return result;
+        }
+
+        // PrefillChunked mode
+        return score_trajectory_prefill_chunked(qs, request, sp, base_req, gpu_ok, need_counts,
+                                               counts, t0, result);
     }
 
     // Qualification hook: the FP32 logits row of one batch row from the last batched
@@ -2724,6 +2998,10 @@ private:
         std::int32_t token = -1;
         NextTokenRequest request;
         NextTokenResult done;
+        bool is_score = false;
+        ScoreTokenRequest score_request;
+        training::TokenScore score_done;
+        std::vector<float> full_logits;
     };
 
     std::mutex ms_mu_;               // pending list and per-session results
@@ -2929,6 +3207,49 @@ private:
         return logits;
     }
 
+    // Runs prefill on the single-row prefill lane without admitting to the batch, then
+    // resets the lane so it is clean for the next request.
+    std::vector<float> run_multi_prefill_only(const std::vector<std::int32_t>& tokens) {
+        std::unique_lock<std::mutex> lane(ms_lane_mu_);
+        ms_lane_cv_.wait(lane, [&] { return !ms_lane_busy_; });
+        ms_lane_busy_ = true;
+        lane.unlock();
+        struct LaneRelease {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& busy;
+            ~LaneRelease() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    busy = false;
+                }
+                cv.notify_all();
+            }
+        } lane_release{ms_lane_mu_, ms_lane_cv_, ms_lane_busy_};
+
+        const int chunk = std::max(1, cfg_.prefill_chunk);
+        std::vector<float> logits;
+        try {
+            for (std::size_t off = 0; off < tokens.size(); off += static_cast<std::size_t>(chunk)) {
+                const std::size_t take = std::min<std::size_t>(chunk, tokens.size() - off);
+                std::vector<std::int32_t> piece(
+                    tokens.begin() + static_cast<std::ptrdiff_t>(off),
+                    tokens.begin() + static_cast<std::ptrdiff_t>(off + take));
+                std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+                logits = run_forward(*ms_prefill_session_, piece, false, nullptr);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+            reset_prefill_lane_locked();
+            throw;
+        }
+        {
+            std::lock_guard<std::mutex> gpu(ms_gpu_mu_);
+            reset_prefill_lane_locked();
+        }
+        return logits;
+    }
+
     // Clearing the lane has to drop its cursor, not just its caches: `sequence_len` is the host
     // mirror the next chunk's growth and RoPE positions are computed from.
     void reset_prefill_lane_locked() {
@@ -2981,6 +3302,47 @@ private:
             throw cuda::DeviceOutOfMemory(denied);
         }
         return result.token_id >= 0;
+    }
+
+    bool run_multi_score(Session& session,
+                         const std::vector<std::int32_t>& tokens,
+                         const ScoreTokenRequest& request,
+                         training::TokenScore& score_out,
+                         std::vector<float>* full_logits_out) {
+        auto& qs = static_cast<Qwen4Session&>(session);
+        std::unique_lock<std::mutex> lk(ms_mu_);
+        if (qs.slot < 0) return false;
+        if (qs.sequence_len + 1 > qs.limit) {
+            throw std::length_error("qwen4 multi-sequence: this sequence reached its context limit (" +
+                                    std::to_string(qs.limit) + " tokens)");
+        }
+        qs.step_ready = false;
+        qs.last_submit = std::chrono::steady_clock::now();
+        qs.parked = false;
+        PendingStep ps;
+        ps.session = &qs;
+        ps.token = tokens[0];
+        ps.is_score = true;
+        ps.score_request = request;
+        ms_pending_.push_back(std::move(ps));
+        ms_done_cv_.notify_all();
+        if (!ms_stepping_) {
+            ms_stepping_ = true;
+            lk.unlock();
+            drain_decode_steps();
+            lk.lock();
+        }
+        ms_done_cv_.wait(lk, [&] { return qs.step_ready; });
+        score_out = std::move(qs.score_result);
+        if (full_logits_out != nullptr) *full_logits_out = std::move(qs.step_full_logits);
+        qs.step_ready = false;
+        const std::string denied = std::move(qs.denied);
+        qs.denied.clear();
+        lk.unlock();
+        if (!denied.empty()) {
+            throw cuda::DeviceOutOfMemory(denied);
+        }
+        return true;
     }
 
     // Row `r` of a step addresses row `r` of the persistent state: the QSA cursor, the KV slab,
@@ -3180,6 +3542,10 @@ private:
                 std::lock_guard<std::mutex> lk(ms_mu_);
                 for (auto& row : batch) {
                     row.session->step_result = row.done;
+                    if (row.is_score) {
+                        row.session->score_result = std::move(row.score_done);
+                        row.session->step_full_logits = std::move(row.full_logits);
+                    }
                     row.session->step_ready = true;
                 }
             }
@@ -3252,16 +3618,28 @@ private:
                    "multi decode token ids rank1");
 
         for (int row = 0; row < n; ++row) {
-            const auto& request = batch[static_cast<std::size_t>(row)].request;
+            const auto& entry = batch[static_cast<std::size_t>(row)];
             for (int rank = 0; rank < 2; ++rank) {
                 auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
                 auto& staged = sampler.staged_params(row);
-                staged.temperature = request.temperature;
-                staged.top_k = request.top_k;
-                staged.top_p = request.top_p;
-                staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
-                                                         : cuda::kGpuSamplerGreedy;
-                staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
+                if (entry.is_score) {
+                    const auto& sreq = entry.score_request;
+                    staged.temperature = sreq.temperature;
+                    staged.top_k = sreq.top_k;
+                    staged.top_p = sreq.top_p;
+                    staged.mode = cuda::kGpuSamplerTeacherForcing;
+                    staged.rng_seed = 0u;
+                    staged.target_token_id = sreq.target_token_id;
+                } else {
+                    const auto& request = entry.request;
+                    staged.temperature = request.temperature;
+                    staged.top_k = request.top_k;
+                    staged.top_p = request.top_p;
+                    staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
+                                                             : cuda::kGpuSamplerGreedy;
+                    staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
+                    staged.target_token_id = -1;
+                }
             }
         }
         for (int rank = 0; rank < 2; ++rank) {
@@ -3328,6 +3706,9 @@ private:
                 ms_trace("graphs launched", n);
                 rank1_launcher_->wait();
                 ms_trace("rank1 launch returned", n);
+                cuda_check(cudaSetDevice(cfg_.devices[1]), "multi decode sync setDevice rank1");
+                cuda_check(cudaStreamSynchronize(stream1), "drain multi decode rank1");
+                cuda_check(cudaSetDevice(cfg_.devices[0]), "multi decode sync setDevice rank0");
                 ms_trace("rank0 stream drain begin", n);
                 cuda_check(cudaStreamSynchronize(stream), "drain multi decode rank0");
                 ms_trace("rank0 stream drain done", n);
@@ -3353,13 +3734,23 @@ private:
         }
         for (int row = 0; row < n; ++row) {
             auto& entry = batch[static_cast<std::size_t>(row)];
-            const std::uint64_t nonce =
-                static_cast<std::uint64_t>(entry.request.seed >= 0 ? entry.request.seed : 0) *
-                    0x9E3779B97F4A7C15ull +
-                static_cast<std::uint64_t>(entry.session->sequence_len) * 0xD1B54A32D192ED03ull;
-            if (!resolve_sample(*head_ranks_[0].sampler, *head_ranks_[1].sampler, entry.request,
-                                nonce, entry.done, row)) {
-                throw std::runtime_error("qwen4 multi-sequence: device sampler produced no usable draw");
+            if (entry.is_score) {
+                if (entry.score_request.require_full_logits) {
+                    entry.full_logits = read_row_logits_from_device(row);
+                } else if (!resolve_scored_token(*head_ranks_[0].sampler, *head_ranks_[1].sampler,
+                                                 entry.score_request, entry.score_done, row)) {
+                    throw std::runtime_error(
+                        "qwen4 multi-sequence: device scorer produced no usable score");
+                }
+            } else {
+                const std::uint64_t nonce =
+                    static_cast<std::uint64_t>(entry.request.seed >= 0 ? entry.request.seed : 0) *
+                        0x9E3779B97F4A7C15ull +
+                    static_cast<std::uint64_t>(entry.session->sequence_len) * 0xD1B54A32D192ED03ull;
+                if (!resolve_sample(*head_ranks_[0].sampler, *head_ranks_[1].sampler, entry.request,
+                                    nonce, entry.done, row)) {
+                    throw std::runtime_error("qwen4 multi-sequence: device sampler produced no usable draw");
+                }
             }
             entry.session->sequence_len += 1;
         }
@@ -3484,13 +3875,13 @@ private:
                                  hidden,
                                  head_logits_host_.as<std::uint16_t>() +
                                      head_ranks_[0].vocab_offset,
-                                 true, executor_->stream(0));
+                                 HeadReadoutMode::GpuSampler, executor_->stream(0));
         cuda_check(cudaSetDevice(cfg_.devices[1]), "multi eager head setDevice rank1");
         launch_final_hc_and_head(1, executor_->rank_output_bf16(1), 0, n, hc_dim, hc, hc_lowrank,
                                  hidden,
                                  head_logits_host_.as<std::uint16_t>() +
                                      head_ranks_[1].vocab_offset,
-                                 true, executor_->stream(1));
+                                 HeadReadoutMode::GpuSampler, executor_->stream(1));
         ms_trace("eager head launched", n);
         cuda_check(cudaSetDevice(cfg_.devices[1]), "multi eager sync rank1");
         cuda_check(cudaStreamSynchronize(executor_->stream(1)), "multi eager drain rank1");
@@ -3548,7 +3939,7 @@ private:
                                      hidden,
                                      head_logits_host_.as<std::uint16_t>() +
                                          head_ranks_[0].vocab_offset,
-                                     true, stream);
+                                     HeadReadoutMode::GpuSampler, stream);
             cuda_check(cudaStreamEndCapture(stream, &g0), "multi capture end rank0");
 
             cuda_check(cudaSetDevice(cfg_.devices[1]), "multi capture rank1 setDevice");
@@ -3560,7 +3951,7 @@ private:
                                      hidden,
                                      head_logits_host_.as<std::uint16_t>() +
                                          head_ranks_[1].vocab_offset,
-                                     true, stream1);
+                                     HeadReadoutMode::GpuSampler, stream1);
             cuda_check(cudaStreamEndCapture(stream1, &g1), "multi capture end rank1");
 
             cuda_check(cudaSetDevice(cfg_.devices[0]), "multi instantiate rank0");
@@ -3604,6 +3995,222 @@ private:
         return exec;
     }
 
+    [[nodiscard]] bool device_score_applicable(const ScoreTokenRequest& request) const {
+        if (!(request.top_p >= 1.0f)) return false;
+        if (request.top_k < 0) return false;
+        const int width = head_ranks_[0].sampler ? head_ranks_[0].sampler->max_top_k() : 0;
+        if (request.top_k > width) return false;
+        if (request.capture_top_k > width) return false;
+        return true;
+    }
+
+    // Reads one already-computed row of BF16 logits from both rank head buffers into FP32.
+    std::vector<float> read_row_logits_from_device(int row) {
+        std::vector<float> out(static_cast<std::size_t>(vocab_), 0.0f);
+        for (int rank = 0; rank < 2; ++rank) {
+            auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
+            cuda_check(cudaSetDevice(hr.device), "read_row_logits setDevice");
+            const std::size_t count = static_cast<std::size_t>(hr.vocab_count);
+            std::vector<std::uint16_t> shard(count);
+            const auto* src = hr.logits.data_as<const std::uint16_t>() +
+                              static_cast<std::size_t>(row) * count;
+            cuda_check(cudaMemcpy(shard.data(), src, count * sizeof(std::uint16_t),
+                                  cudaMemcpyDeviceToHost),
+                       "read_row_logits d2h");
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::uint32_t bits = static_cast<std::uint32_t>(shard[i]) << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &bits, 4);
+                out[static_cast<std::size_t>(hr.vocab_offset) + i] = f;
+            }
+        }
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "read_row_logits restoreDevice");
+        return out;
+    }
+
+    // Helper for run_forward / PrefillChunked: executes the prefill embedding + executor
+    // forward for `m` tokens on `target` (which may be a mono session or ms_prefill_session_).
+    void run_prefill_chunk_forward(Qwen4Session& target,
+                                   const std::int32_t* tokens,
+                                   int m) {
+        const int hidden = loop_config_.hidden_size;
+        const int hc = loop_config_.hc_count;
+        cudaStream_t stream = executor_->stream(0);
+        cudaStream_t stream1 = executor_->stream(1);
+        if (m > target.max_seen_m) {
+            target.destroy_graphs();
+            target.decode_warmup_done = false;
+            target.max_seen_m = m;
+        }
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill chunk rank0");
+        cuda_check(cudaMemcpyAsync(token_ids_.data(), tokens,
+                                   static_cast<std::size_t>(m) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "h2d prefill chunk rank0");
+        embedding_lookup_sharded_bf16_kernel<<<dim3(32, m), 256, 0, stream>>>(
+            embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
+            token_ids_.data_as<const std::int32_t>(), embed_out_.data_as<__nv_bfloat16>(), m,
+            hidden, 0, embed_split_0_);
+        nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m, stream);
+
+        cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice prefill chunk rank1");
+        cuda_check(cudaMemcpyAsync(token_ids_1_.data(), tokens,
+                                   static_cast<std::size_t>(m) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream1),
+                   "h2d prefill chunk rank1");
+        embedding_lookup_sharded_bf16_kernel<<<dim3(32, m), 256, 0, stream1>>>(
+            embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
+            token_ids_1_.data_as<const std::int32_t>(), embed_out_1_.data_as<__nv_bfloat16>(), m,
+            hidden, embed_split_0_, vocab_);
+        nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m, stream1);
+
+        cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill chunk repeat");
+        cuda::repeat_streams_bf16(embed_out_.data(), hyper_in_.data(), m, hc, hidden, stream);
+        if (ple_prelude_) {
+            ple_prelude_->set_active_tokens(tokens, m);
+        }
+        executor_->grow_for_step(target.state, m, 1);
+        executor_->forward(hyper_in_.data(), hyper_out_.data(), 1, m, target.state);
+        target.sequence_len += m;
+    }
+
+    training::TrajectoryScoreResult score_trajectory_prefill_chunked(
+        Qwen4Session& mono_session,
+        const training::TrajectoryScoreRequest& request,
+        const SamplingParams& sp,
+        const ScoreTokenRequest& base_req,
+        bool gpu_ok,
+        bool need_counts,
+        std::vector<int>& counts,
+        std::chrono::steady_clock::time_point t0,
+        training::TrajectoryScoreResult result) {
+        std::unique_lock<std::mutex> lane(ms_lane_mu_, std::defer_lock);
+        if (multi_sequence_) {
+            lane.lock();
+            ms_lane_cv_.wait(lane, [&] { return !ms_lane_busy_; });
+            ms_lane_busy_ = true;
+            lane.unlock();
+        }
+        struct LaneResetGuard {
+            Qwen4LoopedBackend* b;
+            bool multi;
+            ~LaneResetGuard() {
+                if (multi) {
+                    {
+                        std::lock_guard<std::mutex> gpu(b->ms_gpu_mu_);
+                        b->reset_prefill_lane_locked();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(b->ms_lane_mu_);
+                        b->ms_lane_busy_ = false;
+                    }
+                    b->ms_lane_cv_.notify_all();
+                }
+            }
+        } lane_guard{this, multi_sequence_};
+
+        Qwen4Session& target = multi_sequence_ ? *ms_prefill_session_ : mono_session;
+        const int chunk = std::max(1, cfg_.prefill_chunk);
+        const int hidden = loop_config_.hidden_size;
+        const int hc_dim = loop_config_.hc_hidden();
+        const int hc = loop_config_.hc_count;
+        const int hc_lowrank = probe_hc_lowrank_;
+        cudaStream_t stream = executor_->stream(0);
+        cudaStream_t stream1 = executor_->stream(1);
+
+        auto score_tile_locked = [&](int tile_off, int tile,
+                                     const std::int32_t* target_ids) {
+            if (gpu_ok) {
+                for (int r = 0; r < tile; ++r) {
+                    for (int rank = 0; rank < 2; ++rank) {
+                        auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+                        auto& staged = sampler.staged_params(r);
+                        staged.temperature = base_req.temperature;
+                        staged.top_k = base_req.top_k;
+                        staged.top_p = base_req.top_p;
+                        staged.mode = cuda::kGpuSamplerTeacherForcing;
+                        staged.rng_seed = 0u;
+                        staged.target_token_id = target_ids[r];
+                    }
+                }
+                for (int rank = 0; rank < 2; ++rank) {
+                    auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+                    cuda_check(cudaSetDevice(cfg_.devices[static_cast<std::size_t>(rank)]),
+                               "prefill score sampler setDevice");
+                    sampler.upload_params(rank == 0 ? stream : stream1);
+                }
+            }
+            const HeadReadoutMode hmode =
+                gpu_ok ? HeadReadoutMode::GpuSampler : HeadReadoutMode::DeviceLogitsOnly;
+            for (int rank = 0; rank < 2; ++rank) {
+                launch_final_hc_and_head(
+                    rank, executor_->rank_output_bf16(rank), tile_off, tile, hc_dim, hc,
+                    hc_lowrank, hidden, nullptr, hmode, rank == 0 ? stream : stream1);
+            }
+            cuda_check(cudaSetDevice(cfg_.devices[1]), "prefill score sync rank1");
+            cuda_check(cudaStreamSynchronize(stream1), "prefill score drain rank1");
+            cuda_check(cudaSetDevice(cfg_.devices[0]), "prefill score sync rank0");
+            cuda_check(cudaStreamSynchronize(stream), "prefill score drain rank0");
+
+            for (int r = 0; r < tile; ++r) {
+                ScoreTokenRequest sreq = base_req;
+                sreq.target_token_id = target_ids[r];
+                training::TokenScore sc;
+                if (gpu_ok) {
+                    if (!resolve_scored_token(*head_ranks_[0].sampler, *head_ranks_[1].sampler,
+                                              sreq, sc, r)) {
+                        throw std::runtime_error(
+                            "qwen4 PrefillChunked: device scorer produced no usable score");
+                    }
+                } else {
+                    const auto full_logits = read_row_logits_from_device(r);
+                    sc = score_token_from_logits(full_logits, sreq.target_token_id, sp, counts);
+                }
+                result.scores.push_back(std::move(sc));
+                if (need_counts) ++counts[static_cast<std::size_t>(sreq.target_token_id)];
+            }
+        };
+
+        // Phase 1: Prompt prefill; only the final position (m - 1) of the final prompt chunk
+        // scores target[0], preserving exact prompt boundary parity with rollout Step 0.
+        const auto prefill_start = std::chrono::steady_clock::now();
+        const std::size_t prompt_len = request.prompt_token_ids.size();
+        for (std::size_t off = 0; off < prompt_len; off += static_cast<std::size_t>(chunk)) {
+            const int m = static_cast<int>(std::min<std::size_t>(chunk, prompt_len - off));
+            const bool is_last = (off + static_cast<std::size_t>(m) == prompt_len);
+            std::unique_lock<std::mutex> gpu(ms_gpu_mu_, std::defer_lock);
+            if (multi_sequence_) gpu.lock();
+            run_prefill_chunk_forward(target, request.prompt_token_ids.data() + off, m);
+            if (is_last) {
+                const std::int32_t t0_id = request.target_token_ids[0];
+                score_tile_locked(m - 1, 1, &t0_id);
+            }
+        }
+        const auto prefill_end = std::chrono::steady_clock::now();
+        result.prefill_ms =
+            std::chrono::duration<double, std::milli>(prefill_end - prefill_start).count();
+
+        // Phase 2: Feed imposed target[0 .. L - 2] in chunks and score target[1 .. L - 1]
+        // in head tiles of up to `head_rows_`.
+        const auto score_start = std::chrono::steady_clock::now();
+        const std::size_t fed_targets = request.target_token_ids.size() - 1;
+        for (std::size_t off = 0; off < fed_targets; off += static_cast<std::size_t>(chunk)) {
+            const int m = static_cast<int>(std::min<std::size_t>(chunk, fed_targets - off));
+            std::unique_lock<std::mutex> gpu(ms_gpu_mu_, std::defer_lock);
+            if (multi_sequence_) gpu.lock();
+            run_prefill_chunk_forward(target, request.target_token_ids.data() + off, m);
+            for (int tile_off = 0; tile_off < m; tile_off += head_rows_) {
+                const int tile = std::min(head_rows_, m - tile_off);
+                score_tile_locked(tile_off, tile,
+                                  request.target_token_ids.data() + off + tile_off + 1);
+            }
+        }
+        const auto end = std::chrono::steady_clock::now();
+        result.score_ms = std::chrono::duration<double, std::milli>(end - score_start).count();
+        result.total_ms = std::chrono::duration<double, std::milli>(end - t0).count();
+        return result;
+    }
+
     // The device draw covers the whole row, which is the untruncated support. A top-k
     // inside the reserved candidate width is also exact, because the retained set is
     // reproducible from the merged candidates. Nucleus truncation, penalties and a raw
@@ -3627,6 +4234,12 @@ private:
         return (hc_dim % 128) == 0 && hc_dim <= 32768;
     }
 
+    enum class HeadReadoutMode {
+        HostSingleRow,
+        GpuSampler,
+        DeviceLogitsOnly,
+    };
+
     // With `gpu_readout` the trailing readout runs inside the capture and only a fixed
     // record leaves the device per rank; the returned logits stay empty. When a sampler
     // request is supplied the record is resolved here into the token and its exact
@@ -3636,7 +4249,10 @@ private:
                                    bool gpu_readout,
                                    std::int32_t* token_out,
                                    const NextTokenRequest* sampler_request = nullptr,
-                                   NextTokenResult* sampler_result = nullptr) {
+                                   NextTokenResult* sampler_result = nullptr,
+                                   const ScoreTokenRequest* score_request = nullptr,
+                                   training::TokenScore* score_result = nullptr,
+                                   std::vector<float>* score_full_logits = nullptr) {
         auto& qs = static_cast<Qwen4Session&>(session);
         const int hidden = loop_config_.hidden_size;
         const int hc_dim = loop_config_.hc_hidden();
@@ -3647,7 +4263,7 @@ private:
         cudaStream_t stream1 = executor_->stream(1);
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice");
 
-        auto launch_final_all_ranks = [&](int token_index, bool gpu_readout) {
+        auto launch_final_all_ranks = [&](int token_index, bool use_gpu) {
             for (int rank = 0; rank < 2; ++rank) {
                 launch_final_hc_and_head(
                     rank,
@@ -3660,7 +4276,7 @@ private:
                     hidden,
                     head_logits_host_.as<std::uint16_t>() +
                         head_ranks_[static_cast<std::size_t>(rank)].vocab_offset,
-                    gpu_readout,
+                    use_gpu ? HeadReadoutMode::GpuSampler : HeadReadoutMode::HostSingleRow,
                     executor_->stream(rank));
             }
         };
@@ -3695,9 +4311,7 @@ private:
             return std::min(first.token_id, second.token_id);
         };
 
-        // Publish this step's sampling knobs on both ranks. The copy is ordered before the
-        // graph launch and stays outside the capture, which is what lets a replayed graph
-        // pick up new parameters without being re-captured.
+        // Publish this step's sampling or teacher-forcing knobs on both ranks.
         auto upload_sampler_params = [&](const NextTokenRequest& request, Qwen4Session& target) {
             auto& staged = head_ranks_[0].sampler->staged_params();
             staged.temperature = request.temperature;
@@ -3706,6 +4320,7 @@ private:
             staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
                                                      : cuda::kGpuSamplerGreedy;
             staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
+            staged.target_token_id = -1;
             head_ranks_[1].sampler->staged_params() = staged;
             const bool reseed = request.seed >= 0 && target.seed_pending;
             for (int rank = 0; rank < 2; ++rank) {
@@ -3716,10 +4331,42 @@ private:
             if (reseed) target.seed_pending = false;
         };
 
+        auto upload_score_params = [&](const ScoreTokenRequest& request) {
+            auto& staged = head_ranks_[0].sampler->staged_params();
+            staged.temperature = request.temperature;
+            staged.top_k = request.top_k;
+            staged.top_p = request.top_p;
+            staged.mode = cuda::kGpuSamplerTeacherForcing;
+            staged.rng_seed = 0u;
+            staged.target_token_id = request.target_token_id;
+            head_ranks_[1].sampler->staged_params() = staged;
+            for (int rank = 0; rank < 2; ++rank) {
+                auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
+                sampler.upload_params(rank == 0 ? stream : stream1);
+            }
+        };
+
         auto finish_readout = [&](bool gpu, std::int32_t* out_token) {
             std::int32_t scratch_token = -1;
             std::int32_t* target = out_token != nullptr ? out_token : &scratch_token;
             if (gpu) {
+                if (score_request != nullptr) {
+                    cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice score rank 1");
+                    cuda_check(cudaStreamSynchronize(stream1), "sync score rank 1");
+                    cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice score rank 0");
+                    cuda_check(cudaStreamSynchronize(stream), "sync score rank 0");
+                    if (score_request->require_full_logits && score_full_logits != nullptr) {
+                        *score_full_logits = read_row_logits_from_device(0);
+                        return std::vector<float>{};
+                    }
+                    if (score_result == nullptr ||
+                        !resolve_scored_token(*head_ranks_[0].sampler, *head_ranks_[1].sampler,
+                                              *score_request, *score_result, 0)) {
+                        throw std::runtime_error(
+                            "qwen4_looped_backend: device scorer produced no usable score");
+                    }
+                    return std::vector<float>{};
+                }
                 if (sampler_request != nullptr && sampler_result != nullptr) {
                     cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice sample rank 1");
                     cuda_check(cudaStreamSynchronize(stream1), "sync sample rank 1");
@@ -3786,7 +4433,8 @@ private:
                 qs.decode_graph_has_readout = false;
                 qs.decode_warmup_done = false;
             }
-            if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
+            if (score_request != nullptr) upload_score_params(*score_request);
+            else if (sampler_request != nullptr) upload_sampler_params(*sampler_request, qs);
             if (mono_graph_disabled() || mono_graph_override_disabled_ || !qs.decode_warmup_done) {
                 launch_sharded_embed_rank(0, 1, stream);
                 launch_sharded_embed_rank(1, 1, stream1);
@@ -3812,7 +4460,8 @@ private:
                     launch_final_hc_and_head(
                         0, executor_->rank_output_bf16(0), 0, 1, hc_dim, hc, hc_lowrank, hidden,
                         head_logits_host_.as<std::uint16_t>() + head_ranks_[0].vocab_offset,
-                        gpu_readout, stream);
+                        gpu_readout ? HeadReadoutMode::GpuSampler : HeadReadoutMode::HostSingleRow,
+                        stream);
                     cuda_check(cudaStreamEndCapture(stream, &g0), "end capture rank0");
 
                     cuda_check(cudaSetDevice(cfg_.devices[1]), "capture rank1 setDevice");
@@ -3823,7 +4472,8 @@ private:
                     launch_final_hc_and_head(
                         1, executor_->rank_output_bf16(1), 0, 1, hc_dim, hc, hc_lowrank, hidden,
                         head_logits_host_.as<std::uint16_t>() + head_ranks_[1].vocab_offset,
-                        gpu_readout, stream1);
+                        gpu_readout ? HeadReadoutMode::GpuSampler : HeadReadoutMode::HostSingleRow,
+                        stream1);
                     cuda_check(cudaStreamEndCapture(stream1, &g1), "end capture rank1");
 
                     cuda_check(cudaSetDevice(cfg_.devices[0]), "instantiate rank0 setDevice");
@@ -4010,7 +4660,7 @@ private:
                                   int hc_lowrank,
                                   int hidden,
                                   std::uint16_t* host_dst,
-                                  bool gpu_readout,
+                                  HeadReadoutMode readout_mode,
                                   cudaStream_t stream) {
         auto& hr = head_ranks_[static_cast<std::size_t>(rank)];
         cuda_check(cudaSetDevice(hr.device), "final head setDevice");
@@ -4054,10 +4704,13 @@ private:
                 hr.logits.data(),
                 m, hr.vocab_count, stream);
         }
-        if (gpu_readout) {
+        if (readout_mode == HeadReadoutMode::GpuSampler) {
             hr.sampler->sample_rows(hr.logits.data(), m,
                                     static_cast<std::size_t>(hr.vocab_count) * sizeof(std::uint16_t),
                                     cuda::GpuReadoutDType::Bf16, nullptr, stream);
+            return;
+        }
+        if (readout_mode == HeadReadoutMode::DeviceLogitsOnly) {
             return;
         }
         if (m != 1) {
@@ -4075,6 +4728,7 @@ private:
     // single-row scratch state for prefill, and one captured graph per batch width.
     bool multi_sequence_ = false;
     int rows_ = 1;
+    int head_rows_ = 1;
     ChatWorker worker_;
     std::shared_ptr<LoopedQwen4Adapter> adapter_;
     // Policy set the attention projections read their contribution from; null keeps the
