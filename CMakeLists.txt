@@ -537,6 +537,16 @@ if(BUILD_TESTING)
         RESOURCE_LOCK gpu_vram_delta
         TIMEOUT 180
     )
+    add_executable(qsa_state_row_move_test tests/qsa_state_row_move_test.cu)
+    target_include_directories(qsa_state_row_move_test PRIVATE include ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(qsa_state_row_move_test PRIVATE
+        homeengine_runtime CUDA::cudart CUDA::cuda_driver)
+    add_test(NAME qsa_state_row_move COMMAND qsa_state_row_move_test)
+    set_tests_properties(qsa_state_row_move PROPERTIES
+        PASS_REGULAR_EXPRESSION "QSA_STATE_ROW_MOVE_TEST_STATUS: PASS"
+        RESOURCE_LOCK gpu_vram_delta
+        TIMEOUT 180
+    )
 
     add_test(NAME cuda_buffer_pool_async COMMAND cuda_buffer_pool_test async)
     set_tests_properties(cuda_buffer_pool_async PROPERTIES
