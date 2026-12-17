@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -532,6 +533,48 @@ ScoreDiff diff_capture(const RolloutTrace& r, const training::TrajectoryScoreRes
     return d;
 }
 
+struct DiagCase {
+    const char* name;
+    std::vector<int> prompt_lens;
+    std::vector<int> limits;
+};
+
+// The campaign's depth cases, with the campaign's salts, seeds, lengths and limits.
+const std::vector<DiagCase>& campaign_cases() {
+    static const std::vector<DiagCase> cases = {
+        {"4K_w1", {4096}, {8192}},
+        {"4K_w2", {4096, 2048}, {8192, 4096}},
+        {"4K_w4", {4096, 3072, 2048, 1024}, {8192, 4096, 4096, 2048}},
+    };
+    return cases;
+}
+
+// A list lets the arms be replayed in another order, or twice, into one backend: the
+// counter-factual for the attribution is the same case in a backend that has not inherited
+// anything from the arms before it, and the reuse a qualification has to cover is the same
+// rows taken by sessions of different lengths, in either order.
+std::vector<DiagCase> select_cases() {
+    const auto& all = campaign_cases();
+    const char* only = std::getenv("HOMEENGINE_TF_DIAG_CASES");
+    if (only == nullptr) return all;
+    std::vector<DiagCase> cases;
+    std::string wanted(only);
+    std::size_t start = 0;
+    while (start <= wanted.size()) {
+        const std::size_t comma = wanted.find(',', start);
+        const std::string name = wanted.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start);
+        const auto found = std::find_if(all.begin(), all.end(),
+                                        [&](const DiagCase& dc) { return name == dc.name; });
+        check(found != all.end(),
+              std::string("HOMEENGINE_TF_DIAG_CASES names no case of the campaign: ") + name);
+        cases.push_back(*found);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return cases;
+}
+
 void run_diag_suite(const Options& opt, FILE* log_fp) {
     std::fprintf(log_fp, "\n=== CAMPAIGN REPLAY (ATTRIBUTION) ===\n");
     std::printf("\n=== CAMPAIGN REPLAY (ATTRIBUTION) ===\n");
@@ -540,39 +583,7 @@ void run_diag_suite(const Options& opt, FILE* log_fp) {
     // salts, seeds, lengths and limits. The point is to reach the width-4 arm through the same
     // phases -- narrower arms and PrefillChunked probes in one backend -- because that is the
     // only setting in which the width-4 DecodeExact arm has ever been seen to fail.
-    struct Case {
-        const char* name;
-        std::vector<int> prompt_lens;
-        std::vector<int> limits;
-    };
-    const std::vector<Case> campaign_cases = {
-        {"4K_w1", {4096}, {8192}},
-        {"4K_w2", {4096, 2048}, {8192, 4096}},
-        {"4K_w4", {4096, 3072, 2048, 1024}, {8192, 4096, 4096, 2048}},
-    };
-    // A list lets the arms be replayed in another order, or twice, into one backend: the
-    // counter-factual for the attribution is the same case in a backend that has not inherited
-    // anything from the arms before it, and the reuse a qualification has to cover is the same
-    // rows taken by sessions of different lengths, in either order.
-    std::vector<Case> cases;
-    if (const char* only = std::getenv("HOMEENGINE_TF_DIAG_CASES")) {
-        std::string wanted(only);
-        std::size_t start = 0;
-        while (start <= wanted.size()) {
-            const std::size_t comma = wanted.find(',', start);
-            const std::string name = wanted.substr(
-                start, comma == std::string::npos ? std::string::npos : comma - start);
-            const auto found = std::find_if(campaign_cases.begin(), campaign_cases.end(),
-                                            [&](const Case& dc) { return name == dc.name; });
-            check(found != campaign_cases.end(),
-                  std::string("HOMEENGINE_TF_DIAG_CASES names no case of the campaign: ") + name);
-            cases.push_back(*found);
-            if (comma == std::string::npos) break;
-            start = comma + 1;
-        }
-    } else {
-        cases = campaign_cases;
-    }
+    const std::vector<DiagCase> cases = select_cases();
     const int gen_len = 32;
     const bool do_prefill = std::getenv("HOMEENGINE_TF_DIAG_NO_PREFILL") == nullptr;
 
@@ -659,6 +670,289 @@ void run_diag_suite(const Options& opt, FILE* log_fp) {
     std::fprintf(log_fp, "[diag] per-step table: %s\n", csv_path.c_str());
     std::fflush(log_fp);
 }
+
+// Imposed-token replay.
+//
+// The per-step table the attribution writes records the token every captured step fed forward.
+// Replaying those tokens takes the sampler out of the experiment: the draw stream decides which
+// trajectory a run walks, so two runs whose streams differ never compare the same arithmetic,
+// and re-scoring a trajectory a run no longer draws cannot reproduce it. With the tokens
+// imposed, the mono route, the batched route with one row, and the batched route with its peers
+// all read the same positions, and a difference between them is a difference in the forward
+// pass. `target_logit` is carried through as well: it is the raw logit of the imposed token, so
+// a step whose logits row moved shows up even before the tempered normaliser does.
+struct ImposedStep {
+    std::int32_t token = -1;
+    double capture_logprob = 0.0;  // the recorded `cap_processed`
+    double score_logprob = 0.0;    // the recorded `score_processed`
+};
+
+struct ImposedTrajectory {
+    int prompt_len = 0;
+    int limit = 0;
+    std::vector<ImposedStep> steps;
+};
+
+std::vector<std::string> split_commas(const std::string& line) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t comma = line.find(',', start);
+        out.push_back(line.substr(start, comma == std::string::npos ? std::string::npos
+                                                                   : comma - start));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+// Reads the attribution table the campaign wrote (`case,row,step,...,target,...`). Columns are
+// located by name: the table is the evidence, not a format this harness owns.
+std::map<std::pair<std::string, int>, ImposedTrajectory> load_imposed_trajectories(
+    const std::string& path) {
+    std::ifstream in(path);
+    check(in.good(), "cannot open imposed-token table " + path);
+    std::string line;
+    check(static_cast<bool>(std::getline(in, line)), "imposed-token table is empty: " + path);
+    const std::vector<std::string> header = split_commas(line);
+    const auto column = [&](const std::string& name) {
+        const auto it = std::find(header.begin(), header.end(), name);
+        check(it != header.end(),
+              "imposed-token table has no '" + name + "' column: " + path);
+        return static_cast<std::size_t>(it - header.begin());
+    };
+    const std::size_t c_case = column("case");
+    const std::size_t c_row = column("row");
+    const std::size_t c_prompt = column("prompt_len");
+    const std::size_t c_limit = column("limit");
+    const std::size_t c_target = column("target");
+    const std::size_t c_capture = column("cap_processed");
+    const std::size_t c_score = column("score_processed");
+
+    std::map<std::pair<std::string, int>, ImposedTrajectory> out;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        const std::vector<std::string> f = split_commas(line);
+        check(f.size() == header.size(), "ragged line in imposed-token table: " + line);
+        const auto key = std::make_pair(f[c_case], std::stoi(f[c_row]));
+        auto& traj = out[key];
+        traj.prompt_len = std::stoi(f[c_prompt]);
+        traj.limit = std::stoi(f[c_limit]);
+        traj.steps.push_back(ImposedStep{std::stoi(f[c_target]), std::stod(f[c_capture]),
+                                         std::stod(f[c_score])});
+    }
+    check(!out.empty(), "imposed-token table holds no row: " + path);
+    return out;
+}
+
+struct ReplayCell {
+    std::string case_name;
+    int row = 0;
+    std::vector<std::int32_t> prompt_ids;
+    std::vector<ImposedStep> steps;
+    training::TrajectoryScoreResult mono;
+    training::TrajectoryScoreResult solo;
+    training::TrajectoryScoreResult batched;
+};
+
+training::TrajectoryScoreResult score_imposed(server::IServingBackend& backend,
+                                              const ReplayCell& cell,
+                                              int context_limit) {
+    training::TrajectoryScoreRequest req;
+    req.prompt_token_ids = cell.prompt_ids;
+    for (const auto& s : cell.steps) req.target_token_ids.push_back(s.token);
+    req.temperature = 0.8f;
+    req.top_k = 0;
+    req.top_p = 1.0f;
+    req.top_logprobs = 8;
+    req.mode = training::TeacherForcingMode::DecodeExact;
+    req.context_limit = context_limit;
+    return backend.score_trajectory(req);
+}
+
+// ScoreDiff, for one arm against another, per step of an imposed trajectory.
+struct ArmDiff {
+    double max_processed = 0.0;
+    std::size_t first_step = static_cast<std::size_t>(-1);
+    double first_dl = 0.0;
+    std::size_t first_logit_step = static_cast<std::size_t>(-1);
+    double first_dlogit = 0.0;
+};
+
+ArmDiff diff_arms(const training::TrajectoryScoreResult& a,
+                  const training::TrajectoryScoreResult& b) {
+    ArmDiff d;
+    const std::size_t n = std::min(a.scores.size(), b.scores.size());
+    for (std::size_t t = 0; t < n; ++t) {
+        const double dp = std::fabs(static_cast<double>(a.scores[t].processed_logprob) -
+                                    static_cast<double>(b.scores[t].processed_logprob));
+        const double dl = std::fabs(static_cast<double>(a.scores[t].target_logit) -
+                                    static_cast<double>(b.scores[t].target_logit));
+        d.max_processed = std::max(d.max_processed, dp);
+        if (dp > 0.0 && d.first_step == static_cast<std::size_t>(-1)) {
+            d.first_step = t;
+            d.first_dl = dp;
+        }
+        if (dl > 0.0 && d.first_logit_step == static_cast<std::size_t>(-1)) {
+            d.first_logit_step = t;
+            d.first_dlogit = dl;
+        }
+    }
+    return d;
+}
+
+void run_replay_suite(const Options& opt, FILE* log_fp) {
+    std::fprintf(log_fp, "\n=== IMPOSED-TOKEN REPLAY ===\n");
+    std::printf("\n=== IMPOSED-TOKEN REPLAY ===\n");
+
+    const char* table = std::getenv("HOMEENGINE_TF_REPLAY_TOKENS");
+    check(table != nullptr && *table != '\0',
+          "the replay suite replays a recorded trajectory; set HOMEENGINE_TF_REPLAY_TOKENS to "
+          "a per-step attribution table");
+    const auto imposed = load_imposed_trajectories(table);
+    // A prefix stops the replay at a chosen position. The state a step reads is written by the
+    // steps before it, so comparing the two arms on a prefix is what separates "this step wrote
+    // a different state" from "this step read it differently".
+    std::size_t replay_steps = 0;
+    if (const char* limit = std::getenv("HOMEENGINE_TF_REPLAY_STEPS")) {
+        replay_steps = static_cast<std::size_t>(std::stoul(limit));
+        check(replay_steps > 0, "HOMEENGINE_TF_REPLAY_STEPS must be positive");
+    }
+
+    std::vector<DiagCase> cases = select_cases();
+    std::vector<ReplayCell> cells;
+    for (const auto& dc : cases) {
+        const int w = static_cast<int>(dc.prompt_lens.size());
+        for (int i = 0; i < w; ++i) {
+            const auto key = std::make_pair(std::string(dc.name), i);
+            const auto found = imposed.find(key);
+            check(found != imposed.end(),
+                  std::string("no recorded trajectory for ") + dc.name + " row " +
+                      std::to_string(i) + " in " + table);
+            check(found->second.prompt_len == dc.prompt_lens[static_cast<std::size_t>(i)],
+                  std::string("recorded prompt length disagrees with the case: ") + dc.name);
+            ReplayCell cell;
+            cell.case_name = dc.name;
+            cell.row = i;
+            cell.steps = found->second.steps;
+            if (replay_steps > 0 && cell.steps.size() > replay_steps) {
+                cell.steps.resize(replay_steps);
+            }
+            cells.push_back(std::move(cell));
+        }
+    }
+
+    // Arm 1: the mono-sequence route, a backend that never holds more than one row.
+    {
+        auto backend = server::create_qwen4_looped_backend(
+            make_cfg(opt, false, 1, opt.max_context, "", false));
+        for (auto& cell : cells) {
+            const auto& dc = *std::find_if(cases.begin(), cases.end(), [&](const DiagCase& c) {
+                return cell.case_name == c.name;
+            });
+            cell.prompt_ids =
+                make_prompt(*backend, dc.prompt_lens[static_cast<std::size_t>(cell.row)], 100 + cell.row);
+            cell.mono = score_imposed(*backend, cell,
+                                      dc.limits[static_cast<std::size_t>(cell.row)]);
+        }
+    }
+
+    // Arm 2 and 3: the batched route, the same row alone and beside its peers.
+    {
+        auto backend = server::create_qwen4_looped_backend(
+            make_cfg(opt, true, opt.batch, opt.max_context, "", false));
+        for (const auto& dc : cases) {
+            const int w = static_cast<int>(dc.prompt_lens.size());
+            std::vector<ReplayCell*> rows;
+            for (auto& cell : cells) {
+                if (cell.case_name == dc.name) rows.push_back(&cell);
+            }
+            check(static_cast<int>(rows.size()) == w, dc.name + std::string(": row count"));
+
+            for (int i = 0; i < w; ++i) {
+                rows[static_cast<std::size_t>(i)]->solo = score_imposed(
+                    *backend, *rows[static_cast<std::size_t>(i)],
+                    dc.limits[static_cast<std::size_t>(i)]);
+            }
+
+            std::vector<std::thread> threads;
+            std::mutex err_mu;
+            std::string err_msg;
+            for (int i = 0; i < w; ++i) {
+                threads.emplace_back([&, i]() {
+                    try {
+                        rows[static_cast<std::size_t>(i)]->batched = score_imposed(
+                            *backend, *rows[static_cast<std::size_t>(i)],
+                            dc.limits[static_cast<std::size_t>(i)]);
+                    } catch (const std::exception& e) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        err_msg = e.what();
+                    }
+                });
+            }
+            for (auto& t : threads) t.join();
+            check(err_msg.empty(), dc.name + std::string(" replay threw: ") + err_msg);
+        }
+    }
+
+    const std::string csv_path = opt.out_dir + "/replay_steps.csv";
+    FILE* csv = std::fopen(csv_path.c_str(), "w");
+    check(csv != nullptr, "cannot open " + csv_path);
+    std::fprintf(csv,
+                 "case,row,step,target,mono_processed,solo_processed,batched_processed,"
+                 "mono_logit,solo_logit,batched_logit,hist_capture,hist_score\n");
+    for (const auto& cell : cells) {
+        const auto mono_vs_batched = diff_arms(cell.mono, cell.batched);
+        const auto solo_vs_batched = diff_arms(cell.solo, cell.batched);
+        const auto mono_vs_solo = diff_arms(cell.mono, cell.solo);
+        double hist_vs_mono = 0.0;
+        std::size_t hist_first = static_cast<std::size_t>(-1);
+        double hist_first_dl = 0.0;
+        for (std::size_t t = 0; t < cell.steps.size(); ++t) {
+            const double dl = std::fabs(cell.steps[t].capture_logprob -
+                                        static_cast<double>(cell.mono.scores[t].processed_logprob));
+            hist_vs_mono = std::max(hist_vs_mono, dl);
+            if (dl > 0.0 && hist_first == static_cast<std::size_t>(-1)) {
+                hist_first = t;
+                hist_first_dl = dl;
+            }
+            std::fprintf(csv, "%s,%d,%zu,%d,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                         cell.case_name.c_str(), cell.row, t, cell.steps[t].token,
+                         static_cast<double>(cell.mono.scores[t].processed_logprob),
+                         static_cast<double>(cell.solo.scores[t].processed_logprob),
+                         static_cast<double>(cell.batched.scores[t].processed_logprob),
+                         static_cast<double>(cell.mono.scores[t].target_logit),
+                         static_cast<double>(cell.solo.scores[t].target_logit),
+                         static_cast<double>(cell.batched.scores[t].target_logit),
+                         cell.steps[t].capture_logprob, cell.steps[t].score_logprob);
+        }
+        std::fprintf(
+            log_fp,
+            "[replay][%s][row=%d][DecodeExact] hist_mono=%.6g first=%s solo_batch=%.6g "
+            "first=%s mono_batch=%.6g first=%s logit_first=%s\n",
+            cell.case_name.c_str(), cell.row, hist_vs_mono,
+            hist_first == static_cast<std::size_t>(-1) ? "none" : std::to_string(hist_first).c_str(),
+            solo_vs_batched.max_processed,
+            solo_vs_batched.first_step == static_cast<std::size_t>(-1)
+                ? "none"
+                : std::to_string(solo_vs_batched.first_step).c_str(),
+            mono_vs_batched.max_processed,
+            mono_vs_batched.first_step == static_cast<std::size_t>(-1)
+                ? "none"
+                : std::to_string(mono_vs_batched.first_step).c_str(),
+            mono_vs_batched.first_logit_step == static_cast<std::size_t>(-1)
+                ? "none"
+                : std::to_string(mono_vs_batched.first_logit_step).c_str());
+        std::fprintf(log_fp, "[replay][%s][row=%d] mono_solo=%.6g dl=%.6g hist_first_dl=%.6g\n",
+                     cell.case_name.c_str(), cell.row, mono_vs_solo.max_processed,
+                     mono_vs_batched.first_dl, hist_first_dl);
+        std::fflush(log_fp);
+    }
+    std::fclose(csv);
+    std::fprintf(log_fp, "[replay] per-step table: %s\n", csv_path.c_str());
+    std::fflush(log_fp);
+}
+
 void run_policy_suite(const Options& opt, FILE* log_fp) {
     std::fprintf(log_fp, "\n=== POLICY & HOT-SWAP SUITE ===\n");
     std::printf("\n=== POLICY & HOT-SWAP SUITE ===\n");
@@ -1122,6 +1416,11 @@ int main(int argc, char** argv) {
     // the width of the batch that computes it, so it is never part of a qualification run.
     if (opt.suite == "diag") {
         run_diag_suite(opt, log_fp);
+    }
+    // Replays a recorded trajectory token for token. Attribution only, like `diag`: it needs an
+    // evidence table to replay and is never part of a qualification run.
+    if (opt.suite == "replay") {
+        run_replay_suite(opt, log_fp);
     }
     if (opt.suite == "mixed" || opt.suite == "all") {
         run_mixed_suite(opt, log_fp);
