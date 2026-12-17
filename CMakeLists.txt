@@ -707,6 +707,20 @@ if(BUILD_TESTING)
         TIMEOUT 300
     )
 
+    add_executable(gdn_prefill_decode_parity_test tests/gdn_prefill_decode_parity_test.cu)
+    target_include_directories(gdn_prefill_decode_parity_test PRIVATE include)
+    target_link_libraries(gdn_prefill_decode_parity_test PRIVATE
+        homeengine_runtime
+        CUDA::cudart
+        CUDA::cublas
+        CUDA::cublasLt
+    )
+    add_test(NAME gdn_prefill_decode_parity COMMAND gdn_prefill_decode_parity_test)
+    set_tests_properties(gdn_prefill_decode_parity PROPERTIES
+        PASS_REGULAR_EXPRESSION "GDN_PREFILL_DECODE_PARITY_TEST_STATUS: PASS"
+        TIMEOUT 120
+    )
+
     add_executable(hc_fused_m1_parity_test tests/hc_fused_m1_parity_test.cu)
     target_include_directories(hc_fused_m1_parity_test PRIVATE include)
     target_link_libraries(hc_fused_m1_parity_test PRIVATE
