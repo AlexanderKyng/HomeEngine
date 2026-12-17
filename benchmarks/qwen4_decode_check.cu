@@ -111,6 +111,64 @@ long resident_kib() {
     return 0;
 }
 
+double cosine_f32(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    if (na <= 0.0 || nb <= 0.0) return 0.0;
+    return dot / std::sqrt(na * nb);
+}
+
+double kl_divergence_f32(const std::vector<float>& ref, const std::vector<float>& test) {
+    const double peak_r = *std::max_element(ref.begin(), ref.end());
+    const double peak_t = *std::max_element(test.begin(), test.end());
+    double zr = 0.0, zt = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        zr += std::exp(static_cast<double>(ref[i]) - peak_r);
+        zt += std::exp(static_cast<double>(test[i]) - peak_t);
+    }
+    const double log_zr = peak_r + std::log(zr);
+    const double log_zt = peak_t + std::log(zt);
+    double kl = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double lr = static_cast<double>(ref[i]) - log_zr;
+        const double lt = static_cast<double>(test[i]) - log_zt;
+        const double pr = std::exp(lr);
+        if (pr > 0.0) kl += pr * (lr - lt);
+    }
+    return kl;
+}
+
+double top2_margin_f32(const std::vector<float>& row) {
+    double best = -1e30, second = -1e30;
+    for (const float v : row) {
+        if (v > best) {
+            second = best;
+            best = v;
+        } else if (v > second) {
+            second = v;
+        }
+    }
+    return best - second;
+}
+
+struct MonoGraphDisableGuard {
+    server::IServingBackend& backend;
+    explicit MonoGraphDisableGuard(server::IServingBackend& b) : backend(b) {
+        server::qwen4_set_mono_decode_graph_disabled(backend, true);
+    }
+    ~MonoGraphDisableGuard() {
+        server::qwen4_set_mono_decode_graph_disabled(backend, false);
+    }
+    MonoGraphDisableGuard(const MonoGraphDisableGuard&) = delete;
+    MonoGraphDisableGuard& operator=(const MonoGraphDisableGuard&) = delete;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -546,7 +604,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Stateful: prefill then one token per forward.
+    // Stateful: prefill then one token per forward (production CUDA-graph decode path).
     std::vector<std::int32_t> gen_stateful;
     std::vector<std::vector<float>> stateful_logits;
     {
@@ -561,25 +619,114 @@ int main(int argc, char** argv) {
         backend->destroy_session(*session);
     }
 
-    // Recompute: fresh session over the full prefix each step.
+    // Recompute oracle: fresh-session eager decode with the exact same chunking & step
+    // arithmetic (CUDA graphs disabled), isolating genuine state corruption or graph
+    // replay drift from prefill-vs-decode floating-point reassociation.
+    bool ok = true;
     std::vector<std::int32_t> gen_recompute;
-    std::vector<float> logits;
     {
-        std::vector<std::int32_t> prefix = prompt;
-        for (int s = 0; s < steps; ++s) {
-            auto session = backend->create_session();
-            logits = backend->forward_last_logits(*session, prefix);
-            backend->destroy_session(*session);
+        MonoGraphDisableGuard eager_guard(*backend);
+        const bool fresh_per_step =
+            prompt.size() <= 4096 || std::getenv("QSA_PHASE0_FRESH_PER_STEP") != nullptr;
+
+        auto compare_step = [&](int s, std::size_t prefix_len, const std::vector<float>& logits) {
             double maxdiff = 0.0;
             for (std::size_t i = 0; i < logits.size(); ++i)
                 maxdiff = std::max(maxdiff, (double)std::fabs(logits[i] - stateful_logits[s][i]));
             const std::int32_t tok = argmax(logits);
             gen_recompute.push_back(tok);
-            std::printf("step %2d prefix_len=%3d argmax stateful=%7d recompute=%7d maxdiff=%.6f\n",
-                        s, (int)prefix.size(), gen_stateful[s], tok, maxdiff);
+            std::printf("step %2d prefix_len=%6zu argmax stateful=%7d recompute=%7d maxdiff=%.6f\n",
+                        s, prefix_len, gen_stateful[s], tok, maxdiff);
             std::fflush(stdout);
-            // Teacher force the stateful trajectory so both logits always see
-            // exactly the same token prefix, even after an argmax divergence.
+            if (tok != gen_stateful[s] || maxdiff != 0.0) ok = false;
+        };
+
+        if (fresh_per_step) {
+            for (int s = 0; s < steps; ++s) {
+                auto session = backend->create_session();
+                auto logits = backend->forward_last_logits(*session, prompt);
+                for (int k = 0; k < s; ++k) {
+                    logits = backend->forward_last_logits(*session, {gen_stateful[k]});
+                }
+                backend->destroy_session(*session);
+                compare_step(s, prompt.size() + static_cast<std::size_t>(s), logits);
+            }
+        } else {
+            auto session = backend->create_session();
+            auto logits = backend->forward_last_logits(*session, prompt);
+            for (int s = 0; s < steps; ++s) {
+                compare_step(s, prompt.size() + static_cast<std::size_t>(s), logits);
+                if (s + 1 < steps) logits = backend->forward_last_logits(*session, {gen_stateful[s]});
+            }
+            backend->destroy_session(*session);
+
+            if (steps > 1) {
+                auto fresh_last = backend->create_session();
+                auto logits_last = backend->forward_last_logits(*fresh_last, prompt);
+                for (int k = 0; k < steps - 1; ++k) {
+                    logits_last = backend->forward_last_logits(*fresh_last, {gen_stateful[k]});
+                }
+                backend->destroy_session(*fresh_last);
+                double maxdiff = 0.0;
+                for (std::size_t i = 0; i < logits_last.size(); ++i)
+                    maxdiff = std::max(maxdiff, (double)std::fabs(logits_last[i] - stateful_logits.back()[i]));
+                const std::int32_t tok = argmax(logits_last);
+                std::printf("fresh_final_step prefix_len=%6zu argmax stateful=%7d fresh=%7d maxdiff=%.6f\n",
+                            prompt.size() + static_cast<std::size_t>(steps - 1),
+                            gen_stateful.back(), tok, maxdiff);
+                std::fflush(stdout);
+                if (tok != gen_stateful.back() || maxdiff != 0.0) ok = false;
+            }
+        }
+    }
+
+    // Non-tautological prefill-loop boundary handoff check: when prompt.size() is an exact
+    // multiple of prefill_chunk, forwarding prompt + {tok0} in a single call runs the same
+    // chunked prefill loop followed by a 1-token tail via set_active_tokens (bypassing the
+    // tokens.size()==1 fast path) and must match stateful_logits[1] bit-for-bit.
+    if (steps >= 2 && cfg.prefill_chunk > 0 &&
+        (prompt.size() % static_cast<std::size_t>(cfg.prefill_chunk)) == 0) {
+        auto handoff_session = backend->create_session();
+        std::vector<std::int32_t> prefix1 = prompt;
+        prefix1.push_back(gen_stateful[0]);
+        auto logits_h = backend->forward_last_logits(*handoff_session, prefix1);
+        backend->destroy_session(*handoff_session);
+        double maxdiff = 0.0;
+        for (std::size_t i = 0; i < logits_h.size(); ++i)
+            maxdiff = std::max(maxdiff, (double)std::fabs(logits_h[i] - stateful_logits[1][i]));
+        const std::int32_t tok = argmax(logits_h);
+        std::printf("prefill_loop_handoff prefix_len=%6zu argmax stateful=%7d prefill_loop=%7d maxdiff=%.6f\n",
+                    prefix1.size(), gen_stateful[1], tok, maxdiff);
+        std::fflush(stdout);
+        if (tok != gen_stateful[1] || maxdiff != 0.0) ok = false;
+    }
+
+    // Optional diagnostic witness: full-prefix prefill recompute (exercises prefill-vs-decode
+    // arithmetic reassociation without conflating it with state corruption).
+    if (const char* w_env = std::getenv("QSA_PHASE0_PREFILL_WITNESS");
+        w_env && w_env[0] != '\0' && w_env[0] != '0') {
+        int witness_steps = steps;
+        if (const char* ws_env = std::getenv("QSA_PHASE0_PREFILL_WITNESS_STEPS");
+            ws_env && *ws_env) {
+            witness_steps = std::max(0, std::min(steps, std::atoi(ws_env)));
+        }
+        std::vector<std::int32_t> prefix = prompt;
+        for (int s = 0; s < witness_steps; ++s) {
+            auto session = backend->create_session();
+            auto logits = backend->forward_last_logits(*session, prefix);
+            backend->destroy_session(*session);
+            double maxdiff = 0.0;
+            for (std::size_t i = 0; i < logits.size(); ++i)
+                maxdiff = std::max(maxdiff, (double)std::fabs(logits[i] - stateful_logits[s][i]));
+            const std::int32_t tok = argmax(logits);
+            const double cos = cosine_f32(stateful_logits[s], logits);
+            const double kl = kl_divergence_f32(stateful_logits[s], logits);
+            const double margin = top2_margin_f32(stateful_logits[s]);
+            std::printf(
+                "prefill_witness step %2d prefix_len=%6zu argmax stateful=%7d prefill=%7d "
+                "maxdiff=%.6f cos=%.6f kl=%.6f margin=%.3f\n",
+                s, prefix.size(), gen_stateful[s], tok, maxdiff, cos, kl, margin);
+            std::fflush(stdout);
             prefix.push_back(gen_stateful[s]);
         }
     }
@@ -587,15 +734,21 @@ int main(int argc, char** argv) {
     std::printf("passes=%d steps=%d vocab=%d\n", passes, steps, vocab);
     {
         std::string ids;
-        for (auto t : prompt) { ids += std::to_string(t); ids += ","; }
+        if (prompt.size() <= 256) {
+            for (auto t : prompt) { ids += std::to_string(t); ids += ","; }
+        } else {
+            for (std::size_t i = 0; i < 16; ++i) { ids += std::to_string(prompt[i]); ids += ","; }
+            ids += "...(len=" + std::to_string(prompt.size()) + "),";
+            for (std::size_t i = prompt.size() - 16; i < prompt.size(); ++i) {
+                ids += std::to_string(prompt[i]);
+                ids += ",";
+            }
+        }
         std::printf("prompt_ids=%s\n", ids.c_str());
         std::string g;
         for (auto t : gen_stateful) { g += std::to_string(t); g += ","; }
         std::printf("stateful_ids=%s\n", g.c_str());
     }
-    bool ok = true;
-    for (int s = 0; s < steps; ++s)
-        if (gen_stateful[s] != gen_recompute[s]) ok = false;
     std::printf("stateful text: %s\n", backend->decode(gen_stateful, true).c_str());
     std::printf("recompute text: %s\n", backend->decode(gen_recompute, true).c_str());
     std::printf("%s\n", ok ? "CONSISTENT" : "STATE-CORRUPTION");
