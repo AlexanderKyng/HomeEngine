@@ -1850,6 +1850,47 @@ void run_hc_pre(cuda::CublasBf16Gemm& bf16_gemm,
                               m * hc_count, 1.0f / static_cast<float>(hc_count), 2.0f, stream);
 }
 
+// Records what one MoE block decided and what it produced, per call, for a width comparison.
+// The router logits are the join key: rows of a wider launch that read the same logits are the
+// same token of the same step, so two launches can be compared without knowing which slot a
+// sequence occupied. Nothing is written unless HOMEENGINE_MOE_ROUTER_DUMP names a file, never
+// from rank 1, and never into a capture.
+struct MoeDumpHeader {
+    std::int32_t kind = 0;  // 0 router logits f32, 1 top-k ids i32, 2 top-k weights f32, 3 block out bf16
+    std::int32_t call = 0;
+    std::int32_t rows = 0;
+    std::int32_t cols = 0;
+};
+
+void moe_dump(const cuda::DeviceTensor& tensor, int kind, int rows, int cols, int tp_rank,
+              int dtype_bytes, cudaStream_t stream) {
+    static const char* path = std::getenv("HOMEENGINE_MOE_ROUTER_DUMP");
+    if (path == nullptr || *path == '\0' || tp_rank != 0) return;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    static std::int32_t calls = 0;
+    MoeDumpHeader header;
+    header.kind = kind;
+    header.call = calls++;
+    header.rows = rows;
+    header.cols = cols;
+    const std::size_t bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
+                              static_cast<std::size_t>(dtype_bytes);
+    std::vector<std::uint8_t> host(bytes);
+    if (cudaMemcpyAsync(host.data(), tensor.data(), bytes, cudaMemcpyDeviceToHost, stream) !=
+        cudaSuccess) {
+        return;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) return;
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.write(reinterpret_cast<const char*>(host.data()), static_cast<std::streamsize>(bytes));
+}
+
 void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
                     HybridMoeExecutor& moe,
                     const CommonMoeWeights& mw,
@@ -1957,6 +1998,9 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
             static_cast<std::size_t>(m) * num_experts_per_tok * sizeof(float),
             cudaMemcpyDeviceToDevice, stream), "capture MoE top-k weights");
     }
+    moe_dump(moe_s.router_logits_f32, 0, m, num_experts, tp_rank, 4, stream);
+    moe_dump(moe_s.topk_ids, 1, m, num_experts_per_tok, tp_rank, 4, stream);
+    moe_dump(moe_s.topk_weights_f32, 2, m, num_experts_per_tok, tp_rank, 4, stream);
     if (tp_rank == 0 && m > 1) {
         static const char* route_hist_path = std::getenv("HOMEENGINE_MOE_ROUTE_HIST_OUT");
         if (route_hist_path && *route_hist_path) {
@@ -2013,6 +2057,9 @@ void run_common_moe(cuda::CublasBf16Gemm& bf16_gemm,
         hc_s.branch_out.data(),
         m,
         stream);
+    // Before the all-reduce: this is the block's own output, so a row that leaves the block with
+    // different bytes leaves it because of its own routing, not because of a peer's reduction.
+    moe_dump(hc_s.branch_out, 3, m, hidden_size, tp_rank, 2, stream);
     const bool fuse_inject =
         (tp_size > 1 && (m <= 4 || m > 16) && !captures && residual_hyper_bf16 != nullptr &&
          output_hyper_bf16 != nullptr && hc_count > 0);
