@@ -3569,6 +3569,18 @@ private:
         std::snprintf(nvtx_label, sizeof(nvtx_label), "multiseq decode step/%d", n);
         runtime::NvtxRange nvtx_step(nvtx_label);
         ms_trace("batched step", n);
+        // Qualification trace: a step is the unit whose width can move under a sequence, so the
+        // rows it covered, their slots and their lengths are what makes a run's widths readable
+        // after the fact. One line per step, only under HOMEENGINE_MULTISEQ_DEBUG.
+        if (ms_debug()) {
+            std::fprintf(stderr, "[multiseq] step rows=%d", n);
+            for (int row = 0; row < n; ++row) {
+                const auto& entry = batch[static_cast<std::size_t>(row)];
+                std::fprintf(stderr, " | r%d slot=%d kind=%s len=%d", row, entry.session->slot,
+                             entry.is_score ? "score" : "gen", entry.session->sequence_len);
+            }
+            std::fprintf(stderr, "\n");
+        }
         if (n <= 0) return StepOutcome{};
         if (n > rows_) throw std::logic_error("qwen4 multi-sequence: step wider than the batch");
 
