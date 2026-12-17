@@ -1528,6 +1528,18 @@ public:
         rest_->advance_replayed_state(st.s1, delta, rows);
     }
 
+    void grow_for_step(int state_id, int tokens_per_row, int rows, cudaStream_t stream) override {
+        if (tokens_per_row <= 0 || state_id < 0 ||
+            state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) {
+            return;
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        cuda_check(cudaSetDevice(device_), "ple grow_for_step setDevice");
+        layer0_->grow_for_step(st.s0, tokens_per_row, rows, stream);
+        rest_->grow_for_step(st.s1, tokens_per_row, rows, stream);
+    }
+
     [[nodiscard]] std::size_t state_bytes(int state_id) const override {
         if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[static_cast<std::size_t>(state_id)])
             return 0;
@@ -1758,6 +1770,18 @@ public:
         auto& st = *states_[static_cast<std::size_t>(state_id)];
         layer0_->advance_replayed_state(st.s0, delta, rows);
         rest_->advance_replayed_state(st.s1, delta, rows);
+    }
+
+    void grow_for_step(int state_id, int tokens_per_row, int rows, cudaStream_t stream) override {
+        if (tokens_per_row <= 0 || state_id < 0 ||
+            state_id >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(state_id)]) {
+            return;
+        }
+        auto& st = *states_[static_cast<std::size_t>(state_id)];
+        cuda_check(cudaSetDevice(device_), "ple peer grow_for_step setDevice");
+        layer0_->grow_for_step(st.s0, tokens_per_row, rows, stream);
+        rest_->grow_for_step(st.s1, tokens_per_row, rows, stream);
     }
 
     // Rank 0's prelude moves and clears its PLE row on admission and retirement, so rank 1 has
