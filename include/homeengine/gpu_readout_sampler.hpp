@@ -141,9 +141,20 @@ public:
     void sample_rows(const void* logits, int rows, std::size_t row_stride_bytes,
                      GpuReadoutDType dtype, std::int32_t* token_ids, cudaStream_t stream);
 
-    // Zero the per-launch draw counter. Replays of the captured graph advance it,
-    // so a seeded run is reproducible only from the same launch count.
+    // Zero every row's draw counter. A qualification control, not the way a request keeps
+    // its stream: use stage_draw_stream for that.
     void reset_rng(cudaStream_t stream);
+
+    // Points `row`'s draw stream at `step` of the request that owns the row. The step is
+    // folded into the stream id and the counter the kernels advance within a step starts
+    // again from zero, so the sequence of draws is a function of (seed, step) alone.
+    //
+    // Without this a row's counter is a property of the sampler and not of the request: a
+    // sequence admitted to a row starts wherever the sequence before it left off, so a
+    // seeded request draws different tokens depending on what the process drew earlier --
+    // and a row reused by a session of a different length shifts every draw after it.
+    void stage_draw_stream(int row, std::uint64_t seed, std::uint64_t step,
+                           cudaStream_t stream);
 
     [[nodiscard]] int vocab_size() const noexcept { return vocab_size_; }
     [[nodiscard]] int vocab_offset() const noexcept { return vocab_offset_; }

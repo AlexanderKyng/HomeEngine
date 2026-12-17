@@ -51,7 +51,10 @@ __device__ __forceinline__ float uniform_open(std::uint64_t nonce) {
     return (static_cast<float>(bits) + 0.5f) * (1.0f / 16777216.0f);
 }
 
-__device__ __forceinline__ std::uint64_t draw_nonce(std::uint64_t seed, std::uint64_t counter) {
+// Host and device both mix the stream id, so what a step stages and what a kernel derives
+// from it come from one definition.
+__host__ __device__ __forceinline__ std::uint64_t draw_nonce(std::uint64_t seed,
+                                                             std::uint64_t counter) {
     return seed ^ (counter * 0x9E3779B97F4A7C15ull);
 }
 
@@ -864,6 +867,17 @@ void GpuSampler::reset_rng(cudaStream_t stream) {
     cuda_check(cudaMemsetAsync(rng_counter_, 0,
                                static_cast<std::size_t>(max_rows_) * sizeof(std::uint64_t), stream),
                "GpuSampler: reset rng counter");
+}
+
+void GpuSampler::stage_draw_stream(int row, std::uint64_t seed, std::uint64_t step,
+                                   cudaStream_t stream) {
+    if (row < 0 || row >= max_rows_) {
+        throw std::out_of_range("GpuSampler::stage_draw_stream: row out of range");
+    }
+    staged_[row].rng_seed = draw_nonce(seed, step);
+    DeviceGuard guard(device_);
+    cuda_check(cudaMemsetAsync(rng_counter_ + row, 0, sizeof(std::uint64_t), stream),
+               "GpuSampler: restart draw stream");
 }
 
 void GpuSampler::sample(const void* logits,

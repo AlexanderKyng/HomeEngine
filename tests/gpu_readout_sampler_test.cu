@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -999,6 +1000,77 @@ void test_teacher_forcing_multirow_and_graph() {
     cudaStreamDestroy(stream);
 }
 
+// A request's draw stream is (seed, step) and nothing else. The counter the kernels advance
+// lives on the sampler, row by row, so a row is where a sequence inherits whatever the sequence
+// before it drew -- which is exactly what a qualified continuous batch must not do: the same
+// seeded request has to draw the same tokens whether it runs alone, first, or after a longer
+// session on the same row.
+void test_draw_stream_belongs_to_the_request() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream draw stream");
+    const int vocab = 248320;
+    const int rows = 2;
+    std::vector<__nv_bfloat16> packed(static_cast<std::size_t>(rows) * vocab);
+    for (int r = 0; r < rows; ++r) {
+        const auto host = round_through_bf16(make_logits(vocab, 0x5EEDu + static_cast<std::uint32_t>(r), 1.0f));
+        for (int i = 0; i < vocab; ++i) {
+            packed[static_cast<std::size_t>(r) * vocab + i] = __float2bfloat16(host[i]);
+        }
+    }
+    void* dev_logits = nullptr;
+    cuda_check(cudaMalloc(&dev_logits, packed.size() * sizeof(__nv_bfloat16)), "alloc stream logits");
+    cuda_check(cudaMemcpy(dev_logits, packed.data(), packed.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyHostToDevice),
+               "upload stream logits");
+
+    GpuSampler sampler(0, vocab, 0, GpuSamplerConfig{1, true, rows});
+    const std::size_t row_stride = static_cast<std::size_t>(vocab) * sizeof(__nv_bfloat16);
+    for (int r = 0; r < rows; ++r) {
+        sampler.staged_params(r) = GpuSamplerParams{1.0f, 0, 1.0f, 7ull, kGpuSamplerStochastic, -1};
+    }
+
+    auto draw = [&](std::uint64_t seed, std::uint64_t step) {
+        for (int r = 0; r < rows; ++r) {
+            sampler.stage_draw_stream(r, seed, step, stream);
+        }
+        sampler.upload_params(stream);
+        sampler.sample_rows(dev_logits, rows, row_stride, GpuReadoutDType::Bf16, nullptr, stream);
+        cuda_check(cudaStreamSynchronize(stream), "sync stream draw");
+        return std::array<std::int32_t, 2>{sampler.host_sample_info(0).drawn_id,
+                                           sampler.host_sample_info(1).drawn_id};
+    };
+
+    const auto at_step_five = draw(7, 5);
+    // Launches in between move the counters of both rows; staging the same step again has to
+    // land the same tokens, which is what makes the stream a property of the request.
+    for (std::uint64_t step = 6; step < 10; ++step) (void)draw(7, step);
+    const auto again = draw(7, 5);
+    check(again == at_step_five, "the same step of the same request draws the same tokens");
+
+    const auto next_step = draw(7, 6);
+    check(next_step != at_step_five, "a different step draws from a different stream");
+
+    const auto other_seed = draw(8, 5);
+    check(other_seed != at_step_five, "a different seed draws from a different stream");
+
+    // Two rows staged at one stream draw the same token, because neither inherits the other's
+    // counter: a batch is not a source of randomness.
+    for (int r = 0; r < rows; ++r) {
+        sampler.staged_params(r) = GpuSamplerParams{1.0f, 0, 1.0f, 7ull, kGpuSamplerStochastic, -1};
+    }
+    for (int r = 0; r < rows; ++r) {
+        sampler.stage_draw_stream(r, 11, 3, stream);
+    }
+    sampler.upload_params(stream);
+    sampler.sample_rows(dev_logits, rows, row_stride, GpuReadoutDType::Bf16, nullptr, stream);
+    cuda_check(cudaStreamSynchronize(stream), "sync row independence");
+    check(sampler.host_sample_info(0).drawn_id == sampler.host_sample_info(1).drawn_id,
+          "two rows at one stream draw the same token");
+
+    cudaFree(dev_logits);
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main() {
@@ -1024,6 +1096,7 @@ int main() {
     test_combined_graph_replay();
     test_teacher_forcing_single_and_sharded();
     test_teacher_forcing_multirow_and_graph();
+    test_draw_stream_belongs_to_the_request();
 
     if (g_failures == 0) {
         std::printf("GPU_READOUT_SAMPLER_TEST_STATUS: PASS\n");

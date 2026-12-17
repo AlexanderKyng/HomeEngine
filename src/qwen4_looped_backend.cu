@@ -2580,9 +2580,6 @@ public:
         bool decode_warmup_done = false;
         int max_seen_m = 1;
         int sequence_len = 0;
-        // A seeded request rewinds the device draw counter once, at its first device step,
-        // so a replay sequence stays reproducible from the same seed.
-        bool seed_pending = true;
         // Multi-sequence: a row of the shared batch, or -1 while still prefilling.
         int slot = -1;
         // Result of the step this session is currently waiting for.
@@ -3640,7 +3637,6 @@ private:
                     staged.top_k = sreq.top_k;
                     staged.top_p = sreq.top_p;
                     staged.mode = cuda::kGpuSamplerTeacherForcing;
-                    staged.rng_seed = 0u;
                     staged.target_token_id = sreq.target_token_id;
                 } else {
                     const auto& request = entry.request;
@@ -3649,7 +3645,6 @@ private:
                     staged.top_p = request.top_p;
                     staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
                                                              : cuda::kGpuSamplerGreedy;
-                    staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
                     staged.target_token_id = -1;
                 }
             }
@@ -3658,7 +3653,19 @@ private:
             auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
             cuda_check(cudaSetDevice(cfg_.devices[static_cast<std::size_t>(rank)]),
                        "multi decode sampler setDevice");
-            sampler.upload_params(rank == 0 ? stream : stream1);
+            cudaStream_t s = rank == 0 ? stream : stream1;
+            // Every row draws at its own request's step, so a row taking the sequence that
+            // follows another one -- shorter or longer -- draws the same stream that sequence
+            // would have drawn alone. The staged seed was the raw one until here.
+            for (int row = 0; row < n; ++row) {
+                const auto& entry = batch[static_cast<std::size_t>(row)];
+                const std::uint64_t seed = entry.is_score || entry.request.seed < 0
+                                               ? 0u
+                                               : static_cast<std::uint64_t>(entry.request.seed);
+                sampler.stage_draw_stream(row, seed,
+                                          static_cast<std::uint64_t>(entry.session->sequence_len), s);
+            }
+            sampler.upload_params(s);
         }
 
         // The first step at a given width runs eagerly: pool growth and workspace
@@ -4331,16 +4338,19 @@ private:
             staged.top_p = request.top_p;
             staged.mode = request.temperature > 0.0f ? cuda::kGpuSamplerStochastic
                                                      : cuda::kGpuSamplerGreedy;
-            staged.rng_seed = request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
             staged.target_token_id = -1;
             head_ranks_[1].sampler->staged_params() = staged;
-            const bool reseed = request.seed >= 0 && target.seed_pending;
+            const std::uint64_t seed =
+                request.seed >= 0 ? static_cast<std::uint64_t>(request.seed) : 0u;
             for (int rank = 0; rank < 2; ++rank) {
                 auto& sampler = *head_ranks_[static_cast<std::size_t>(rank)].sampler;
-                sampler.upload_params(rank == 0 ? stream : stream1);
-                if (reseed) sampler.reset_rng(rank == 0 ? stream : stream1);
+                cudaStream_t s = rank == 0 ? stream : stream1;
+                // The stream belongs to the request: the mono decode and the batched step
+                // derive the same stream for the same seed at the same step.
+                sampler.stage_draw_stream(0, seed, static_cast<std::uint64_t>(target.sequence_len),
+                                          s);
+                sampler.upload_params(s);
             }
-            if (reseed) target.seed_pending = false;
         };
 
         auto upload_score_params = [&](const ScoreTokenRequest& request) {
@@ -4349,7 +4359,6 @@ private:
             staged.top_k = request.top_k;
             staged.top_p = request.top_p;
             staged.mode = cuda::kGpuSamplerTeacherForcing;
-            staged.rng_seed = 0u;
             staged.target_token_id = request.target_token_id;
             head_ranks_[1].sampler->staged_params() = staged;
             for (int rank = 0; rank < 2; ++rank) {
