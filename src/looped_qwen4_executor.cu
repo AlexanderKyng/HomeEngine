@@ -276,6 +276,48 @@ void LoopedQwen4Executor::copy_row(LoopedSequenceState& dst, int dst_row,
     }
 }
 
+void LoopedQwen4Executor::move_row(LoopedSequenceState& dst, int dst_row,
+                                   LoopedSequenceState& src, int src_row,
+                                   cudaStream_t stream) {
+    // A whole sequence moves or none of it does: a row that landed on the destination for the
+    // prelude and stayed on the source for the core passes is a state set that describes two
+    // sequences at once, and it would decode as if the prompt had been cut in half. The ranges are
+    // therefore moved in order and put back in reverse if one of them refuses.
+    std::vector<std::pair<ILoopRange*, std::pair<int, int>>> moved;
+    auto move = [&](ILoopRange* range, int dst_id, int src_id) {
+        if (dst_id < 0 || src_id < 0) return;
+        range->move_row(dst_id, dst_row, src_id, src_row, stream);
+        moved.push_back({range, {dst_id, src_id}});
+    };
+    try {
+        if (src.prelude_state >= 0 && dst.prelude_state >= 0) {
+            move(prelude_.get(), dst.prelude_state, src.prelude_state);
+        }
+        if (src.coda_state >= 0 && dst.coda_state >= 0) {
+            move(coda_.get(), dst.coda_state, src.coda_state);
+        }
+        const std::size_t passes =
+            std::min(dst.pass_core_states.size(), src.pass_core_states.size());
+        for (std::size_t p = 0; p < passes; ++p) {
+            const std::size_t segments =
+                std::min(dst.pass_core_states[p].size(), src.pass_core_states[p].size());
+            for (std::size_t s = 0; s < segments; ++s) {
+                move(core_segments_[s].get(), dst.pass_core_states[p][s], src.pass_core_states[p][s]);
+            }
+        }
+    } catch (...) {
+        // The reverse move needs the source to be able to address what it gave away, which it can:
+        // a range that refused the forward move left its own state untouched.
+        for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+            try {
+                it->first->move_row(it->second.second, src_row, it->second.first, dst_row, stream);
+            } catch (...) {
+            }
+        }
+        throw;
+    }
+}
+
 void LoopedQwen4Executor::prefetch_decode_rows(LoopedSequenceState& state,
                                               const std::int32_t* token_ids,
                                               int rows,

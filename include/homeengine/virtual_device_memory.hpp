@@ -193,6 +193,7 @@ public:
     [[nodiscard]] void* data() const noexcept { return reinterpret_cast<void*>(base_); }
     [[nodiscard]] void* row_base(int row) const noexcept;
     [[nodiscard]] std::size_t row_mapped_bytes(int row) const noexcept;
+    [[nodiscard]] std::size_t row_mapped_pages(int row) const noexcept;
     [[nodiscard]] std::size_t mapped_bytes() const noexcept;
     [[nodiscard]] bool row_fully_mapped(int row) const noexcept;
 

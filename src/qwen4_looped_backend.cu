@@ -1415,6 +1415,41 @@ public:
         discard_prefetch();
     }
 
+    // The PLE half of an admission move. The conv window is one row of a plain allocation, so it
+    // is copied; the layer ranges behind it hand their QSA pages over. A layer that refuses leaves
+    // the PLE row already copied, which is harmless: the destination row is dropped with the
+    // admission, and the source keeps the only copy that is read.
+    void move_row(int dst_state, int dst_row, int src_state, int src_row,
+                  cudaStream_t stream) override {
+        if (dst_state == src_state && dst_row == src_row) return;
+        if (dst_state < 0 || dst_state >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(dst_state)]) return;
+        if (src_state < 0 || src_state >= static_cast<int>(states_.size()) ||
+            !states_[static_cast<std::size_t>(src_state)]) return;
+        auto& dst = *states_[static_cast<std::size_t>(dst_state)];
+        auto& src = *states_[static_cast<std::size_t>(src_state)];
+        if (dst_row < 0 || dst_row >= dst.rows || src_row < 0 || src_row >= src.rows) return;
+        cuda_check(cudaSetDevice(device_), "ple move_row setDevice");
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(ple_->hc_dim()) * static_cast<std::size_t>(ple_->conv_hist()) *
+            sizeof(std::uint16_t);
+        cuda_check(cudaMemcpyAsync(static_cast<std::uint8_t*>(dst.conv_state.data()) +
+                                       static_cast<std::size_t>(dst_row) * row_bytes,
+                                   static_cast<const std::uint8_t*>(src.conv_state.data()) +
+                                       static_cast<std::size_t>(src_row) * row_bytes,
+                                   row_bytes, cudaMemcpyDeviceToDevice, stream),
+                   "ple move_row conv_state");
+        for (int i = 0; i < 2; ++i) {
+            dst.row_history[static_cast<std::size_t>(dst_row) * 2 + i] =
+                src.row_history[static_cast<std::size_t>(src_row) * 2 + i];
+        }
+        dst.row_initialized[static_cast<std::size_t>(dst_row)] =
+            src.row_initialized[static_cast<std::size_t>(src_row)];
+        layer0_->move_row(dst.s0, dst_row, src.s0, src_row, stream);
+        rest_->move_row(dst.s1, dst_row, src.s1, src_row, stream);
+        discard_prefetch();
+    }
+
     // Trades two rows of the PLE state, conv history and n-gram history included. A scheduler
     // that moves an idle sequence out of the way of a decoding one needs both sides to survive,
     // so this is an exchange and not a copy, and it needs no row of its own.
@@ -2721,7 +2756,11 @@ private:
         // leaves the lane holding a whole prompt, and the next sequence to prefill would build on
         // top of a prefix that belongs to nobody. The lane is dropped before the failure travels.
         try {
-            executor_->copy_row(ms_batch_, slot, ms_prefill_session_->state, 0);
+            // The lane's pages become the row's: the caches are not duplicated, and the row reads
+            // them at the addresses a captured graph already holds. A state that cannot trade
+            // pages -- an eager allocation, a recurrent layer, two geometries whose pages cover
+            // different tokens -- is copied, which is the whole of the previous behaviour.
+            executor_->move_row(ms_batch_, slot, ms_prefill_session_->state, 0);
             executor_->reset_row(ms_prefill_session_->state, 0);
         } catch (...) {
             reset_prefill_lane_locked();

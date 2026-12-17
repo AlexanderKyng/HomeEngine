@@ -140,6 +140,55 @@ void MultiLayerLoopRange::copy_row(int dst_state, int dst_row, int src_state, in
     }
 }
 
+void MultiLayerLoopRange::move_row(int dst_state, int dst_row, int src_state, int src_row,
+                                   cudaStream_t stream) {
+    if (src_state < 0 || src_state >= static_cast<int>(states_.size()) || !states_[src_state] ||
+        dst_state < 0 || dst_state >= static_cast<int>(states_.size()) || !states_[dst_state]) {
+        throw std::runtime_error("looped_qwen4: invalid state id");
+    }
+    auto& src = *states_[static_cast<std::size_t>(src_state)];
+    auto& dst = *states_[static_cast<std::size_t>(dst_state)];
+    if (src_state == dst_state && src_row == dst_row) return;
+    // The layers of one state set are one sequence's caches in ten places. A move that stopped a
+    // layer short would leave the prefix of one prompt in some of them and the prefix of another in
+    // the rest, which decodes without ever failing. So every layer moves or the ones that did are
+    // put back, in reverse, and the call reports the failure.
+    struct Placed {
+        runtime::LayerStateEntry* dst = nullptr;
+        runtime::LayerStateEntry* src = nullptr;
+    };
+    std::vector<Placed> placed;
+    const std::size_t n = std::min(src.per_layer.size(), dst.per_layer.size());
+    try {
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& src_stack = *src.per_layer[i];
+            auto& dst_stack = *dst.per_layer[i];
+            const std::size_t layers = std::min(src_stack.layers.size(), dst_stack.layers.size());
+            for (std::size_t l = 0; l < layers; ++l) {
+                auto& d = dst_stack.layers[l];
+                auto& s = src_stack.layers[l];
+                if (runtime::move_layer_state_row(d, dst_row, s, src_row, stream)) {
+                    placed.push_back({&d, &s});
+                } else {
+                    // A recurrent layer, an eager allocation or two geometries that do not agree:
+                    // the row still has to cross, it just cannot cross as pages.
+                    runtime::copy_layer_state_row(d, dst_row, s, src_row, stream);
+                }
+            }
+        }
+    } catch (...) {
+        for (auto it = placed.rbegin(); it != placed.rend(); ++it) {
+            try {
+                // The reverse of the move is the move with the two rows the other way round, and
+                // it is safe because the source still addresses what it gave away.
+                (void)runtime::move_layer_state_row(*it->src, src_row, *it->dst, dst_row, stream);
+            } catch (...) {
+            }
+        }
+        throw;
+    }
+}
+
 void MultiLayerLoopRange::swap_row(int state_id, int row_a, int row_b, cudaStream_t stream) {
     if (row_a == row_b) return;
     if (state_id < 0 || state_id >= static_cast<int>(states_.size()) || !states_[state_id]) {

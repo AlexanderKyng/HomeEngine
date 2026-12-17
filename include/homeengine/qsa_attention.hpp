@@ -127,6 +127,23 @@ public:
     // number of pages mapped, which is zero on a step that does not cross a page boundary.
     int grow_row(int row, int tokens, cudaStream_t stream);
 
+    // Hands `src_row` of `src` to `dst_row` of this arena by moving the physical chunks of every
+    // resident family instead of copying their bytes. Both arenas must hold the same families in
+    // the same order at the same token stride -- a batch state and the single-row lane built from
+    // the same configuration do -- and the destination row has to be able to address as many pages
+    // as the source holds, which is checked before any of them moves.
+    //
+    // All or nothing: a family that fails mid-way is put back, because a row that answers with one
+    // sequence's cache in three families and another's in the rest is worse than a failed move.
+    // `stream` is waited on first, and a capturing stream is refused.
+    //
+    // Returns the number of pages moved.
+    int transfer_row_from(QsaPagedArena& src, int src_row, int dst_row, cudaStream_t stream);
+
+    // True when both arenas describe the same families at the same token stride, which is what
+    // makes a row of one the same row as a row of the other.
+    [[nodiscard]] bool matches(const QsaPagedArena& src) const noexcept;
+
     // The same, expressed in bytes of a row, clamped to each family's own row. This is what a row
     // move needs: the destination must be able to hold everything the source holds before the copy
     // starts, and the source's extent is a byte count, not a token count.

@@ -19,6 +19,7 @@
 #include "homeengine/json.hpp"
 #include "homeengine/openai_server.hpp"
 #include "homeengine/qsa_k8v8.hpp"
+#include "homeengine/qwen38_flash_next_layer.hpp"
 #include "homeengine/qwen4_looped_backend.hpp"
 
 #include <cuda_runtime.h>
@@ -454,6 +455,13 @@ void print_page_memory(const server::IServingBackend& backend, const char* tag, 
     }
     std::printf("page_memory %s step_denials=%d\n", tag,
                 server::qwen4_multi_sequence_denials(backend));
+    // Whether the rows that were admitted got here by handing their pages over or by copying them.
+    // A run whose page count is zero copied every cache it admitted, which is the arm a move is
+    // compared against.
+    const auto moves = homeengine::runtime::state_row_move_stats();
+    std::printf("page_memory %s state_row_moves=%llu moved_pages=%llu\n", tag,
+                static_cast<unsigned long long>(moves.rows),
+                static_cast<unsigned long long>(moves.pages));
     std::fflush(stdout);
 }
 

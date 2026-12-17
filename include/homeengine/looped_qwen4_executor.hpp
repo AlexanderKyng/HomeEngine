@@ -52,6 +52,13 @@ public:
     // prefilled sequence into a batch slot and to compact slots when one retires.
     virtual void copy_row(int /*dst_state*/, int /*dst_row*/, int /*src_state*/, int /*src_row*/,
                           cudaStream_t /*stream*/) {}
+    // Hands a row from one state to another without moving a byte of the caches when the state can
+    // trade its physical pages. The default is a copy: a range that does not own page-mapped state
+    // has nothing to hand over, and one that does overrides this.
+    virtual void move_row(int dst_state, int dst_row, int src_state, int src_row,
+                          cudaStream_t stream) {
+        copy_row(dst_state, dst_row, src_state, src_row, stream);
+    }
     // Exchanges two rows of one state set. A scheduler that moves an idle sequence out of the
     // way of a decoding one trades two rows that both carry live state, so it needs an exchange
     // rather than a copy -- and an exchange can be done in place, which is what keeps it from
@@ -125,6 +132,8 @@ public:
     // sequence can be placed into or cleared out of a batch slot.
     void copy_row(LoopedSequenceState& dst, int dst_row, const LoopedSequenceState& src,
                   int src_row, cudaStream_t stream);
+    void move_row(LoopedSequenceState& dst, int dst_row, LoopedSequenceState& src, int src_row,
+                  cudaStream_t stream);
     // Trades two rows of one sequence state set across the same ranges.
     void swap_row(LoopedSequenceState& state, int row_a, int row_b, cudaStream_t stream);
     void reset_row(LoopedSequenceState& state, int row, cudaStream_t stream);

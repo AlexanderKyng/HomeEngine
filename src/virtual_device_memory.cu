@@ -492,6 +492,11 @@ std::size_t PageMappedRows::row_mapped_bytes(int row) const noexcept {
     return static_cast<std::size_t>(row_pages_[static_cast<std::size_t>(row)]) * granularity_;
 }
 
+std::size_t PageMappedRows::row_mapped_pages(int row) const noexcept {
+    if (base_ == 0 || row < 0 || row >= rows_) return 0;
+    return row_pages_[static_cast<std::size_t>(row)];
+}
+
 std::size_t PageMappedRows::mapped_bytes() const noexcept {
     std::size_t total_pages = 0;
     for (const auto pages : row_pages_) {

@@ -1,4 +1,6 @@
 #include "homeengine/qwen38_flash_next_layer.hpp"
+
+#include <atomic>
 #include "homeengine/state_row_exchange.hpp"
 #include "homeengine/runtime_profile.hpp"
 #include "homeengine/qsa_k8v8.hpp"
@@ -5717,6 +5719,42 @@ void zero_tensor_row(void* dst, std::size_t row_bytes, int row, cudaStream_t str
     return state.row_mapped_bytes(t, row);
 }
 
+// The host-side description of one row: how long it is, whether every position of it is valid,
+// whether its device cursor has been seeded, and how many pooled indexer blocks it holds. Every
+// path that moves a row between states carries these with it -- a copy and a page move differ in
+// who owns the caches, not in what the destination has to know about the sequence -- so the
+// description is written once here rather than twice.
+void carry_row_bookkeeping(QsaLayerState& d, int dst_row, const QsaLayerState& s, int src_row) {
+    // Capacities may differ (a prefilled sequence is moved out of the single-row prefill lane into
+    // a batch slot), so what has to match is the size of one row.
+    //
+    // The host length has to cross as well, and the two sides do not agree on how they store it: a
+    // batch keeps one entry per row while the single-row lane keeps only `current_seq_len`.
+    // Reading a batch row's length out of an empty mirror would leave it at zero, and the layer
+    // would then plan the step for a sequence with no history while the per-row device cursor
+    // still holds the prefill length.
+    const int src_len = !s.row_seq_len.empty() ? s.row_seq_len[static_cast<std::size_t>(src_row)]
+                                               : s.current_seq_len;
+    if (!d.row_seq_len.empty()) {
+        d.row_seq_len[static_cast<std::size_t>(dst_row)] = src_len;
+        d.current_seq_len = *std::max_element(d.row_seq_len.begin(), d.row_seq_len.end());
+    } else {
+        d.current_seq_len = src_len;
+    }
+    // The row brings its own device cursor and its own pooled indexer blocks, so the destination
+    // must not reseed either of them from a host past length of zero. All three describe one row's
+    // own slab, so they cross row for row. Writing them onto the whole destination state would
+    // describe every resident row with the newcomer's values.
+    if (static_cast<std::size_t>(dst_row) < d.row_all_valid.size()) {
+        const std::size_t src_idx = static_cast<std::size_t>(src_row) < s.row_all_valid.size()
+                                        ? static_cast<std::size_t>(src_row)
+                                        : 0;
+        d.row_all_valid[static_cast<std::size_t>(dst_row)] = s.row_all_valid[src_idx];
+        d.row_cursor_synced[static_cast<std::size_t>(dst_row)] = s.row_cursor_synced[src_idx];
+        d.row_pooled_blocks[static_cast<std::size_t>(dst_row)] = s.row_pooled_blocks[src_idx];
+    }
+}
+
 }  // namespace
 
 void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
@@ -5737,35 +5775,7 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
     }
     auto& d = dst.qsa;
     const auto& s = src.qsa;
-    // Capacities may differ (a prefilled sequence is copied out of the single-row prefill
-    // lane into a batch slot), so what has to match is the size of one row.
-    //
-    // The host length has to cross the copy as well, and the two sides do not agree on how
-    // they store it: a batch keeps one entry per row while the single-row lane keeps only
-    // `current_seq_len`. Reading a batch row's length out of an empty mirror would leave it
-    // at zero, and the layer would then plan the step for a sequence with no history while
-    // the per-row device cursor still holds the prefill length.
-    const int src_len = !s.row_seq_len.empty()
-                            ? s.row_seq_len[static_cast<std::size_t>(src_row)]
-                            : s.current_seq_len;
-    if (!d.row_seq_len.empty()) {
-        d.row_seq_len[static_cast<std::size_t>(dst_row)] = src_len;
-        d.current_seq_len = *std::max_element(d.row_seq_len.begin(), d.row_seq_len.end());
-    } else {
-        d.current_seq_len = src_len;
-    }
-    // The row brings its own device cursor and its own pooled indexer blocks, so the
-    // destination must not reseed either of them from a host past length of zero.
-    // All three describe one row's own slab, so they cross row for row. Writing them onto the
-    // whole destination state would describe every resident row with the newcomer's values.
-    if (static_cast<std::size_t>(dst_row) < d.row_all_valid.size()) {
-        const std::size_t src_idx = static_cast<std::size_t>(src_row) < s.row_all_valid.size()
-                                        ? static_cast<std::size_t>(src_row)
-                                        : 0;
-        d.row_all_valid[static_cast<std::size_t>(dst_row)] = s.row_all_valid[src_idx];
-        d.row_cursor_synced[static_cast<std::size_t>(dst_row)] = s.row_cursor_synced[src_idx];
-        d.row_pooled_blocks[static_cast<std::size_t>(dst_row)] = s.row_pooled_blocks[src_idx];
-    }
+    carry_row_bookkeeping(d, dst_row, s, src_row);
     // The M-RoPE table is absent from this list on purpose. It is a pure function of the
     // position and the RoPE parameters, it is rewritten by the same forward that reads it, and
     // the ten QSA layers of a state set now share one copy, so copying it row for row moved
@@ -5793,6 +5803,105 @@ void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
         copy_tensor_row(targets[i]->data(), sources[i]->data(), row_bytes, dst_row, src_row, stream,
                         "copy qsa state row", extent);
     }
+}
+
+namespace {
+
+// One counter per process, read by the qualification harnesses. The move is a hot path only at
+// admission, so an atomic pair costs nothing that matters and it is what lets a log say whether the
+// pages were handed over or copied without a debugger attached.
+struct MoveCounters {
+    std::atomic<std::uint64_t> rows{0};
+    std::atomic<std::uint64_t> pages{0};
+};
+
+MoveCounters& move_counters() {
+    static MoveCounters counters;
+    return counters;
+}
+
+}  // namespace
+
+StateRowMoveStats state_row_move_stats() noexcept {
+    return StateRowMoveStats{move_counters().rows.load(std::memory_order_relaxed),
+                             move_counters().pages.load(std::memory_order_relaxed)};
+}
+
+bool qsa_state_move_enabled() noexcept {
+    // On by default: the pages a prefilled sequence produced are the pages the batch row reads, and
+    // handing them over is the same state for half the device memory. `0` pins the copy, which is
+    // what a run is compared against.
+    static const bool enabled = [] {
+        const char* value = std::getenv("HOMEENGINE_QSA_STATE_MOVE");
+        return !(value && value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
+bool move_layer_state_row(LayerStateEntry& dst, int dst_row, LayerStateEntry& src, int src_row,
+                          cudaStream_t stream) {
+    if (dst.kind != src.kind) {
+        throw std::invalid_argument("move_layer_state_row: layer kinds differ");
+    }
+    // A GDN layer's state is a convolution window and a recurrence, both the same size for a row of
+    // any length and neither backed by pages, so there is nothing to hand over.
+    if (dst.kind != LayerKind::FullAttention) return false;
+    if (!qsa_state_move_enabled()) return false;
+    auto& d = dst.qsa;
+    auto& s = src.qsa;
+    // A state that qualified for none of its families, or two states built at different geometries,
+    // are not interchangeable row for row. The caller keeps its copy path for both.
+    if (!d.paged.enabled() || !s.paged.enabled()) return false;
+    if (!d.paged.matches(s.paged)) return false;
+    if (dst_row < 0 || dst_row >= d.batch_size || src_row < 0 || src_row >= s.batch_size) {
+        throw std::out_of_range("move_layer_state_row: row out of range");
+    }
+    carry_row_bookkeeping(d, dst_row, s, src_row);
+    // The caches first. The destination row then holds exactly the pages the source held, at the
+    // same token offsets, and nothing in the attention path can tell the difference: its kernels
+    // address `base + row * max_seq * stride + token * stride`, and neither term moved.
+    const int pages = d.paged.transfer_row_from(s.paged, src_row, dst_row, stream);
+    move_counters().rows.fetch_add(1, std::memory_order_relaxed);
+    move_counters().pages.fetch_add(static_cast<std::uint64_t>(pages), std::memory_order_relaxed);
+    // Every family this move did not carry as pages crosses as bytes, which is the copy path's work
+    // minus the families that already arrived. Which ones those are is a property of the declared
+    // window -- the pooled indexer keys are a whole page a row at 32768 tokens and a quarter of one
+    // at 8192 -- so the list is the copy path's own, filtered, rather than a second opinion about
+    // what "small enough to copy" means. A geometry where one side holds a family as pages and the
+    // other does not is a configuration error and not something to paper over.
+    const std::pair<cuda::DeviceTensor*, const cuda::DeviceTensor*> families[] = {
+        {&d.k_cache, &s.k_cache},
+        {&d.v_cache, &s.v_cache},
+        {&d.k8_cache, &s.k8_cache},
+        {&d.k8_scales, &s.k8_scales},
+        {&d.v8_cache, &s.v8_cache},
+        {&d.v8_scales, &s.v8_scales},
+        {&d.k_bf16_prefix, &s.k_bf16_prefix},
+        {&d.v_bf16_prefix, &s.v_bf16_prefix},
+        {&d.indexer_k_cache, &s.indexer_k_cache},
+        {&d.block_keys, &s.block_keys},
+        {&d.valid_mask, &s.valid_mask},
+        {&d.d_past_len, &s.d_past_len},
+    };
+    for (const auto& [target, source] : families) {
+        if (!*target || !*source) continue;
+        const bool destination_paged = d.paged.owns(*target);
+        const bool source_paged = s.paged.owns(*source);
+        if (destination_paged != source_paged) {
+            throw std::invalid_argument(
+                "move_layer_state_row: the two states do not hold the same families as pages");
+        }
+        if (source_paged) continue;
+        const std::size_t row_bytes = row_bytes_of(*source);
+        if (row_bytes != row_bytes_of(*target)) {
+            throw std::invalid_argument("move_layer_state_row: row size mismatch");
+        }
+        const std::size_t extent = row_extent(s, *source, src_row);
+        if (extent == 0) continue;
+        copy_tensor_row(target->data(), source->data(), row_bytes, dst_row, src_row, stream,
+                        "copy qsa eager state row", extent);
+    }
+    return true;
 }
 
 // Trades two rows of one state. Every tensor a row owns is exchanged, and the host bookkeeping

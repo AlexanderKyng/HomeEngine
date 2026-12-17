@@ -489,6 +489,30 @@ struct MultiLayerState {
 // compaction both go through these instead of re-running the sequence.
 void copy_layer_state_row(LayerStateEntry& dst, int dst_row,
                           const LayerStateEntry& src, int src_row, cudaStream_t stream);
+// Hands `src`'s row to `dst` by moving the physical pages of every page-mapped cache instead of
+// copying their bytes: admission of a prefilled sequence hands the single-row lane's pages to the
+// batch row, so the caches are never duplicated and the destination's addresses never change.
+//
+// The families that are not page-mapped are copied, and the host bookkeeping that describes a row
+// crosses either way. Returns false when the two states cannot trade pages -- a recurrent layer, an
+// eager allocation on either side, or two geometries whose pages do not cover the same tokens -- in
+// which case nothing has changed and the caller has to copy.
+bool move_layer_state_row(LayerStateEntry& dst, int dst_row, LayerStateEntry& src, int src_row,
+                          cudaStream_t stream);
+
+// Whether a row move between states hands the pages over instead of copying them. On by default;
+// `0` pins the copy so a run can be compared against the previous behaviour.
+bool qsa_state_move_enabled() noexcept;
+
+// What the move has done since the process started. Admission's accounting: a row that moved
+// allocated nothing for its caches, and a run whose `rows` is zero copied every one of them, which
+// is the previous behaviour and the arm a comparison is made against.
+struct StateRowMoveStats {
+    std::uint64_t rows = 0;
+    std::uint64_t pages = 0;
+};
+[[nodiscard]] StateRowMoveStats state_row_move_stats() noexcept;
+
 // Exchanges two rows of one layer state in place. Both rows are live -- a scheduler that moves
 // an idle sequence out of the way of a decoding one trades two sequences that both have state to
 // keep -- so the move needs somewhere to hold one side. It holds it in registers, which is why

@@ -62,6 +62,10 @@ public:
     void advance_replayed_state(int state_id, int delta, int rows) override;
     void copy_row(int dst_state, int dst_row, int src_state, int src_row,
                   cudaStream_t stream) override;
+    // Admission of a prefilled sequence: the lane's pages become the batch row's, layer by layer,
+    // and a layer that cannot trade pages is copied. Nothing has moved if the call throws.
+    void move_row(int dst_state, int dst_row, int src_state, int src_row,
+                  cudaStream_t stream) override;
     void swap_row(int state_id, int row_a, int row_b, cudaStream_t stream) override;
     void reset_row(int state_id, int row, cudaStream_t stream) override;
     void grow_for_step(int state_id, int tokens_per_row, int rows, cudaStream_t stream) override;

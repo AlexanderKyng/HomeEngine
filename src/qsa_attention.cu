@@ -2131,8 +2131,68 @@ int QsaPagedArena::grow_row(int row, int tokens, cudaStream_t stream) {
     return mapped;
 }
 
-int QsaPagedArena::row_mapped_tokens(int row) const noexcept {
-    int tokens = INT_MAX;
+bool QsaPagedArena::matches(const QsaPagedArena& src) const noexcept {
+    if (entries_.size() != src.entries_.size()) return false;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const auto& mine = entries_[i];
+        const auto& theirs = src.entries_[i];
+        // A page of one row has to cover the tokens a page of the other covers, or the chunks can
+        // be moved but the row would mean something else afterwards. That is the token stride and
+        // the block a family is written in; the declared window only decides how many pages a row
+        // can address, which the move checks against the extent it is actually moving.
+        if (mine.bytes_per_token != theirs.bytes_per_token) return false;
+        if (mine.unit_tokens != theirs.unit_tokens) return false;
+        if (mine.pages.device() != theirs.pages.device()) return false;
+    }
+    return true;
+}
+
+int QsaPagedArena::transfer_row_from(QsaPagedArena& src, int src_row, int dst_row,
+                                     cudaStream_t stream) {
+    if (!matches(src)) {
+        throw std::invalid_argument(
+            "QsaPagedArena::transfer_row_from: the two arenas do not hold the same families");
+    }
+    // Plan before anything moves. A page move cannot fail once the destination is known to address
+    // the source's extent, so the families that can be refused are refused here, with both rows
+    // still exactly as they were.
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const std::size_t pages = src.entries_[i].pages.row_mapped_pages(src_row);
+        if (pages == 0) continue;
+        if (pages > entries_[i].pages.pages_per_row()) {
+            throw std::invalid_argument(
+                "QsaPagedArena::transfer_row_from: family " + std::to_string(i) + " holds " +
+                std::to_string(pages) + " pages and the destination row addresses " +
+                std::to_string(entries_[i].pages.pages_per_row()));
+        }
+    }
+    int moved = 0;
+    std::size_t done = 0;
+    try {
+        for (; done < entries_.size(); ++done) {
+            moved += entries_[done].pages.transfer_row_from(src.entries_[done].pages, src_row,
+                                                            dst_row, stream);
+        }
+    } catch (...) {
+        // The families before the one that failed have to come back, in reverse order, or the row
+        // they landed on answers with two sequences' caches at once. This is the only path where
+        // the source is not what it was when the call started, so it is also the only one that has
+        // to move anything twice.
+        for (std::size_t undo = done; undo-- > 0;) {
+            try {
+                src.entries_[undo].pages.transfer_row_from(entries_[undo].pages, dst_row, src_row,
+                                                           stream);
+            } catch (...) {
+                // Nothing better is available: the move is already failing and a row that cannot
+                // be put back must not hide the reason it could not be moved.
+            }
+        }
+        throw;
+    }
+    return moved;
+}
+
+int QsaPagedArena::row_mapped_tokens(int row) const noexcept {    int tokens = INT_MAX;
     for (const auto& entry : entries_) {
         const auto bytes = entry.pages.row_mapped_bytes(row);
         tokens = std::min(tokens, static_cast<int>(bytes / entry.bytes_per_token));

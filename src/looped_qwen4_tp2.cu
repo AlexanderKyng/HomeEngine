@@ -683,6 +683,41 @@ void LoopedQwen4Tp2Executor::copy_row(State& dst, int dst_row, const State& src,
     cudaSetDevice(impl.devices[0]);
 }
 
+void LoopedQwen4Tp2Executor::move_row(State& dst, int dst_row, State& src, int src_row) {
+    Impl& impl = *impl_;
+    int moved = 0;
+    try {
+        for (; moved < 2; ++moved) {
+            cudaSetDevice(impl.devices[static_cast<std::size_t>(moved)]);
+            cudaStream_t s = impl.streams[static_cast<std::size_t>(moved)];
+            impl.exec[static_cast<std::size_t>(moved)]->move_row(dst.rank[static_cast<std::size_t>(moved)],
+                                                                 dst_row,
+                                                                 src.rank[static_cast<std::size_t>(moved)],
+                                                                 src_row, s);
+            cuda_check(cudaStreamSynchronize(s), "move_row drain");
+        }
+    } catch (...) {
+        // The ranks are two halves of one state set, so a rank that moved and a rank that did not
+        // is a sequence whose attention and whose MLP disagree about its own history. The rank that
+        // moved is put back before the failure travels.
+        for (int undo = moved; undo-- > 0;) {
+            try {
+                cudaSetDevice(impl.devices[static_cast<std::size_t>(undo)]);
+                cudaStream_t s = impl.streams[static_cast<std::size_t>(undo)];
+                impl.exec[static_cast<std::size_t>(undo)]->move_row(src.rank[static_cast<std::size_t>(undo)],
+                                                                   src_row,
+                                                                   dst.rank[static_cast<std::size_t>(undo)],
+                                                                   dst_row, s);
+                cudaStreamSynchronize(s);
+            } catch (...) {
+            }
+        }
+        cudaSetDevice(impl.devices[0]);
+        throw;
+    }
+    cudaSetDevice(impl.devices[0]);
+}
+
 void LoopedQwen4Tp2Executor::grow_for_step(State& state, int tokens_per_row, int rows) {
     if (tokens_per_row <= 0 || rows <= 0) return;
     Impl& impl = *impl_;
