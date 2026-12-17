@@ -16,12 +16,13 @@ struct GpuSamplerParams {
     float top_p;             // >= 1 disables nucleus truncation
     std::uint64_t rng_seed;  // counter-based draw stream
     std::uint32_t mode;      // GpuSamplerMode
-    std::uint32_t reserved;
+    std::int32_t target_token_id;  // global token id to score in kGpuSamplerTeacherForcing
 };
 
 enum GpuSamplerMode : std::uint32_t {
     kGpuSamplerGreedy = 0,
     kGpuSamplerStochastic = 1,
+    kGpuSamplerTeacherForcing = 2,
 };
 
 // (score, token id) pair ordered by larger score then lower id. That total order
@@ -58,6 +59,12 @@ struct GpuReadoutSampleInfo {
     float drawn_logit;
     GpuReadoutRowStats stats;
     std::int32_t drawn_id;
+    // Teacher-forcing fields (populated when params.mode == kGpuSamplerTeacherForcing):
+    // untempered (T = 1.0) log-sum-exp terms, raw logit of target_token_id, and whether
+    // target_token_id falls in this rank's [vocab_offset, vocab_offset + vocab_size).
+    GpuReadoutRowStats raw_stats;
+    float target_logit;
+    std::int32_t target_found;
 };
 
 // Construction knobs. `row_stats` turns on the exact-log-probability epilogue, which
@@ -162,6 +169,7 @@ private:
     // Per-block reductions of the combined profile. Their element types are an
     // implementation detail of the kernels, so they stay opaque here.
     void* block_stats_ = nullptr;
+    void* block_raw_stats_ = nullptr;
     void* block_best_ = nullptr;
     std::uint64_t* rng_counter_ = nullptr;
 };

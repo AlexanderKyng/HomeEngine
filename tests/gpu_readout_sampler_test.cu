@@ -29,8 +29,11 @@ using homeengine::cuda::GpuReadoutCandidate;
 using homeengine::cuda::GpuReadoutDType;
 using homeengine::cuda::GpuSampler;
 using homeengine::cuda::GpuSamplerParams;
+using homeengine::cuda::GpuSamplerConfig;
 using homeengine::cuda::kGpuSamplerGreedy;
 using homeengine::cuda::kGpuSamplerStochastic;
+using homeengine::cuda::kGpuSamplerTeacherForcing;
+using homeengine::cuda::merge_row_stats;
 
 int g_failures = 0;
 
@@ -715,6 +718,287 @@ void test_combined_graph_replay() {
     cudaStreamDestroy(stream);
 }
 
+void fp64_reference_logprobs(const std::vector<float>& logits,
+                             std::int32_t target,
+                             float temperature,
+                             int top_k,
+                             double& out_raw_logprob,
+                             double& out_proc_logprob,
+                             bool& out_in_support) {
+    double max_raw = -1e300;
+    for (float v : logits) max_raw = std::max(max_raw, static_cast<double>(v));
+    double sum_raw = 0.0;
+    for (float v : logits) sum_raw += std::exp(static_cast<double>(v) - max_raw);
+    const double raw_lse = max_raw + std::log(sum_raw);
+    out_raw_logprob = static_cast<double>(logits[static_cast<std::size_t>(target)]) - raw_lse;
+
+    if (temperature <= 0.0f) {
+        const std::int32_t best = reference_argmax(logits, 0);
+        out_in_support = (target == best);
+        out_proc_logprob = out_in_support ? 0.0 : -std::numeric_limits<double>::infinity();
+        return;
+    }
+
+    if (top_k > 0 && top_k < static_cast<int>(logits.size())) {
+        std::vector<GpuReadoutCandidate> cands(logits.size());
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            cands[i] = GpuReadoutCandidate{logits[i], static_cast<std::int32_t>(i)};
+        }
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const GpuReadoutCandidate& a, const GpuReadoutCandidate& b) {
+                             if (a.value != b.value) return a.value > b.value;
+                             return a.token_id < b.token_id;
+                         });
+        out_in_support = false;
+        const double inv_t = 1.0 / static_cast<double>(temperature);
+        const double peak = static_cast<double>(cands[0].value) * inv_t;
+        double sum = 0.0;
+        for (int i = 0; i < top_k; ++i) {
+            if (cands[static_cast<std::size_t>(i)].token_id == target) out_in_support = true;
+            sum += std::exp(static_cast<double>(cands[static_cast<std::size_t>(i)].value) * inv_t - peak);
+        }
+        const double lse = peak + std::log(sum);
+        out_proc_logprob = out_in_support
+                               ? static_cast<double>(logits[static_cast<std::size_t>(target)]) * inv_t - lse
+                               : -std::numeric_limits<double>::infinity();
+        return;
+    }
+
+    out_in_support = true;
+    const double inv_t = 1.0 / static_cast<double>(temperature);
+    double max_t = -1e300;
+    for (float v : logits) max_t = std::max(max_t, static_cast<double>(v) * inv_t);
+    double sum_t = 0.0;
+    for (float v : logits) sum_t += std::exp(static_cast<double>(v) * inv_t - max_t);
+    const double lse_t = max_t + std::log(sum_t);
+    out_proc_logprob = static_cast<double>(logits[static_cast<std::size_t>(target)]) * inv_t - lse_t;
+}
+
+void test_teacher_forcing_single_and_sharded() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream tf");
+
+    for (int vocab : {1, 31, 1024, 248320}) {
+        for (auto dtype : {GpuReadoutDType::Bf16, GpuReadoutDType::F32}) {
+            auto host = make_logits(vocab, 0x31u + static_cast<std::uint32_t>(vocab), 4.0f);
+            if (dtype == GpuReadoutDType::Bf16) host = round_through_bf16(host);
+            DeviceRow row(host, dtype);
+            GpuSampler sampler(0, vocab, 0, GpuSamplerConfig{8, true, 1});
+
+            const std::int32_t argmax_id = reference_argmax(host, 0);
+            const std::int32_t tail_id = vocab - 1;
+            const std::int32_t mid_id = vocab / 2;
+            for (std::int32_t target : {std::int32_t{0}, argmax_id, mid_id, tail_id}) {
+                for (float temp : {0.0f, 0.8f, 1.0f, 1.5f}) {
+                    sampler.staged_params().mode = kGpuSamplerTeacherForcing;
+                    sampler.staged_params().temperature = temp;
+                    sampler.staged_params().top_k = 0;
+                    sampler.staged_params().top_p = 1.0f;
+                    sampler.staged_params().target_token_id = target;
+                    sampler.upload_params(stream);
+                    sampler.sample(row.ptr, dtype, nullptr, stream);
+                    cuda_check(cudaStreamSynchronize(stream), "sync tf single");
+
+                    const auto& info = sampler.host_sample_info();
+                    check(info.target_found == 1, "single-shard target found");
+                    const double raw_lse = static_cast<double>(info.raw_stats.max_score) +
+                                           std::log(static_cast<double>(info.raw_stats.sum_exp));
+                    const double got_raw = static_cast<double>(info.target_logit) - raw_lse;
+                    double ref_raw = 0.0, ref_proc = 0.0;
+                    bool ref_in = false;
+                    fp64_reference_logprobs(host, target, temp, 0, ref_raw, ref_proc, ref_in);
+                    check(std::fabs(got_raw - ref_raw) < 2e-5,
+                          "tf raw logprob matches fp64 (vocab=" + std::to_string(vocab) + ")");
+                    if (temp > 0.0f) {
+                        const double proc_lse = static_cast<double>(info.stats.max_score) +
+                                                std::log(static_cast<double>(info.stats.sum_exp));
+                        const double got_proc =
+                            static_cast<double>(info.target_logit) * (1.0 / temp) - proc_lse;
+                        check(std::fabs(got_proc - ref_proc) < 2e-5,
+                              "tf proc logprob matches fp64 (vocab=" + std::to_string(vocab) + ")");
+                    } else {
+                        check(info.drawn_id == argmax_id, "tf greedy drawn_id matches argmax");
+                    }
+                }
+            }
+        }
+    }
+
+    // Two-shard TP2 split (vocab = 248320 = 124160 + 124160) with adversarial ranges.
+    const int vocab = 248320;
+    const int half = vocab / 2;
+    struct AdvCase {
+        const char* name;
+        std::vector<float> logits;
+    };
+    std::vector<AdvCase> cases;
+    {
+        auto v = make_logits(vocab, 0x99u, 6.0f);
+        cases.push_back({"normal", round_through_bf16(v)});
+    }
+    {
+        std::vector<float> v(vocab, -500.0f);
+        for (int i = 0; i < vocab; ++i) v[static_cast<std::size_t>(i)] = -1000.0f + 0.003f * (i % 1000);
+        v[vocab - 1] = -100.0f;  // maximum at last position
+        cases.push_back({"large-negative-max-last", round_through_bf16(v)});
+    }
+    {
+        std::vector<float> v(vocab, 500.0f);
+        for (int i = 0; i < vocab; ++i) v[static_cast<std::size_t>(i)] = 100.0f + 0.5f * (i % 1800);
+        cases.push_back({"large-positive", round_through_bf16(v)});
+    }
+    {
+        cases.push_back({"all-equal", std::vector<float>(vocab, 1.25f)});
+    }
+
+    for (const auto& c : cases) {
+        std::vector<float> left(c.logits.begin(), c.logits.begin() + half);
+        std::vector<float> right(c.logits.begin() + half, c.logits.end());
+        DeviceRow dev0(left, GpuReadoutDType::Bf16);
+        DeviceRow dev1(right, GpuReadoutDType::Bf16);
+        GpuSampler s0(0, half, 0, GpuSamplerConfig{8, true, 1});
+        GpuSampler s1(0, vocab - half, half, GpuSamplerConfig{8, true, 1});
+
+        for (std::int32_t target : {0, half - 1, half, vocab - 1}) {
+            for (float temp : {0.0f, 0.8f, 1.0f}) {
+                for (GpuSampler* s : {&s0, &s1}) {
+                    s->staged_params().mode = kGpuSamplerTeacherForcing;
+                    s->staged_params().temperature = temp;
+                    s->staged_params().top_k = 0;
+                    s->staged_params().top_p = 1.0f;
+                    s->staged_params().target_token_id = target;
+                    s->upload_params(stream);
+                }
+                s0.sample(dev0.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+                s1.sample(dev1.ptr, GpuReadoutDType::Bf16, nullptr, stream);
+                cuda_check(cudaStreamSynchronize(stream), "sync 2-shard tf");
+
+                const auto& i0 = s0.host_sample_info();
+                const auto& i1 = s1.host_sample_info();
+                check((i0.target_found ^ i1.target_found) == 1,
+                      std::string("2-shard exclusive target_found (") + c.name + ")");
+                const float tlogit = i0.target_found ? i0.target_logit : i1.target_logit;
+                const auto raw_merged = merge_row_stats(&i0.raw_stats, &i1.raw_stats);
+                const double got_raw = static_cast<double>(tlogit) -
+                                       (static_cast<double>(raw_merged.max_score) +
+                                        std::log(static_cast<double>(raw_merged.sum_exp)));
+                double ref_raw = 0.0, ref_proc = 0.0;
+                bool ref_in = false;
+                fp64_reference_logprobs(c.logits, target, temp, 0, ref_raw, ref_proc, ref_in);
+                check(std::fabs(got_raw - ref_raw) < 5e-5,
+                      std::string("2-shard raw logprob (") + c.name + ")");
+                if (temp > 0.0f) {
+                    const auto proc_merged = merge_row_stats(&i0.stats, &i1.stats);
+                    const double got_proc =
+                        static_cast<double>(tlogit) * (1.0 / temp) -
+                        (static_cast<double>(proc_merged.max_score) +
+                         std::log(static_cast<double>(proc_merged.sum_exp)));
+                    check(std::fabs(got_proc - ref_proc) < 5e-5,
+                          std::string("2-shard proc logprob (") + c.name + ")");
+                }
+            }
+        }
+    }
+    cudaStreamDestroy(stream);
+}
+
+void test_teacher_forcing_multirow_and_graph() {
+    cudaStream_t stream = nullptr;
+    cuda_check(cudaStreamCreate(&stream), "create stream tf multi");
+    const int vocab = 124160;
+    const int rows = 4;
+    std::vector<std::vector<float>> host_rows(rows);
+    std::vector<__nv_bfloat16> packed(static_cast<std::size_t>(rows) * vocab);
+    for (int r = 0; r < rows; ++r) {
+        host_rows[r] = round_through_bf16(make_logits(vocab, 0xA0u + static_cast<std::uint32_t>(r), 5.0f));
+        for (int i = 0; i < vocab; ++i) {
+            packed[static_cast<std::size_t>(r) * vocab + i] = __float2bfloat16(host_rows[r][i]);
+        }
+    }
+    void* dev_logits = nullptr;
+    cuda_check(cudaMalloc(&dev_logits, packed.size() * sizeof(__nv_bfloat16)), "alloc multi logits");
+    cuda_check(cudaMemcpy(dev_logits, packed.data(), packed.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyHostToDevice),
+               "upload multi logits");
+
+    GpuSampler sampler(0, vocab, 0, GpuSamplerConfig{8, true, rows});
+    const std::size_t row_stride = static_cast<std::size_t>(vocab) * sizeof(__nv_bfloat16);
+
+    // Capture a single graph in generation mode (mixed stochastic & greedy).
+    sampler.staged_params(0) = GpuSamplerParams{0.8f, 0, 1.0f, 111ull, kGpuSamplerStochastic, -1};
+    sampler.staged_params(1) = GpuSamplerParams{0.8f, 0, 1.0f, 222ull, kGpuSamplerStochastic, -1};
+    sampler.staged_params(2) = GpuSamplerParams{0.0f, 0, 1.0f, 0ull, kGpuSamplerGreedy, -1};
+    sampler.staged_params(3) = GpuSamplerParams{0.8f, 0, 1.0f, 444ull, kGpuSamplerStochastic, -1};
+    sampler.upload_params(stream);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin multi tf cap");
+    sampler.sample_rows(dev_logits, rows, row_stride, GpuReadoutDType::Bf16, nullptr, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "end multi tf cap");
+    cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "inst multi tf cap");
+
+    // Replay 1: generation
+    cuda_check(cudaGraphLaunch(exec, stream), "replay gen");
+    cuda_check(cudaStreamSynchronize(stream), "sync gen");
+    const std::int32_t gen_r0_step1 = sampler.host_sample_info(0).drawn_id;
+
+    // Replay 2: switch rows 1 and 3 to TeacherForcing WITHOUT recapturing the graph!
+    sampler.staged_params(0) = GpuSamplerParams{0.8f, 0, 1.0f, 111ull, kGpuSamplerStochastic, -1};
+    sampler.staged_params(1) = GpuSamplerParams{0.8f, 0, 1.0f, 0ull, kGpuSamplerTeacherForcing, 1234};
+    sampler.staged_params(2) = GpuSamplerParams{0.0f, 0, 1.0f, 0ull, kGpuSamplerGreedy, -1};
+    sampler.staged_params(3) = GpuSamplerParams{0.0f, 0, 1.0f, 0ull, kGpuSamplerTeacherForcing, 5678};
+    sampler.upload_params(stream);
+    cuda_check(cudaGraphLaunch(exec, stream), "replay mixed tf");
+    cuda_check(cudaStreamSynchronize(stream), "sync mixed tf");
+
+    const auto tf1 = sampler.host_sample_info(1);
+    const auto tf3 = sampler.host_sample_info(3);
+    check(tf1.target_found == 1 && tf1.target_logit == host_rows[1][1234],
+          "graph-replayed mixed row 1 target_logit exact");
+    check(tf3.target_found == 1 && tf3.target_logit == host_rows[3][5678],
+          "graph-replayed mixed row 3 target_logit exact");
+    double r1_raw = 0.0, r1_proc = 0.0;
+    bool r1_in = false;
+    fp64_reference_logprobs(host_rows[1], 1234, 0.8f, 0, r1_raw, r1_proc, r1_in);
+    const double got_r1_raw = static_cast<double>(tf1.target_logit) -
+                              (static_cast<double>(tf1.raw_stats.max_score) +
+                               std::log(static_cast<double>(tf1.raw_stats.sum_exp)));
+    const double got_r1_proc = static_cast<double>(tf1.target_logit) / 0.8 -
+                               (static_cast<double>(tf1.stats.max_score) +
+                                std::log(static_cast<double>(tf1.stats.sum_exp)));
+    check(std::fabs(got_r1_raw - r1_raw) < 2e-5 && std::fabs(got_r1_proc - r1_proc) < 2e-5,
+          "graph-replayed mixed row 1 raw & proc logprobs match fp64");
+    check(sampler.host_sample_info(2).drawn_id == reference_argmax(host_rows[2], 0),
+          "graph-replayed mixed row 2 greedy unaffected");
+    check(gen_r0_step1 != -1, "row 0 generated valid id");
+
+    // Verify rng_counter on row 1 did NOT advance during TeacherForcing:
+    // reset_rng + 1 TF launch + 1 Stochastic launch must produce the same draw as reset_rng + 1 Stochastic launch.
+    sampler.reset_rng(stream);
+    sampler.staged_params(1) = GpuSamplerParams{0.8f, 0, 1.0f, 777ull, kGpuSamplerStochastic, -1};
+    sampler.upload_params(stream);
+    cuda_check(cudaGraphLaunch(exec, stream), "rng baseline");
+    cuda_check(cudaStreamSynchronize(stream), "sync rng baseline");
+    const std::int32_t expected_first_draw = sampler.host_sample_info(1).drawn_id;
+
+    sampler.reset_rng(stream);
+    sampler.staged_params(1) = GpuSamplerParams{0.8f, 0, 1.0f, 777ull, kGpuSamplerTeacherForcing, 1234};
+    sampler.upload_params(stream);
+    cuda_check(cudaGraphLaunch(exec, stream), "tf before stochastic");
+    sampler.staged_params(1) = GpuSamplerParams{0.8f, 0, 1.0f, 777ull, kGpuSamplerStochastic, -1};
+    sampler.upload_params(stream);
+    cuda_check(cudaGraphLaunch(exec, stream), "rng after tf");
+    cuda_check(cudaStreamSynchronize(stream), "sync rng after tf");
+    check(sampler.host_sample_info(1).drawn_id == expected_first_draw,
+          "teacher forcing leaves rng_counter untouched");
+
+    cudaGraphDestroy(graph);
+    cudaGraphExecDestroy(exec);
+    cudaFree(dev_logits);
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +1022,8 @@ int main() {
     test_combined_draw_distribution();
     test_shard_stats_merge();
     test_combined_graph_replay();
+    test_teacher_forcing_single_and_sharded();
+    test_teacher_forcing_multirow_and_graph();
 
     if (g_failures == 0) {
         std::printf("GPU_READOUT_SAMPLER_TEST_STATUS: PASS\n");
