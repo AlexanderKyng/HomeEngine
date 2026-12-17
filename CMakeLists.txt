@@ -149,6 +149,13 @@ target_include_directories(qwen4_multiseq_check PRIVATE include)
 target_link_libraries(qwen4_multiseq_check PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas)
 set_target_properties(qwen4_multiseq_check PROPERTIES CUDA_ARCHITECTURES 86)
 
+add_executable(qwen4_teacher_forcing_qual
+    benchmarks/qwen4_teacher_forcing_qual.cu
+)
+target_include_directories(qwen4_teacher_forcing_qual PRIVATE include)
+target_link_libraries(qwen4_teacher_forcing_qual PRIVATE homeengine_runtime CUDA::cudart CUDA::cublas pthread)
+set_target_properties(qwen4_teacher_forcing_qual PROPERTIES CUDA_ARCHITECTURES 86)
+
 add_executable(qwen4_context_pressure
     benchmarks/qwen4_context_pressure.cu
 )
