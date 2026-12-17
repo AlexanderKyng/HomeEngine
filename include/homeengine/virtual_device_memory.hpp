@@ -153,6 +153,24 @@ public:
     // loses the device mid-batch can drop the step and keep the state it already had.
     int grow_row(int row, std::size_t bytes, cudaStream_t stream = nullptr);
 
+    // Hands the pages of `src_row` to `dst_row`: every chunk is unmapped from the source's
+    // address and mapped at the destination's, so the bytes never move and only their owner row
+    // changes. A row of a reservation is `row_bytes` of address space for the whole life of the
+    // reservation, so this is a transfer of physical pages and not of virtual ones -- every
+    // address a kernel or a captured graph already computes still means the same row.
+    //
+    // What the destination already holds is unmapped but kept aside until the move has completed,
+    // so a failure puts both rows back exactly as they were rather than leaving one of them
+    // emptied. A destination that cannot address as many pages as the source holds is refused
+    // before the first page moves.
+    //
+    // A page move is a host-side driver call, so like an unmap it cannot be ordered behind stream
+    // work: `stream` is waited on first, and a capturing stream is refused.
+    //
+    // Returns the number of pages moved, which is zero when the source row holds none.
+    int transfer_row_from(PageMappedRows& src, int src_row, int dst_row,
+                          cudaStream_t stream = nullptr);
+
     // Unmaps `row` and returns its pages to the pool. The row then reads as mapped over [0, 0)
     // bytes, which is what a row with no history should look like.
     //

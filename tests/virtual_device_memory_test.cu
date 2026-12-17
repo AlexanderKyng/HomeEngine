@@ -225,6 +225,131 @@ int main() {
                "the pool kept the address space of a reservation that is gone");
     }
 
+    // Adopting a row zero-copy: the destination keeps the address it always had, the source keeps
+    // its own, and not one chunk is created, reused or released -- only which row owns each page
+    // changes. That is the whole claim, so it is read from the pool's counters rather than from the
+    // bytes: the bytes would survive a copy too.
+    {
+        auto& pool = DevicePagePool::for_device(device);
+        const std::size_t wide_row = 2 * granularity;
+        auto src = PageMappedRows::reserve(device, 3, wide_row);
+        auto dst = PageMappedRows::reserve(device, 3, wide_row);
+
+        src.grow_row(1, wide_row);
+        std::vector<unsigned char> pattern(wide_row, 0);
+        for (std::size_t i = 0; i < pattern.size(); i += 4096) {
+            pattern[i] = static_cast<unsigned char>(((i >> 12) * 37u + 11u) & 0xffu);
+        }
+        cudaMemcpy(src.row_base(1), pattern.data(), pattern.size(), cudaMemcpyHostToDevice);
+
+        const void* src_address = src.row_base(1);
+        const void* dst_address = dst.row_base(2);
+        const std::size_t mapped_before = src.mapped_bytes() + dst.mapped_bytes();
+        const auto before = pool.stats();
+
+        const int pages = dst.transfer_row_from(src, 1, 2, nullptr);
+        const auto after = pool.stats();
+        expect(pages == 2, "the move did not report the pages it moved");
+        expect(src.row_mapped_bytes(1) == 0, "the source row still claims the pages it gave away");
+        expect(dst.row_mapped_bytes(2) == wide_row, "the destination row did not receive the pages");
+        expect(src.row_base(1) == src_address && dst.row_base(2) == dst_address,
+               "the move changed a row address, which would invalidate a captured graph");
+        expect(after.chunks_created == before.chunks_created,
+               "the move asked the driver for a chunk");
+        expect(after.chunks_reused == before.chunks_reused, "the move served a chunk from the pool");
+        expect(after.pages_mapped == before.pages_mapped, "the move counted a mapping");
+        expect(after.mapped_bytes == before.mapped_bytes, "the move changed the device footprint");
+        expect(src.mapped_bytes() + dst.mapped_bytes() == mapped_before,
+               "the move changed the mapped total of the two reservations");
+
+        std::vector<unsigned char> back(wide_row, 0);
+        cudaMemcpy(back.data(), dst.row_base(2), wide_row, cudaMemcpyDeviceToHost);
+        expect(std::memcmp(back.data(), pattern.data(), wide_row) == 0,
+               "a moved page did not arrive intact");
+        std::printf("zero-copy move: %d pages, created %llu -> %llu, footprint %zu -> %zu bytes\n",
+                    pages, static_cast<unsigned long long>(before.chunks_created),
+                    static_cast<unsigned long long>(after.chunks_created), before.mapped_bytes,
+                    after.mapped_bytes);
+
+        // The reverse move is what a failed admission runs, so it has to leave the source with
+        // exactly the pages and bytes it started with.
+        const int returned = src.transfer_row_from(dst, 2, 1, nullptr);
+        expect(returned == pages, "the reverse move did not report the pages it moved back");
+        expect(src.row_mapped_bytes(1) == wide_row, "the reverse move did not restore the source row");
+        expect(dst.row_mapped_bytes(2) == 0, "the reverse move left the destination row mapped");
+        cudaMemcpy(back.data(), src.row_base(1), wide_row, cudaMemcpyDeviceToHost);
+        expect(std::memcmp(back.data(), pattern.data(), wide_row) == 0,
+               "the reverse move did not restore the source bytes");
+        expect(pool.stats().mapped_bytes == before.mapped_bytes,
+               "the round trip changed the device footprint");
+    }
+
+    // A destination that already holds pages keeps them aside until the move has completed, and a
+    // destination that cannot address what the source holds is refused before anything moves.
+    {
+        auto& pool = DevicePagePool::for_device(device);
+        auto narrow = PageMappedRows::reserve(device, 2, granularity);
+        auto wide = PageMappedRows::reserve(device, 2, 3 * granularity);
+        wide.grow_row(0, 3 * granularity);
+
+        const auto before = pool.stats();
+        bool refused = false;
+        try {
+            narrow.transfer_row_from(wide, 0, 0, nullptr);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a destination too small for the source was not refused");
+        expect(wide.row_mapped_bytes(0) == 3 * granularity, "a refused move emptied the source row");
+        expect(narrow.row_mapped_bytes(0) == 0, "a refused move mapped the destination row");
+        expect(pool.stats().mapped_bytes == before.mapped_bytes,
+               "a refused move changed the device footprint");
+
+        // The occupant's chunks go back to the pool, and the row then holds the source's pages.
+        narrow.grow_row(0, granularity);
+        const unsigned char occupant = 0x5a;
+        cudaMemcpy(narrow.row_base(0), &occupant, 1, cudaMemcpyHostToDevice);
+        auto slim = PageMappedRows::reserve(device, 2, granularity);
+        slim.grow_row(1, granularity);
+        const std::size_t idle_before = pool.stats().idle_chunks;
+        const int moved = narrow.transfer_row_from(slim, 1, 0, nullptr);
+        expect(moved == 1, "the move onto an occupied row did not report a page");
+        expect(pool.stats().idle_chunks == idle_before + 1,
+               "the occupant's chunk did not go back to the pool");
+        expect(narrow.row_mapped_bytes(0) == granularity, "the destination row did not take the pages");
+        expect(read_byte(narrow.row_base(0)) == 0x00,
+               "the destination row still shows the occupant's bytes after the move");
+
+    }
+
+    // A page move cannot be recorded into a graph: the driver calls are host-side, so a capture is
+    // refused rather than replayed against a mapping the replay does not perform.
+    {
+        auto held = PageMappedRows::reserve(device, 2, granularity);
+        auto free_row = PageMappedRows::reserve(device, 2, granularity);
+        held.grow_row(0, granularity);
+        cudaStream_t stream = nullptr;
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            fail("cudaStreamCreate for the capture case");
+        } else {
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            cudaMemsetAsync(held.row_base(0), 0, 4096, stream);
+            bool captured = false;
+            try {
+                free_row.transfer_row_from(held, 0, 1, stream);
+            } catch (const std::logic_error&) {
+                captured = true;
+            }
+            expect(captured, "a page move was accepted while a stream was capturing");
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamEndCapture(stream, &graph) != cudaSuccess) fail("cudaStreamEndCapture");
+            if (graph != nullptr) cudaGraphDestroy(graph);
+            cudaStreamDestroy(stream);
+            expect(held.row_mapped_bytes(0) == granularity,
+                   "a move refused mid-capture emptied the source row");
+        }
+    }
+
     // A page request the device cannot serve has to be a value, not an exception out of a driver
     // call: the reservation unwinds what it mapped and leaves the row as it found it.
     {

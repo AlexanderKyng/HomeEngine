@@ -28,6 +28,25 @@ void ensure_primary_context(int device) {
     cuda_check(cudaFree(nullptr), "virtual memory: create primary context");
 }
 
+// A measured constraint of this driver (595.99.02 / CUDA 13.4.92): a handle that is unmapped and
+// then mapped at a *different* virtual address stops answering kernels as soon as the runtime makes
+// its next device allocation, and the read that finds it faults. The mapping is fine until then --
+// a kernel reads the moved page correctly immediately after the move -- so the trigger is the
+// allocation, not the remap.
+//
+// The driver keeps such a mapping when a runtime allocation has already claimed device memory while
+// the handle was still at its old address, which is what this call establishes, for the price of a
+// 512-byte block that is handed straight back. Every reservation and manager in the engine
+// allocates long before it moves a row, so in production this is a no-op that costs two driver
+// calls; the unit tests are the ordering where it is not, and they are the reason it is here rather
+// than left to the caller.
+void settle_device_allocator(int device) {
+    DeviceGuard guard(device);
+    void* block = nullptr;
+    cuda_check(cudaMalloc(&block, 1), "virtual memory: settle the runtime allocator");
+    cuda_check(cudaFree(block), "virtual memory: release the allocator probe");
+}
+
 CUmemAllocationProp allocation_prop(int device) {
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -43,6 +62,21 @@ void set_access(CUdeviceptr base, std::size_t bytes, int device) {
     access.location.id = device;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     driver_check(cuMemSetAccess(base, bytes, &access, 1), "cuMemSetAccess");
+}
+
+// Mapping and unmapping are host-side driver calls, so they cannot be ordered behind work that is
+// already queued against the pages they rearrange. Anything that changes a mapping therefore waits
+// for the stream first, and refuses rather than waits when the stream is recording: a capture
+// cannot be stopped half way through the kernels it has already recorded.
+void drain_stream(cudaStream_t stream, int device) {
+    if (stream == nullptr) return;
+    DeviceGuard guard(device);
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    cuda_check(cudaStreamIsCapturing(stream, &capture), "mapped rows capture status");
+    if (capture != cudaStreamCaptureStatusNone) {
+        throw std::logic_error("cannot change a page mapping from a capturing stream");
+    }
+    cuda_check(cudaStreamSynchronize(stream), "mapped rows drain");
 }
 
 }  // namespace
@@ -301,6 +335,120 @@ int PageMappedRows::grow_row(int row, std::size_t bytes, cudaStream_t stream) {
     return static_cast<int>(wanted - have);
 }
 
+int PageMappedRows::transfer_row_from(PageMappedRows& src, int src_row, int dst_row,
+                                      cudaStream_t stream) {
+    if (src_row < 0 || src_row >= src.rows_) {
+        throw std::out_of_range("PageMappedRows::transfer_row_from: source row out of range");
+    }
+    if (dst_row < 0 || dst_row >= rows_) {
+        throw std::out_of_range("PageMappedRows::transfer_row_from: destination row out of range");
+    }
+    if (this == &src && src_row == dst_row) return 0;
+    const std::size_t pages = src.row_pages_[static_cast<std::size_t>(src_row)];
+    if (pages == 0) return 0;
+    if (device_ != src.device_) {
+        // A chunk belongs to one device. There is no mapping of it on another one, so this is a
+        // configuration error the caller has to answer with a copy, not something to approximate.
+        throw std::invalid_argument(
+            "PageMappedRows::transfer_row_from: the two reservations are on different devices");
+    }
+    if (pages > pages_per_row_) {
+        throw std::invalid_argument(
+            "PageMappedRows::transfer_row_from: the destination row addresses " +
+            std::to_string(pages_per_row_) + " pages and the source row holds " +
+            std::to_string(pages));
+    }
+    drain_stream(stream, device_);
+    settle_device_allocator(device_);
+
+    DeviceGuard guard(device_);
+    const std::size_t granularity = granularity_;
+    const auto src_slot = static_cast<std::size_t>(src_row) * src.pages_per_row_;
+    const auto dst_slot = static_cast<std::size_t>(dst_row) * pages_per_row_;
+    const CUdeviceptr src_base =
+        src.base_ + static_cast<std::size_t>(src_row) * src.row_bytes_;
+    const CUdeviceptr dst_base = base_ + static_cast<std::size_t>(dst_row) * row_bytes_;
+
+    auto restore_access = [](CUdeviceptr base, std::size_t bytes, int device) {
+        // Best effort: every path that reaches here is already reporting a failure, and a missing
+        // access window on pages that are about to be released is not the error to report.
+        try {
+            set_access(base, bytes, device);
+        } catch (...) {
+        }
+    };
+
+    // What the destination already holds is unmapped before anything arrives and handed back to
+    // the pool only once the move has completed: a chunk returned to the pool mid-move could be
+    // serving another row by the time an unwind would want it again.
+    const std::size_t dst_had = row_pages_[dst_row];
+    std::vector<CUmemGenericAllocationHandle> kept(dst_had, 0);
+    for (std::size_t page = 0; page < dst_had; ++page) {
+        driver_check(cuMemUnmap(dst_base + page * granularity, granularity),
+                     "cuMemUnmap destination row");
+        kept[page] = handles_[dst_slot + page];
+        handles_[dst_slot + page] = 0;
+    }
+    row_pages_[dst_row] = 0;
+
+    auto restore_destination = [&]() {
+        for (std::size_t page = 0; page < kept.size(); ++page) {
+            (void)cuMemMap(dst_base + page * granularity, granularity, 0, kept[page], 0);
+            handles_[dst_slot + page] = kept[page];
+        }
+        row_pages_[dst_row] = static_cast<std::uint32_t>(kept.size());
+        if (!kept.empty()) restore_access(dst_base, kept.size() * granularity, device_);
+    };
+
+    // Page k of the source becomes page k of the destination. Both rows are a whole number of
+    // driver pages and both bases carry the reservation's alignment, so a page of one is a page of
+    // the other and covers the same bytes of the row: nothing else about the layout moves.
+    std::size_t moved = 0;
+    bool ok = true;
+    for (; moved < pages; ++moved) {
+        const auto handle = src.handles_[src_slot + moved];
+        if (cuMemUnmap(src_base + moved * granularity, granularity) != CUDA_SUCCESS) {
+            ok = false;
+            break;
+        }
+        if (cuMemMap(dst_base + moved * granularity, granularity, 0, handle, 0) != CUDA_SUCCESS) {
+            // The chunk is unmapped and free again, so it goes straight back where it came from.
+            (void)cuMemMap(src_base + moved * granularity, granularity, 0, handle, 0);
+            ok = false;
+            break;
+        }
+        handles_[dst_slot + moved] = handle;
+        src.handles_[src_slot + moved] = 0;
+    }
+    if (!ok) {
+        // Every page that did move is put back before the destination is, because the destination
+        // is where they went: unmapping them first is what leaves room for the chunks it started
+        // with. The source's row then holds exactly the pages it held when the call started.
+        for (std::size_t undo = 0; undo < moved; ++undo) {
+            const auto handle = handles_[dst_slot + undo];
+            (void)cuMemUnmap(dst_base + undo * granularity, granularity);
+            (void)cuMemMap(src_base + undo * granularity, granularity, 0, handle, 0);
+            src.handles_[src_slot + undo] = handle;
+            handles_[dst_slot + undo] = 0;
+        }
+        restore_destination();
+        restore_access(src_base, pages * granularity, src.device_);
+        throw std::runtime_error("PageMappedRows::transfer_row_from: cuMemMap failed with " +
+                                 std::to_string(moved) + " of " + std::to_string(pages) +
+                                 " pages moved and both rows restored");
+    }
+
+    src.row_pages_[static_cast<std::size_t>(src_row)] = 0;
+    row_pages_[dst_row] = static_cast<std::uint32_t>(pages);
+    // cuMemMap installs no access permission, so a mapped page a kernel cannot touch is not a
+    // mapped page. One window for the whole run, as in grow_row.
+    set_access(dst_base, pages * granularity, device_);
+    // The destination's own chunks are only now certain not to be wanted back.
+    auto& pool = DevicePagePool::for_device(device_);
+    for (const auto handle : kept) pool.recycle(handle);
+    return static_cast<int>(pages);
+}
+
 void PageMappedRows::release_row(int row, cudaStream_t stream) {
     if (base_ == 0) return;
     if (row < 0 || row >= rows_) {
@@ -313,15 +461,8 @@ void PageMappedRows::release_row(int row, cudaStream_t stream) {
 
     // Whatever the caller queued against this row -- the copy that retired it, the memset that
     // cleared it -- is still addressed to these pages, and an unmap is not stream-ordered.
-    if (stream != nullptr) {
-        DeviceGuard guard(device_);
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        cuda_check(cudaStreamIsCapturing(stream, &capture), "release_row capture status");
-        if (capture != cudaStreamCaptureStatusNone) {
-            throw std::logic_error("cannot release mapped rows from a capturing stream");
-        }
-        cuda_check(cudaStreamSynchronize(stream), "release_row drain");
-    }
+    drain_stream(stream, device_);
+    settle_device_allocator(device_);
 
     DeviceGuard guard(device_);
     auto& pool = DevicePagePool::for_device(device_);
