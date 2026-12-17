@@ -3943,12 +3943,14 @@ private:
                     embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
                     token_ids_.data_as<const std::int32_t>(), embed_out_.data_as<__nv_bfloat16>(),
                     n, hidden, 0, embed_split_0_);
+                cuda_check(cudaGetLastError(), "capture embed rank0");
                 nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), n, s);
             } else {
                 embedding_lookup_sharded_bf16_kernel<<<dim3(32, n), 256, 0, s>>>(
                     embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
                     token_ids_1_.data_as<const std::int32_t>(), embed_out_1_.data_as<__nv_bfloat16>(),
                     n, hidden, embed_split_0_, vocab_);
+                cuda_check(cudaGetLastError(), "capture embed rank1");
                 nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), n, s);
                 cuda::repeat_streams_bf16(embed_out_1_.data(), hyper_in_1_.data(), n, hc, hidden, s);
             }
@@ -4083,6 +4085,7 @@ private:
             embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
             token_ids_.data_as<const std::int32_t>(), embed_out_.data_as<__nv_bfloat16>(), m,
             hidden, 0, embed_split_0_);
+        cuda_check(cudaGetLastError(), "prefill chunk embed rank0");
         nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m, stream);
 
         cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice prefill chunk rank1");
@@ -4094,6 +4097,7 @@ private:
             embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
             token_ids_1_.data_as<const std::int32_t>(), embed_out_1_.data_as<__nv_bfloat16>(), m,
             hidden, embed_split_0_, vocab_);
+        cuda_check(cudaGetLastError(), "prefill chunk embed rank1");
         nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m, stream1);
 
         cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill chunk repeat");
@@ -4449,6 +4453,7 @@ private:
                         token_ids_.data_as<const std::int32_t>(),
                         embed_out_.data_as<__nv_bfloat16>(),
                         m_tok, hidden, 0, embed_split_0_);
+                    cuda_check(cudaGetLastError(), "sharded embed rank0");
                     nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m_tok, s);
                 } else {
                     embedding_lookup_sharded_bf16_kernel<<<dim3(32, m_tok), 256, 0, s>>>(
@@ -4456,6 +4461,7 @@ private:
                         token_ids_1_.data_as<const std::int32_t>(),
                         embed_out_1_.data_as<__nv_bfloat16>(),
                         m_tok, hidden, embed_split_0_, vocab_);
+                    cuda_check(cudaGetLastError(), "sharded embed rank1");
                     nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m_tok, s);
                 }
             };
@@ -4567,6 +4573,7 @@ private:
                 embedding_ ? embedding_.data_as<const __nv_bfloat16>() : nullptr,
                 token_ids_.data_as<const std::int32_t>(),
                 embed_out_.data_as<__nv_bfloat16>(), m, hidden, 0, embed_split_0_);
+            cuda_check(cudaGetLastError(), "prefill embed rank0");
             nvlink_all_reduce_->all_reduce_rank(0, embed_out_.data(), embed_out_.data(), m, stream);
 
             cuda_check(cudaSetDevice(cfg_.devices[1]), "setDevice prefill embed rank1");
@@ -4576,6 +4583,7 @@ private:
                 embedding_1_ ? embedding_1_.data_as<const __nv_bfloat16>() : nullptr,
                 token_ids_1_.data_as<const std::int32_t>(),
                 embed_out_1_.data_as<__nv_bfloat16>(), m, hidden, embed_split_0_, vocab_);
+            cuda_check(cudaGetLastError(), "prefill embed rank1");
             nvlink_all_reduce_->all_reduce_rank(1, embed_out_1_.data(), embed_out_1_.data(), m, stream1);
 
             cuda_check(cudaSetDevice(cfg_.devices[0]), "setDevice prefill repeat");
