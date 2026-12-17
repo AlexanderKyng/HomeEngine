@@ -579,7 +579,11 @@ int main(int argc, char** argv) {
     // step addresses have to hold work.
     const bool toolcall = transitions && std::strcmp(transitions_env, "toolcall") == 0;
     if (transitions) {
-        if (batch != 4) {
+        // The composition walk is a 1 -> 2 -> 4 -> 2 -> 1 schedule and needs four rows to run it.
+        // `steady` is one phase at the full width for the whole duration, so its width is whatever
+        // `batch` says: narrowing it is how the same walk is asked whether the difference it
+        // measures needs a second row or only a second row's worth of state.
+        if (!steady && batch != 4) {
             std::fprintf(stderr, "MULTISEQ_CHECK_TRANSITIONS needs batch=4, got %d\n", batch);
             return 2;
         }

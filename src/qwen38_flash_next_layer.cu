@@ -62,6 +62,162 @@ bool qsa_prefill_tc_enabled() {
     return !(value && value[0] == '0' && value[1] == '\0');
 }
 
+// A route difference shows up as one logits delta whichever buffer moved first, so a width
+// comparison that wants the buffer has to be handed it where it is produced. This writes the
+// intermediates of one decode forward of one QSA layer -- layer input, indexer projection,
+// normed query, block scores, selection, attention output -- to a file named by the arm, the
+// layer and the row cursors. Nothing is written unless HOMEENGINE_QSA_TRACE names a directory,
+// and only for seq_len == 1: prefill chunks are already compared through the engine's logits
+// dump, and a trace inside a capture would be a host copy a graph cannot replay.
+struct QsaTraceHeader {
+    std::uint32_t magic = 0x54415351u;  // 'QSAT'
+    std::int32_t layer = 0;
+    std::int32_t tp_rank = 0;
+    std::int32_t state_batch = 0;
+    std::int32_t launch_batch = 0;
+    std::int32_t seq_len = 0;
+    std::int32_t max_blocks = 0;
+    std::int32_t max_selected = 0;
+    std::int32_t rows = 0;
+    std::int32_t hc_count = 0;
+    std::int32_t hidden = 0;
+    std::int32_t q_dim = 0;
+    std::int32_t idx_q_dim = 0;
+    std::int32_t idx_qk_dim = 0;
+    std::int32_t block_size = 0;
+    std::int32_t half_rot = 0;
+    std::int32_t rope_base = 0;
+    std::int32_t rope_window = 0;
+    std::int32_t past[8] = {};
+};
+
+bool qsa_trace_blob(const void* device, std::size_t bytes, cudaStream_t stream,
+                    std::ofstream& out) {
+    if (bytes == 0) return true;
+    std::vector<std::uint8_t> host(bytes);
+    if (cudaMemcpyAsync(host.data(), device, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        return false;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    out.write(reinterpret_cast<const char*>(host.data()), static_cast<std::streamsize>(bytes));
+    return static_cast<bool>(out);
+}
+
+void qsa_trace_decode(const char* dir, int layer, int tp_rank, const QsaLayerState& state,
+                      int launch_batch, int seq_len, int max_blocks, int max_selected,
+                      int block_size, int hc_count, int hidden, int q_dim, int idx_q_dim,
+                      int idx_qk_dim, int half_rot, const void* layer_input, const void* idx_qk_out,
+                      const void* idx_q, const void* block_scores, const void* selected_counts,
+                      const void* selected_indices, const void* attn_out, cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    QsaTraceHeader header;
+    header.layer = layer;
+    header.tp_rank = tp_rank;
+    header.state_batch = state.batch_size;
+    header.launch_batch = launch_batch;
+    header.seq_len = seq_len;
+    header.max_blocks = max_blocks;
+    header.max_selected = max_selected;
+    header.rows = launch_batch * seq_len;
+    header.hc_count = hc_count;
+    header.hidden = hidden;
+    header.q_dim = q_dim;
+    header.idx_q_dim = idx_q_dim;
+    header.idx_qk_dim = idx_qk_dim;
+    header.block_size = block_size;
+    const int cursors = std::min<int>(state.batch_size, 8);
+    if (state.d_past_len) {
+        std::int32_t host[8] = {};
+        if (cudaMemcpyAsync(host, state.d_past_len.data(),
+                            static_cast<std::size_t>(cursors) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return;
+        }
+        for (int i = 0; i < cursors; ++i) header.past[i] = host[i];
+    } else if (state.multi_sequence()) {
+        for (int i = 0; i < cursors; ++i) header.past[i] = state.row_seq_len[static_cast<std::size_t>(i)];
+    } else {
+        header.past[0] = state.current_seq_len;
+    }
+    char path[1024];
+    std::snprintf(path, sizeof(path), "%s/qsa-r%d-b%d-L%d-p%d-%d-q%d.bin", dir, tp_rank,
+                  header.state_batch, layer, header.past[0], header.past[1], seq_len);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    header.half_rot = half_rot;
+    header.rope_window = 16;
+    header.rope_base = std::max(0, header.past[0] - 8);
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    const std::size_t rows = static_cast<std::size_t>(header.rows);
+    const bool ok =
+        qsa_trace_blob( layer_input, rows * static_cast<std::size_t>(hc_count) *
+                                                    static_cast<std::size_t>(hidden) * 2, stream, out) &&
+        qsa_trace_blob( idx_qk_out,
+                       rows * static_cast<std::size_t>(idx_qk_dim) * 2, stream, out) &&
+        qsa_trace_blob( idx_q, rows * static_cast<std::size_t>(idx_q_dim) * 2,
+                       stream, out) &&
+        qsa_trace_blob( block_scores,
+                       rows * static_cast<std::size_t>(max_blocks) * 4, stream, out) &&
+        qsa_trace_blob( selected_counts, rows * 4, stream, out) &&
+        qsa_trace_blob( selected_indices,
+                       rows * static_cast<std::size_t>(max_selected) * 4, stream, out) &&
+        qsa_trace_blob( attn_out, rows * static_cast<std::size_t>(q_dim) * 2, stream, out);
+    // The pooler's two inputs that a state copy does not carry: the pooled keys it reads back and
+    // the M-RoPE table it rotates them with. A block completed by the step that is not the one the
+    // table was written for shows here and nowhere earlier.
+    if (ok && half_rot > 0) {
+        const std::size_t window = static_cast<std::size_t>(header.rope_window);
+        const std::size_t cos_row_bytes = 2 * window * static_cast<std::size_t>(half_rot);
+        const std::size_t table_row_bytes = state.pos_cos().byte_size() /
+                                            static_cast<std::size_t>(state.rope->batch_size);
+        for (std::size_t row = 0; row < rows; ++row) {
+            const std::size_t mapped = state.rope->paged.enabled()
+                ? state.rope->row_mapped_bytes(static_cast<int>(row))
+                : table_row_bytes;
+            const std::size_t offset =
+                (static_cast<std::size_t>(header.rope_base) * static_cast<std::size_t>(half_rot)) * 2;
+            if (offset + cos_row_bytes > mapped) {
+                std::vector<std::uint8_t> zeros(cos_row_bytes, 0);
+                out.write(reinterpret_cast<const char*>(zeros.data()),
+                          static_cast<std::streamsize>(cos_row_bytes));
+                continue;
+            }
+            const auto* base = static_cast<const std::uint8_t*>(state.pos_cos().data()) +
+                               row * table_row_bytes + offset;
+            if (!qsa_trace_blob( base, cos_row_bytes, stream, out)) break;
+        }
+        const std::size_t tail_blocks = 4;
+        const std::size_t bk_row_bytes = 2 * tail_blocks * static_cast<std::size_t>(idx_q_dim) / 4;
+        for (std::size_t row = 0; row < rows; ++row) {
+            const int nb = (header.past[row] + seq_len) / std::max(1, block_size);
+            const int first = std::max(0, nb - static_cast<int>(tail_blocks) + 1);
+            const std::size_t block_bytes = bk_row_bytes / tail_blocks;
+            const std::size_t byte_offset = static_cast<std::size_t>(first) * block_bytes;
+            const std::size_t mapped = state.row_mapped_bytes(state.block_keys, static_cast<int>(row));
+            if (byte_offset + bk_row_bytes > mapped) {
+                std::vector<std::uint8_t> zeros(bk_row_bytes, 0);
+                out.write(reinterpret_cast<const char*>(zeros.data()),
+                          static_cast<std::streamsize>(bk_row_bytes));
+                continue;
+            }
+            const std::size_t row_bytes = state.block_keys.byte_size() /
+                                          static_cast<std::size_t>(state.block_keys.shape()[0]);
+            const auto* base = static_cast<const std::uint8_t*>(state.block_keys.data()) +
+                               row * row_bytes + byte_offset;
+            if (!qsa_trace_blob( base, bk_row_bytes, stream, out)) break;
+        }
+    }
+    out.flush();
+    if (!ok || !out) {
+        std::fprintf(stderr, "qsa trace: failed to write %s\n", path);
+    }
+}
+
 constexpr std::size_t kW8A8WorkspaceBytes = 32ull * 1024 * 1024;
 constexpr std::size_t kBf16GemmWorkspaceBytes = 8519680ull;
 
@@ -5372,6 +5528,21 @@ void Qwen38FlashNextFullAttentionLayer::forward(const void* input_hyper_bf16,
                 0,
 #endif
                 d_past_ptr);
+        }
+    }
+
+    if (seq_len == 1) {
+        const char* trace_dir = std::getenv("HOMEENGINE_QSA_TRACE");
+        if (trace_dir != nullptr && *trace_dir != '\0') {
+            qsa_trace_decode(trace_dir, config_.layer_idx, config_.tp_rank, state, batch_size, seq_len,
+                             max_blocks, max_selected, config_.attn.indexer_block_size,
+                             config_.hc_count, H, local_q_heads * config_.attn.head_dim,
+                             config_.attn.indexer_num_heads * config_.attn.indexer_head_dim,
+                             (config_.attn.indexer_num_heads + 1) * config_.attn.indexer_head_dim,
+                             config_.attn.half_rotary_dim(),
+                             input_hyper_bf16, qs.idx_qk_out.data(), qs.idx_q_out.data(),
+                             qs.block_scores_u32.data(), qs.selected_counts.data(),
+                             qs.selected_indices.data(), qs.attn_out.data(), stream);
         }
     }
 
