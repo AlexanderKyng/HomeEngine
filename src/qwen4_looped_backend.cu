@@ -3817,6 +3817,19 @@ private:
     // prints both node sequences and lets the asymmetry speak for itself.
     static void ms_dump_graph(const char* tag, cudaGraph_t graph) {
         if (!ms_debug()) return;
+        // A node dump is read-only in intent only. `cudaGraphKernelNodeGetParams` rejects a
+        // kernel node that a library launched -- the decode graph captures the HC projections
+        // through cuBLASLt -- with `cudaErrorInvalidDeviceFunction`, and leaves that error
+        // latched in this thread, where the next checked launch is blamed for it. The replay
+        // path and the batched step check return codes rather than the sticky slot, so the
+        // error can outlive hundreds of steps and land on whichever collective is checked
+        // next. Consume what this dump produced; leave an error that was already pending.
+        struct ErrorNeutral {
+            const bool already_failed = cudaPeekAtLastError() != cudaSuccess;
+            ~ErrorNeutral() {
+                if (!already_failed) (void)cudaGetLastError();
+            }
+        } error_neutral;
         std::size_t count = 0;
         if (cudaGraphGetNodes(graph, nullptr, &count) != cudaSuccess || count == 0) return;
         std::vector<cudaGraphNode_t> nodes(count);
